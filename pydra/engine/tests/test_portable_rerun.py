@@ -5,9 +5,12 @@ import errno
 import os
 import sys
 import time
+import types
+import uuid
 
 import cloudpickle
 from pydra.engine.lease import LeaseSettings
+from pydra.engine.portable.identity import PydraIdentityV1
 import pytest
 
 from pydra.compose import python
@@ -15,6 +18,7 @@ from pydra.engine.portable.reuse import Miss, Replace, Verdict
 from pydra.engine.portable.store import StoreNotWritable
 from pydra.engine.submitter import Submitter
 from pydra.utils.storagedir import StorageDir
+from pydra.workers.pool.pool import _never_reusable
 
 from .test_portable_quarantine import quarantined
 from .test_portable_reuse import Scripted, jobfor, licences, put
@@ -31,6 +35,14 @@ def _Tick(log: str) -> int:
         f.write("ran\n")
     with open(log) as f:
         return len(f.readlines())
+
+
+@python.define
+def _Const(log: str) -> int:
+    """Deterministic: logs each run, always returns 7."""
+    with open(log, "a") as f:
+        f.write("ran\n")
+    return 7
 
 
 class _Calls:
@@ -218,6 +230,83 @@ def test_replace_through_the_submitter(tmp_path, worker):
     assert served.outputs.out == 2 and log.read_text() == "ran\nran\n"
 
 
+def _recheck(job):
+    """Run a copy of ``job`` as the pool's cold re-check does: decoded after the job ran, a
+    fresh attempt, never served."""
+    copy = cloudpickle.loads(cloudpickle.dumps(job))
+    copy.attempt = f"recheck-{uuid.uuid4().hex}"
+    copy._work_dir_memo = None
+    copy.looked_up = False
+    copy._reusable = types.MethodType(_never_reusable, copy)
+    return copy.run()
+
+
+@pytest.mark.parametrize("how", ["replace", "rerun"])
+def test_the_mark_lasts_one_attempt(tmp_path, how):
+    log = tmp_path / "log"
+    hook = Scripted()
+    store = make(tmp_path, reuse=hook)
+    with Submitter(worker="debug", store=store, cache_root=tmp_path / "pc") as sub:
+        job_in(sub, _Const(log=str(log))).run()
+        if how == "replace":
+            hook.default = Verdict.REPLACE
+        job = job_in(sub, _Const(log=str(log)))
+        fresh = job.run(rerun=how == "rerun")
+        assert fresh.stored and len(quarantined(store.path)) == 1
+        hook.default = Verdict.SERVE
+        again = _recheck(job)
+    assert again.outputs.out == 7 and log.read_text() == "ran\n" * 3
+    assert len(quarantined(store.path)) == 1  # the committed entry was not evicted
+    assert job.replace is False and job.replaces is None
+
+
+def test_replace_over_a_corrupt_own_entry_commits_into_the_empty_address(tmp_path):
+    log = tmp_path / "log"
+    hook = Scripted()
+    store = make(tmp_path, reuse=hook)
+    first, _ = _run(tmp_path, store, log)
+    victim = store.entry_path(first.checksum, first.context)
+    victim.chmod(0o755)
+    (victim / "entry.json").chmod(0o644)
+    (victim / "entry.json").write_text("{")
+    hook.default = Verdict.REPLACE
+    with Submitter(worker="debug", store=store, cache_root=tmp_path / "pc") as sub:
+        job = job_in(sub, _Tick(log=str(log)))
+        found = store.find(job)
+        assert isinstance(found, Replace) and found.replaces is None
+        assert len(quarantined(store.path)) == 1  # the corrupt entry, set aside
+        fresh = job.run()
+    assert fresh.outputs.out == 2 and fresh.stored
+    assert store.read_own(job).outputs.out == 2
+
+
+def test_an_entry_changed_before_the_replace_read_is_ranked_again(tmp_path):
+    hook = Scripted({None: Verdict.REPLACE})
+    store = make(tmp_path, identity=PydraIdentityV1(recorded_only={"host"}), reuse=hook)
+    job = jobfor(tmp_path, store)
+    first = put(store, job, None, out=5, host="one")
+
+    def swap(_ranked):
+        store.evict(first.entry, first.own_digest)
+        hook.second = put(store, job, None, out=6, host="two")
+
+    hook.on_rank = swap
+    found = store.find(job)
+    assert isinstance(found, Replace)
+    assert len(hook.calls("rank")) == 2
+    assert found.replaces == hook.second.own_digest != first.own_digest
+
+
+def test_an_unreadable_store_clears_the_mark(tmp_path):
+    hook = Scripted({None: Verdict.REPLACE})
+    store, job = _store_and_job(tmp_path, reuse=hook)
+    put(store, job, None, out=5)
+    job.accept_found(store.find(job))
+    assert job.replace
+    assert job.accept_found(None) is None
+    assert job.replace is False and job.replaces is None
+
+
 def test_refuse_recomputes_every_run_and_commits_nothing(tmp_path):
     log = tmp_path / "log"
     hook = Scripted()
@@ -287,25 +376,30 @@ def test_replace_evicts_only_the_entry_it_refused(tmp_path, monkeypatch):
     assert len(quarantined(store.path)) == 1  # only the entry the job refused
 
 
-def test_two_replacers_of_one_entry_commit_once(tmp_path):
-    hook = Scripted({None: Verdict.REPLACE})
-    store = make(tmp_path, reuse=hook)
-    first, second = jobfor(tmp_path, store), jobfor(tmp_path, store)
-    put(store, first, None, out=5)
-    for job in (first, second):
-        job.accept_found(store.find(job))
-    assert first.replaces == second.replaces is not None
+def test_two_replacers_of_one_entry_commit_once(tmp_path, monkeypatch):
+    log = tmp_path / "log"
+    hook = Scripted()
+    store = make(
+        tmp_path, reuse=hook, dedupe=False
+    )  # writers that do not exclude each other
+    _run(tmp_path, store, log)
+    hook.default = Verdict.REPLACE
+    real = store._evict_for_rerun
 
-    def commit(job, out):
-        return store.publish(
-            job.checksum, None, dict(job.context), {"out": out}, job.task, None,
-            replace=job.replace, expected=job.replaces,
-        )  # fmt: skip
+    def the_second_runs_first(root, ref, expected):
+        monkeypatch.setattr(store, "_evict_for_rerun", real)
+        won.append(second.run())  # looked up the same entry, commits in between
+        real(root, ref, expected)
 
-    assert commit(first, 6).stored
-    lost = commit(second, 7)
-    assert lost.stored is False and lost.kept is not None
-    assert store.read_own(first).outputs.out == 6
+    won = []
+    with Submitter(worker="debug", store=store, cache_root=tmp_path / "pc") as sub:
+        first, second = (job_in(sub, _Tick(log=str(log))) for _ in range(2))
+        monkeypatch.setattr(store, "_evict_for_rerun", the_second_runs_first)
+        lost = first.run()
+    assert won[0].outputs.out == 3 and won[0].stored
+    assert lost.outputs.out == 2 and lost.stored is False
+    assert lost.committed.kept is not None
+    assert store.read_own(first).outputs.out == 3
     assert len(quarantined(store.path)) == 1
 
 
