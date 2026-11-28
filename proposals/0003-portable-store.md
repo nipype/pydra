@@ -658,6 +658,7 @@ class Verdict(Enum):
     VERIFY = "verify"    # run the job, compare its outputs with the stored ones, then publish
     REFUSE = "refuse"    # do not serve this entry; run the job
     SKIP = "skip"        # do not serve this entry; consider the next candidate
+    REPLACE = "replace"  # do not serve this entry; run the job and commit over it
 
 @attrs.frozen
 class Candidate:
@@ -682,8 +683,10 @@ class Hit:     result: Result
 @attrs.frozen
 class Verify:  candidate: Candidate
 @attrs.frozen
+class Replace: replaces: str | None    # the output digest of the entry to evict
+@attrs.frozen
 class Miss:    pass
-Lookup = Hit | Verify | Miss
+Lookup = Hit | Verify | Replace | Miss
 
 class PortableStore:
     def find(self, job: Job) -> Lookup: ...
@@ -711,6 +714,10 @@ under the lease (`engine/job.py:418-423`) and the runner's `ready()` (§13).
     refuse, such as a licence recorded in the stored context, usually applies to every candidate of
     the job.
   - `SKIP`: the next candidate is considered.
+  - `REPLACE`: for the entry at the job's own address in the store's own root, `find` reads its
+    output digest and returns `Replace(digest)`; the caller sets `job.replace` and `job.replaces`
+    as `begin_rerun` does, and the job's commit evicts and replaces that entry under the rules of
+    §10. For any other candidate it is `REFUSE`. It ends the lookup.
 - **The reuse record.** `served` is called before the result is returned. If it raises, the result is
   not served and the job runs, so no result is served without its record. The `Reuse` object is
   picklable and runs in whichever process looks up: the runner in `ready()`, or a worker under the
@@ -1213,3 +1220,24 @@ failure of the attempt, never "no result found". `RECORD_CAP` bounds `_committed
 `is_within` rule also used for legacy roots); the CLI checks before it opens the target, so a
 refused migration writes nothing there. A `MigrationRefused` met during the walk leaves the slots
 already reported migrated.
+
+## Amendment (2026-11-28): the `REPLACE` verdict (section 7.1)
+
+`publish` keeps the first writer, so a hook that answered `REFUSE` or `SKIP` for the entry at a
+job's own address made the job run on every lookup and never commit: the fresh entry stayed in
+`staging/` (`Committed.stored=False`), and only a rerun evicted the refused one. A downstream system
+that refuses an entry whose outputs record an environment fault, not a property of the inputs,
+needs the fresh result to take that entry's place.
+
+`Verdict.REPLACE` asks for that. `find` returns `Replace(replaces)`, the output digest of the
+refused entry (None when it is corrupt and was quarantined, or cannot be read), and the caller marks
+the job as `begin_rerun` does. The commit then follows §10 unchanged: the entry is evicted to
+`quarantine/` only if its digest is still `replaces`, a concurrent commit in between makes the job
+lose the race with its own outputs kept, and two jobs replacing one entry commit once. The mark
+travels with the job like `job.verify`; under a lease that excludes no other taker it is the mark
+the runner's lookup set. A verdict flag on `REFUSE` was not taken, because a verdict is one enum
+value that every reader of a hook already compares by identity.
+
+`REPLACE` for a candidate outside the job's own address (another fingerprint, a read-only root, a
+`legacy` root) is `REFUSE`: the job's commit lands at its own address, so there is nothing else for
+it to replace.
