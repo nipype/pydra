@@ -49,7 +49,7 @@ class Verdict(enum.Enum):
     """do not serve this entry; consider the next candidate"""
     REPLACE = "replace"
     """do not serve this entry; run the job and commit over it, as a rerun does (ends the
-    lookup; a candidate outside the job's own address is refused)"""
+    lookup; for a candidate outside the job's own address it is `REFUSE`)"""
 
 
 @attrs.frozen

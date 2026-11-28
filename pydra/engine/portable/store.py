@@ -2848,16 +2848,34 @@ class PortableStore(ResultStore):
             if not found:
                 return
             ref, context, context_digest = found[0]
-            read = self._serve(
+            job.replaces = self._digest_of(
                 job.checksum,
                 Candidate(ref, context, context_digest, 0, "exact"),
                 job.task,
             )
         except (_Changed, FileNotFoundError, OSError) as err:
             logger.debug("the entry a rerun replaces cannot be read: %s", err)
-            return
-        if read is not None:
-            job.replaces = read[0].digest
+
+    def _digest_of(
+        self, checksum: str, candidate: Candidate, task: "Task | None"
+    ) -> str | None:
+        """The output digest of the entry a rerun or ``REPLACE`` evicts, or None when it cannot
+        be served (then nothing is evicted). Raises `_Changed` and `FileNotFoundError` as
+        `_serve` does."""
+        try:
+            read = self._serve(checksum, candidate, task)
+        except (_Changed, FileNotFoundError):
+            raise
+        except OSError as err:
+            logger.debug("the entry to replace cannot be read: %s", err)
+            return None
+        if read is None:
+            logger.warning(
+                "%s cannot be served, so it is not replaced",
+                candidate.entry.fingerprint,
+            )
+            return None
+        return read[0].digest
 
     def find(self, job: "Job", *, probe: bool = False) -> Lookup:
         """What ``job`` may reuse (RFC 0003 section 7.1): a `Hit` with the result to serve, a
@@ -2959,10 +2977,9 @@ class PortableStore(ResultStore):
             verdict = self.reuse.verdict(candidate, context, task)
             if verdict is Verdict.REPLACE and _same_entry(candidate.entry, here):
                 try:
-                    read = self._serve(checksum, candidate, task)
+                    return Replace(self._digest_of(checksum, candidate, task))
                 except (_Changed, FileNotFoundError):
                     return _CONTENDED
-                return Replace(read[0].digest if read is not None else None)
             if verdict in (Verdict.REFUSE, Verdict.REPLACE):
                 return _REFUSED
             if verdict is Verdict.SKIP:

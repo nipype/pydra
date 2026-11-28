@@ -240,8 +240,8 @@ class Job(ty.Generic[TaskType]):
         # by a retry, and never pickled.
         self.looked_up = False
         # A rerun, or a ``Replace`` lookup, under a store that replaces: set by the store's
-        # ``begin_rerun`` or by `accept_found` (RFC 0003 section 10); ``replaces`` is the
-        # output digest of the entry it evicts
+        # ``begin_rerun`` or by `accept_found` and spent by the commit (`_commit`) (RFC 0003
+        # section 10); ``replaces`` is the output digest of the entry it evicts
         self.replace = False
         self.replaces = None
         self._work_dir_memo = None
@@ -633,6 +633,14 @@ class Job(ty.Generic[TaskType]):
             return self
         return self if self.persist_pickle or result.errored else None
 
+    def _commit(self, lease, result: Result) -> None:
+        """Commit ``result`` under ``lease``; the commit spends the replace mark, whatever its
+        outcome, so the mark lasts one attempt."""
+        try:
+            self.store.commit(lease, result, job=self._pickle_to_commit(result))
+        finally:
+            self.replace, self.replaces = False, None
+
     def _take_attempt(self) -> None:
         """Give a job that is run without having been handed out by a runner (``job.run()``
         called directly) an attempt of its own, so that under a store with work directories
@@ -810,7 +818,7 @@ class Job(ty.Generic[TaskType]):
         if self._audit_started:  # not if it failed before the audit
             self.hooks.post_run_task(self, result)
             self.audit.finalize_audit(result=result)
-        self.store.commit(lease, result, job=self._pickle_to_commit(result))
+        self._commit(lease, result)
         self._awaiting_run = False
         self._remove_info_file()
         return error
@@ -893,7 +901,7 @@ class Job(ty.Generic[TaskType]):
                     self.audit.finalize_audit(result=result)
                     self._record_pool_facts(result)
                     self._prove_claim(result)
-                    self.store.commit(lease, result, job=self._pickle_to_commit(result))
+                    self._commit(lease, result)
                     self._awaiting_run = False
                     self._remove_info_file()
             finally:
@@ -978,7 +986,7 @@ class Job(ty.Generic[TaskType]):
                     self.audit.finalize_audit(result=result)
                     self._record_pool_facts(result)
                     self._prove_claim(result)
-                    self.store.commit(lease, result, job=self._pickle_to_commit(result))
+                    self._commit(lease, result)
                     self._awaiting_run = False
                     self._remove_info_file()
             finally:
