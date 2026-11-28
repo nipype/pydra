@@ -467,7 +467,7 @@ def _legacy_hit(
                 verdict = store.reuse.verdict(candidate, job.context, job.task)
                 if verdict is Verdict.SKIP:
                     continue
-                if verdict is Verdict.REFUSE:
+                if verdict in (Verdict.REFUSE, Verdict.REPLACE):
                     return LEGACY_REFUSED
                 try:
                     result = _result_of(root, cdir, checksum, ctxkey, trust)

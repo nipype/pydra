@@ -28,6 +28,7 @@ __all__ = [
     "Reuse",
     "Hit",
     "Verify",
+    "Replace",
     "Miss",
     "Lookup",
     "PolicyReuse",
@@ -46,6 +47,9 @@ class Verdict(enum.Enum):
     """do not serve this entry; run the job (ends the lookup)"""
     SKIP = "skip"
     """do not serve this entry; consider the next candidate"""
+    REPLACE = "replace"
+    """do not serve this entry; run the job and commit over it, as a rerun does (ends the
+    lookup; for a candidate outside the job's own address it is `REFUSE`)"""
 
 
 @attrs.frozen
@@ -124,6 +128,8 @@ class Hit:
 
     result: Result
     candidate: ty.ClassVar[None] = None
+    replace: ty.ClassVar[bool] = False
+    replaces: ty.ClassVar[None] = None
 
 
 @attrs.frozen
@@ -132,6 +138,20 @@ class Verify:
 
     candidate: Candidate
     result: ty.ClassVar[None] = None
+    replace: ty.ClassVar[bool] = False
+    replaces: ty.ClassVar[None] = None
+
+
+@attrs.frozen
+class Replace:
+    """Run the job and commit over the entry at its own address, whose output digest is
+    ``replaces`` (None: it could not be read, and nothing is evicted), as a rerun does
+    (``Job.replace``)."""
+
+    replaces: str | None
+    replace: ty.ClassVar[bool] = True
+    result: ty.ClassVar[None] = None
+    candidate: ty.ClassVar[None] = None
 
 
 @attrs.frozen
@@ -140,9 +160,11 @@ class Miss:
 
     result: ty.ClassVar[None] = None
     candidate: ty.ClassVar[None] = None
+    replace: ty.ClassVar[bool] = False
+    replaces: ty.ClassVar[None] = None
 
 
-Lookup = ty.Union[Hit, Verify, Miss]
+Lookup = ty.Union[Hit, Verify, Replace, Miss]
 
 _NAMES = {ConsistentReuse: "consistent", AnyReuse: "any"}
 

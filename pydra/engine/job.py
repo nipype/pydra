@@ -239,10 +239,13 @@ class Job(ty.Generic[TaskType]):
         # other taker does not ask again (RFC 0002 section 3.1). Cleared by each run and
         # by a retry, and never pickled.
         self.looked_up = False
-        # A rerun under a store that replaces: set by the store's ``begin_rerun`` (RFC 0003
-        # section 10); ``replaces`` is the output digest of the entry it evicts
+        # A rerun, or a ``Replace`` lookup, under a store that replaces: set by the store's
+        # ``begin_rerun`` or by `accept_found` (RFC 0003 section 10); ``replaces`` is the
+        # output digest of the entry it evicts, ``replace_attempt`` the attempt it is for
+        # (`replacing`)
         self.replace = False
         self.replaces = None
+        self.replace_attempt = None
         self._work_dir_memo = None
 
         # Save the submitter attributes needed to run the job later
@@ -328,6 +331,7 @@ class Job(ty.Generic[TaskType]):
         self.__dict__.setdefault("looked_up", False)
         self.__dict__.setdefault("replace", False)
         self.__dict__.setdefault("replaces", None)
+        self.__dict__.setdefault("replace_attempt", None)
         self.__dict__.setdefault("_work_dir_memo", None)
         self.__dict__.setdefault("_unsuffixed_checksum", None)
         self.__dict__.setdefault("_accepted_absent", [])
@@ -632,6 +636,18 @@ class Job(ty.Generic[TaskType]):
             return self
         return self if self.persist_pickle or result.errored else None
 
+    @property
+    def replacing(self) -> bool:
+        """Whether this attempt's commit replaces the entry at its address: the replace mark
+        is set, by a lookup or a rerun of this attempt. A copy run under another attempt
+        commits without replacing."""
+        return self.replace and self.replace_attempt == self.attempt
+
+    def _adopt_lookup(self) -> None:
+        """Make the replace mark of the lookup made before this attempt started (by a runner
+        or submitter, under an earlier or no attempt) this attempt's."""
+        self.replace_attempt = self.attempt
+
     def _take_attempt(self) -> None:
         """Give a job that is run without having been handed out by a runner (``job.run()``
         called directly) an attempt of its own, so that under a store with work directories
@@ -691,14 +707,18 @@ class Job(ty.Generic[TaskType]):
         self, found: ty.Any, *, errored: bool = False, complete: bool = False
     ) -> Result | None:
         """Take what the store's ``find`` answered for the job (None: the store could not
-        be read): the candidate of a `Verify` as `verify`, cleared otherwise, and the
-        result of a `Hit`, keeping its `Committed`; an errored result only with
-        ``errored``. None when there is no result to serve; then ``complete`` (``found``
-        is the answer of ``find(job)``, not a probe) marks the job `looked_up`."""
+        be read): the candidate of a `Verify` as `verify` and the digest of a `Replace` as
+        `replaces` (with `replace`), each cleared otherwise, and the result of a `Hit`,
+        keeping its `Committed`; an errored result only with ``errored``. None when there
+        is no result to serve; then ``complete`` (``found`` is the answer of ``find(job)``,
+        not a probe) marks the job `looked_up`."""
         if found is None:
             self.verify, self.looked_up = None, False
+            self.replace, self.replaces = False, None
             return None
         self.verify = found.candidate
+        self.replace, self.replaces = found.replace, found.replaces
+        self.replace_attempt = self.attempt
         result = found.result
         if result is None or (result.errored and not errored):
             self.looked_up = complete
@@ -710,12 +730,9 @@ class Job(ty.Generic[TaskType]):
     def _begin_rerun(self, rerun: bool) -> None:
         """Under a store that replaces a stored result on a rerun (`PortableStore`), mark the
         job so that its commit evicts the entry it read and takes its place; a job that is not
-        a rerun is not marked."""
+        a rerun keeps the mark its lookup set (`accept_found`)."""
         if rerun:
             self.store.begin_rerun(self)
-        else:
-            self.replace = False
-            self.replaces = None
 
     def _published(self, result: Result) -> Result:
         """The result of a run, as the job reads it from here on: under a store with
@@ -753,6 +770,7 @@ class Job(ty.Generic[TaskType]):
         result the workflow's outputs are later put in (see `_finish_workflow`)."""
         self._errored = False
         self._audit_started = False
+        self._adopt_lookup()  # the runner looked it up before it gave this attempt
         self._begin_rerun(self.rerun)
         self._withdraw_success(lease)
         self._populate_filesystem()
@@ -838,6 +856,8 @@ class Job(ty.Generic[TaskType]):
         self.hooks.pre_run(self)
         self._take_attempt()
         looked_up, self.looked_up = self.looked_up, False
+        if looked_up:
+            self._adopt_lookup()
         lease = self._acquire()
         logger.debug("'%s' is attempting to acquire %s", self.name, lease)
         with lease:
@@ -926,6 +946,8 @@ class Job(ty.Generic[TaskType]):
         self.hooks.pre_run(self)
         self._take_attempt()
         looked_up, self.looked_up = self.looked_up, False
+        if looked_up:
+            self._adopt_lookup()
         lease = self._acquire()
         logger.debug("'%s' is attempting to acquire %s", self.name, lease)
         async with lease:
