@@ -717,7 +717,7 @@ under the lease (`engine/job.py:418-423`) and the runner's `ready()` (§13).
   - `REPLACE`: for the entry at the job's own address in the store's own root, `find` reads its
     output digest and returns `Replace(digest)`; the caller sets `job.replace` and `job.replaces`
     as `begin_rerun` does, and the job's commit evicts and replaces that entry under the rules of
-    §10. The mark lasts one attempt: the commit spends it. For any other candidate it is
+    §10. The mark is for one attempt (`job.replace_attempt`). For any other candidate it is
     `REFUSE`. It ends the lookup.
 - **The reuse record.** `served` is called before the result is returned. If it raises, the result is
   not served and the job runs, so no result is served without its record. The `Reuse` object is
@@ -1238,10 +1238,12 @@ refused entry (None when it is corrupt and was quarantined, or cannot be read), 
 the job as `begin_rerun` does. The commit then follows §10 unchanged: the entry is evicted to
 `quarantine/` only if its digest is still `replaces`, a concurrent commit in between makes the job
 lose the race with its own outputs kept, and two jobs replacing one entry commit once. The mark
-travels with the job like `job.verify`; under a lease that excludes no other taker it is the mark
-the runner's lookup set. It lasts one attempt: the commit spends it whatever its outcome, so a copy
-of the job taken after it ran (a worker pool's cold re-check) does not evict the entry the job
-committed. The mark a rerun sets (`begin_rerun`) is spent the same way. A verdict flag on
+records the attempt it is for (`job.replace_attempt`): the lookup's or the rerun's own, and for a
+lookup made before the job was given its attempt (a runner's or submitter's, kept under a lease
+that excludes no other taker), the attempt that starts from it. A commit replaces only under that
+attempt (`job.replacing`). A copy run under another attempt, such as a worker pool's cold
+re-check of the job its coordinator holds, commits without replacing, and its publish loses to
+the committed entry. A verdict flag on
 `REFUSE` was not taken, because a verdict is one enum value that every reader of a hook already
 compares by identity.
 
