@@ -240,10 +240,12 @@ class Job(ty.Generic[TaskType]):
         # by a retry, and never pickled.
         self.looked_up = False
         # A rerun, or a ``Replace`` lookup, under a store that replaces: set by the store's
-        # ``begin_rerun`` or by `accept_found` and spent by the commit (`_commit`) (RFC 0003
-        # section 10); ``replaces`` is the output digest of the entry it evicts
+        # ``begin_rerun`` or by `accept_found` (RFC 0003 section 10); ``replaces`` is the
+        # output digest of the entry it evicts, ``replace_attempt`` the attempt it is for
+        # (`replacing`)
         self.replace = False
         self.replaces = None
+        self.replace_attempt = None
         self._work_dir_memo = None
 
         # Save the submitter attributes needed to run the job later
@@ -329,6 +331,7 @@ class Job(ty.Generic[TaskType]):
         self.__dict__.setdefault("looked_up", False)
         self.__dict__.setdefault("replace", False)
         self.__dict__.setdefault("replaces", None)
+        self.__dict__.setdefault("replace_attempt", None)
         self.__dict__.setdefault("_work_dir_memo", None)
         self.__dict__.setdefault("_unsuffixed_checksum", None)
         self.__dict__.setdefault("_accepted_absent", [])
@@ -633,13 +636,17 @@ class Job(ty.Generic[TaskType]):
             return self
         return self if self.persist_pickle or result.errored else None
 
-    def _commit(self, lease, result: Result) -> None:
-        """Commit ``result`` under ``lease``; the commit spends the replace mark, whatever its
-        outcome, so the mark lasts one attempt."""
-        try:
-            self.store.commit(lease, result, job=self._pickle_to_commit(result))
-        finally:
-            self.replace, self.replaces = False, None
+    @property
+    def replacing(self) -> bool:
+        """Whether this attempt's commit replaces the entry at its address: the replace mark
+        is set, by a lookup or a rerun of this attempt. A copy run under another attempt
+        commits without replacing."""
+        return self.replace and self.replace_attempt == self.attempt
+
+    def _adopt_lookup(self) -> None:
+        """Make the replace mark of the lookup made before this attempt started (by a runner
+        or submitter, under an earlier or no attempt) this attempt's."""
+        self.replace_attempt = self.attempt
 
     def _take_attempt(self) -> None:
         """Give a job that is run without having been handed out by a runner (``job.run()``
@@ -711,6 +718,7 @@ class Job(ty.Generic[TaskType]):
             return None
         self.verify = found.candidate
         self.replace, self.replaces = found.replace, found.replaces
+        self.replace_attempt = self.attempt
         result = found.result
         if result is None or (result.errored and not errored):
             self.looked_up = complete
@@ -762,6 +770,7 @@ class Job(ty.Generic[TaskType]):
         result the workflow's outputs are later put in (see `_finish_workflow`)."""
         self._errored = False
         self._audit_started = False
+        self._adopt_lookup()  # the runner looked it up before it gave this attempt
         self._begin_rerun(self.rerun)
         self._withdraw_success(lease)
         self._populate_filesystem()
@@ -818,7 +827,7 @@ class Job(ty.Generic[TaskType]):
         if self._audit_started:  # not if it failed before the audit
             self.hooks.post_run_task(self, result)
             self.audit.finalize_audit(result=result)
-        self._commit(lease, result)
+        self.store.commit(lease, result, job=self._pickle_to_commit(result))
         self._awaiting_run = False
         self._remove_info_file()
         return error
@@ -847,6 +856,8 @@ class Job(ty.Generic[TaskType]):
         self.hooks.pre_run(self)
         self._take_attempt()
         looked_up, self.looked_up = self.looked_up, False
+        if looked_up:
+            self._adopt_lookup()
         lease = self._acquire()
         logger.debug("'%s' is attempting to acquire %s", self.name, lease)
         with lease:
@@ -901,7 +912,7 @@ class Job(ty.Generic[TaskType]):
                     self.audit.finalize_audit(result=result)
                     self._record_pool_facts(result)
                     self._prove_claim(result)
-                    self._commit(lease, result)
+                    self.store.commit(lease, result, job=self._pickle_to_commit(result))
                     self._awaiting_run = False
                     self._remove_info_file()
             finally:
@@ -935,6 +946,8 @@ class Job(ty.Generic[TaskType]):
         self.hooks.pre_run(self)
         self._take_attempt()
         looked_up, self.looked_up = self.looked_up, False
+        if looked_up:
+            self._adopt_lookup()
         lease = self._acquire()
         logger.debug("'%s' is attempting to acquire %s", self.name, lease)
         async with lease:
@@ -986,7 +999,7 @@ class Job(ty.Generic[TaskType]):
                     self.audit.finalize_audit(result=result)
                     self._record_pool_facts(result)
                     self._prove_claim(result)
-                    self._commit(lease, result)
+                    self.store.commit(lease, result, job=self._pickle_to_commit(result))
                     self._awaiting_run = False
                     self._remove_info_file()
             finally:
