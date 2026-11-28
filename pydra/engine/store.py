@@ -412,10 +412,11 @@ class ResultStore(ty.Protocol):
     """Whether the store answers `find`; otherwise a job's result is read by `lookup`"""
 
     def find(self, job: "Job", *, probe: bool = False) -> ty.Any:
-        """What ``job`` may reuse (a `Hit`, `Verify` or `Miss`), under a store with `finds`; with
-        ``probe``, a `Miss` at once when the job's own address holds no entry. The runner settles a
-        `Hit` as stored, hands a `Verify` out with ``job.verify`` set to its candidate and hands a
-        `Miss` out; the store check of a workflow job under its lease asks it too."""
+        """What ``job`` may reuse (a `Hit`, `Verify`, `Replace` or `Miss`), under a store with
+        `finds`; with ``probe``, a `Miss` at once when the job's own address holds no entry. The
+        runner settles a `Hit` as stored, hands a `Verify` out with ``job.verify`` set to its
+        candidate, a `Replace` with ``job.replace`` set, and hands a `Miss` out; the store check
+        of a workflow job under its lease asks it too."""
         raise NotImplementedError(f"{type(self).__name__} answers through lookup")
 
     def collect(self) -> ty.Any:

@@ -72,6 +72,7 @@ from pydra.engine.portable.reuse import (
     Hit,
     Lookup,
     Miss,
+    Replace,
     Reuse,
     Verdict,
     Verify,
@@ -110,7 +111,7 @@ _CONTENDED = (
     object()
 )  # another writer's progress changed what this one saw: walk down again
 _CLEARED = object()  # a corrupt occupant was set aside: place again
-_REFUSED = object()  # the reuse hook gave REFUSE, which ends the lookup
+_REFUSED = object()  # the reuse hook ended the lookup without a result to serve
 _OURS = object()  # the occupant carries this writer's token
 _RERANKS = 4
 """Most re-rankings of a reuse lookup whose ranked entry changed under it: each follows a
@@ -1019,11 +1020,12 @@ class PortableStore(ResultStore):
         entry is staged, ``Reuse.compare`` and then ``on_commit`` are called before the rename; if
         either raises, nothing is committed. A candidate that can no longer be read is not compared.
 
-        ``replace`` is a rerun (section 10): just before the rename the entry at the address is
-        evicted if its output digest is ``expected``, the digest the caller read when its job
-        started (None: nothing is evicted). If another writer commits in between, or the evict
-        cannot move the entry, the publish loses the race and the occupant is never served: the
-        result is ours, stored only when the digests are equal. The reuse hook is not asked.
+        ``replace`` is a rerun or a ``REPLACE`` verdict (section 10): just before the rename the
+        entry at the address is evicted if its output digest is ``expected``, the digest the
+        caller read when its job started (None: nothing is evicted). If another writer commits in
+        between, or the evict cannot move the entry, the publish loses the race and the occupant
+        is never served: the result is ours, stored only when the digests are equal. The reuse
+        hook is not asked.
 
         Raises
         ------
@@ -2784,7 +2786,7 @@ class PortableStore(ResultStore):
     ) -> Result | None:
         """The result stored at the rank-0 address of ``checksum`` and ``context``, read without a
         lease (RFC 0003 section 5.2), at the cost of one ``lstat`` on a miss. A present entry goes
-        through the reuse hook and is returned only for a ``SERVE`` verdict; ``VERIFY``, ``REFUSE``
+        through the reuse hook and is returned only for a ``SERVE`` verdict; any other verdict
         and an entry that does not verify return None and the job is dispatched (a runner that must
         carry the verify mark calls `find`). Only this store's own root and the job's own
         fingerprint are probed; other contexts and read-only roots are left to `find`.
@@ -2859,12 +2861,14 @@ class PortableStore(ResultStore):
 
     def find(self, job: "Job", *, probe: bool = False) -> Lookup:
         """What ``job`` may reuse (RFC 0003 section 7.1): a `Hit` with the result to serve, a
-        `Verify` whose candidate the job runs against (the caller sets ``job.verify``), or a
-        `Miss`. The hook ranks the entries stored for the job's checksum in every root and is
-        asked for the verdict of the first; `Verdict.SKIP` takes the next, `REFUSE` ends the
-        lookup. A served entry is read and verified (section 6.2) through a descriptor whose
-        ``context.json`` must be the bytes that were ranked, else the store ranks again; a
-        corrupt candidate is quarantined (skipped, in a read-only root) and the next taken.
+        `Verify` whose candidate the job runs against (the caller sets ``job.verify``), a
+        `Replace` whose job commits over its own address (the caller sets ``job.replace``), or
+        a `Miss`. The hook ranks the entries stored for the job's checksum in every root and is
+        asked for the verdict of the first; `Verdict.SKIP` takes the next, `REFUSE` and
+        `REPLACE` end the lookup. A served entry is read and verified (section 6.2) through a
+        descriptor whose ``context.json`` must be the bytes that were ranked, else the store
+        ranks again; a corrupt candidate is quarantined (skipped, in a read-only root) and the
+        next taken.
         If ``Reuse.served`` raises, the result is not served.
 
         After a `Miss` that no ``REFUSE`` ended, a store with ``legacy`` roots publishes the job's
@@ -2948,11 +2952,18 @@ class PortableStore(ResultStore):
         own: EntryRef | None = None,
     ) -> "Lookup | object":
         mine = self.identity.fingerprint(context)
+        here = EntryRef(self.path, cdir_for(checksum), mine)
         for candidate in ranked:
             if own is not None and not _same_entry(candidate.entry, own):
                 return Miss()  # only the own address is wanted, and it was not taken
             verdict = self.reuse.verdict(candidate, context, task)
-            if verdict is Verdict.REFUSE:
+            if verdict is Verdict.REPLACE and _same_entry(candidate.entry, here):
+                try:
+                    read = self._serve(checksum, candidate, task)
+                except (_Changed, FileNotFoundError):
+                    return _CONTENDED
+                return Replace(read[0].digest if read is not None else None)
+            if verdict in (Verdict.REFUSE, Verdict.REPLACE):
                 return _REFUSED
             if verdict is Verdict.SKIP:
                 continue

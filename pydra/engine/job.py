@@ -239,8 +239,9 @@ class Job(ty.Generic[TaskType]):
         # other taker does not ask again (RFC 0002 section 3.1). Cleared by each run and
         # by a retry, and never pickled.
         self.looked_up = False
-        # A rerun under a store that replaces: set by the store's ``begin_rerun`` (RFC 0003
-        # section 10); ``replaces`` is the output digest of the entry it evicts
+        # A rerun, or a ``Replace`` lookup, under a store that replaces: set by the store's
+        # ``begin_rerun`` or by `accept_found` (RFC 0003 section 10); ``replaces`` is the
+        # output digest of the entry it evicts
         self.replace = False
         self.replaces = None
         self._work_dir_memo = None
@@ -691,14 +692,17 @@ class Job(ty.Generic[TaskType]):
         self, found: ty.Any, *, errored: bool = False, complete: bool = False
     ) -> Result | None:
         """Take what the store's ``find`` answered for the job (None: the store could not
-        be read): the candidate of a `Verify` as `verify`, cleared otherwise, and the
-        result of a `Hit`, keeping its `Committed`; an errored result only with
-        ``errored``. None when there is no result to serve; then ``complete`` (``found``
-        is the answer of ``find(job)``, not a probe) marks the job `looked_up`."""
+        be read): the candidate of a `Verify` as `verify` and the digest of a `Replace` as
+        `replaces` (with `replace`), each cleared otherwise, and the result of a `Hit`,
+        keeping its `Committed`; an errored result only with ``errored``. None when there
+        is no result to serve; then ``complete`` (``found`` is the answer of ``find(job)``,
+        not a probe) marks the job `looked_up`."""
         if found is None:
             self.verify, self.looked_up = None, False
+            self.replace, self.replaces = False, None
             return None
         self.verify = found.candidate
+        self.replace, self.replaces = found.replace, found.replaces
         result = found.result
         if result is None or (result.errored and not errored):
             self.looked_up = complete
@@ -710,12 +714,9 @@ class Job(ty.Generic[TaskType]):
     def _begin_rerun(self, rerun: bool) -> None:
         """Under a store that replaces a stored result on a rerun (`PortableStore`), mark the
         job so that its commit evicts the entry it read and takes its place; a job that is not
-        a rerun is not marked."""
+        a rerun keeps the mark its lookup set (`accept_found`)."""
         if rerun:
             self.store.begin_rerun(self)
-        else:
-            self.replace = False
-            self.replaces = None
 
     def _published(self, result: Result) -> Result:
         """The result of a run, as the job reads it from here on: under a store with
