@@ -337,8 +337,8 @@ Other notes:
   `PortableStore.read_succeeded(checksum, context, task)` (`engine/store.py:547-567`) is one `lstat`
   of the rank-0 entry path relative to the shard descriptor, the cost of #929's existence check
   (`:558`), followed by the full lookup through the reuse hook (§7.1). It returns a result only on a
-  `SERVE` verdict, as #929 returns none for a cross-context hit (`:565`); `VERIFY` and `REFUSE` return
-  `None`, and the job is dispatched. Because it returns a `Result | None`, it cannot carry the verify
+  `SERVE` verdict, as #929 returns none for a cross-context hit (`:565`); `VERIFY`, `REFUSE` and
+  `REPLACE` return `None`, and the job is dispatched. Because it returns a `Result | None`, it cannot carry the verify
   mark, so a runner over a `PortableStore` calls `find(job)` (§7.1) in its place, and a `Verify` sets
   `job.verify` before the job is dispatched (§13). `withdraw_success` is not defined, which `Job` and
   `Submitter` already allow (`engine/job.py:338-340`, `engine/submitter.py:774`).
@@ -717,7 +717,8 @@ under the lease (`engine/job.py:418-423`) and the runner's `ready()` (§13).
   - `REPLACE`: for the entry at the job's own address in the store's own root, `find` reads its
     output digest and returns `Replace(digest)`; the caller sets `job.replace` and `job.replaces`
     as `begin_rerun` does, and the job's commit evicts and replaces that entry under the rules of
-    §10. For any other candidate it is `REFUSE`. It ends the lookup.
+    §10. The mark lasts one attempt: the commit spends it. For any other candidate it is
+    `REFUSE`. It ends the lookup.
 - **The reuse record.** `served` is called before the result is returned. If it raises, the result is
   not served and the job runs, so no result is served without its record. The `Reuse` object is
   picklable and runs in whichever process looks up: the runner in `ready()`, or a worker under the
@@ -867,8 +868,8 @@ trust="private")])`. Legacy roots are read only when declared `private` or `trus
 one passes the ownership check of §6.4 on the cache root and on each slot directory it reads. A hit
 there is published into `<root>` under the stored context's fingerprint, not the current one, so the
 old cache is read once per result. Legacy roots are read when a lookup ends with nothing served or
-verified (no candidate, every candidate skipped or unreadable), but not after a `REFUSE`, and once per
-lookup. A hit is published with the current job's key record, so under `@2` a `legacy=` root serves
+verified (no candidate, every candidate skipped or unreadable), but not after a `REFUSE` or a
+`REPLACE`, and once per lookup. A hit is published with the current job's key record, so under `@2` a `legacy=` root serves
 jobs whose checksums name its slots: supplied checksums in an `@1`-era cache, and every checksum in an
 `@2`-marked one; for every other job it costs one `lstat` and finds nothing.
 
@@ -964,7 +965,7 @@ entry goes to `quarantine/`, from which `collect` removes it.
 | Step | `PickleStore` | `PortableStore` |
 |---|---|---|
 | Lease | always, for every leaf job (`engine/job.py:415`) | only with `dedupe`, a resumable task, or a rerun |
-| Hit under the lease | `lookup` (`engine/job.py:418-424`) | `find(job)` through the reuse hook; a `Verify` sets `job.verify` |
+| Hit under the lease | `lookup` (`engine/job.py:418-424`) | `find(job)` through the reuse hook; a `Verify` sets `job.verify`, a `Replace` sets `job.replace` |
 | Where the job runs | the slot | `work_dir(checksum, fingerprint, job.attempt)` |
 | Commit | `commit` under the lease; raises `LeaseLost` | `publish`; never raises `LeaseLost`; returns `Committed` |
 | Success record | written last; withdrawn before a rerun (`engine/store.py:587-620`, `engine/job.py:427`) | none: the entry is the record |
@@ -1089,11 +1090,12 @@ migrates before them migrates into a root that the next release cannot open (§4
    Failed | NotRun` is unchanged; the `Committed` is carried as `Result.committed`, `complete()`
    keeps it with the `Result` it holds, and R4's reporting passes it through.
 3. **What travels with a job** (carried: RFC 0002 §3.4, §3.5). Besides the checksum and the context,
-   under a `PortableStore` the job carries `attempt` and `verify` (§7.1), and its context is the
-   identity's lookup context (§4).
+   under a `PortableStore` the job carries `attempt`, `verify` and the replace mark (`replace`,
+   `replaces`; §7.1, §10), and its context is the identity's lookup context (§4).
 4. **Lookups in `ready()`** (carried: RFC 0002 §3.1). Through `read_succeeded` and under
    `lookup_before_dispatch`, a runner over a store that has `find` calls `find(job)`, settles a
-   `Hit`, dispatches a `Miss`, and dispatches a `Verify` with `job.verify` set (§5.2, §7.1).
+   `Hit`, dispatches a `Miss`, dispatches a `Verify` with `job.verify` set, and dispatches a
+   `Replace` with `job.replace` set (§5.2, §7.1).
 5. **Result reads** (carried: RFC 0002 §3.3, §3.1). The Slurm and SGE adapter (RFC 0002 §3.3),
    `runner.result()` (RFC 0002 §3.1) and `Submitter.__call__`'s final read
    (`engine/submitter.py:503-513`) read through `Job.result()`, which under a `PortableStore` reads
@@ -1104,7 +1106,8 @@ migrates before them migrates into a root that the next release cannot open (§4
    - *Lease:* `try_take` on what `acquire` returns, which is always held unless `dedupe` is on, the
      task is resumable or the job is a rerun (§5.3, §10);
    - *Store check:* `find(job)`, before or under the lease; a `Hit` is `workflow-stored` and its
-     nodes are not expanded, a `Verify` sets `job.verify` and the workflow is expanded;
+     nodes are not expanded, a `Verify` sets `job.verify` (a `Replace`, `job.replace`) and the
+     workflow is expanded;
    - *Expansion:* no success record is withdrawn, because there is none (§5.2);
    - *Commit:* `publish` of the `WorkflowOutputs` with the workflow job's key and execute context,
      returning `Committed`; it never raises `LeaseLost`, so the `phase="commit"` entry does not
@@ -1181,7 +1184,8 @@ function (`read_holder_record`). `LeaseSettings.to_json`/`from_json` land with t
 (RFC 0005 L0), their only user.
 
 **Legacy roots (section 8.1).** A legacy candidate is offered to the reuse hook's `verdict`
-before it is unpickled: `SKIP` takes the next, `REFUSE` ends the lookup with a `Miss`. A slot
+before it is unpickled: `SKIP` takes the next, `REFUSE` and `REPLACE` end the lookup with a
+`Miss`. A slot
 this store already holds (published earlier and not served) is not read again. An empty or
 garbled `.pydra-identity` marker reads as no marker (a root keyed under `pydra-identity@1`), as
 the submitter reads it; the marker read is capped at `MARKER_CAP` (256 bytes; it names one
@@ -1224,8 +1228,8 @@ already reported migrated.
 ## Amendment (2026-11-28): the `REPLACE` verdict (section 7.1)
 
 `publish` keeps the first writer, so a hook that answered `REFUSE` or `SKIP` for the entry at a
-job's own address made the job run on every lookup and never commit: the fresh entry stayed in
-`staging/` (`Committed.stored=False`), and only a rerun evicted the refused one. A downstream system
+job's own address made the job run on every lookup and never commit: the fresh entry was kept in
+`<work dir>/_entry` (`Committed.stored=False`, §5.4), and only a rerun evicted the refused one. A downstream system
 that refuses an entry whose outputs record an environment fault, not a property of the inputs,
 needs the fresh result to take that entry's place.
 
@@ -1235,8 +1239,11 @@ the job as `begin_rerun` does. The commit then follows §10 unchanged: the entry
 `quarantine/` only if its digest is still `replaces`, a concurrent commit in between makes the job
 lose the race with its own outputs kept, and two jobs replacing one entry commit once. The mark
 travels with the job like `job.verify`; under a lease that excludes no other taker it is the mark
-the runner's lookup set. A verdict flag on `REFUSE` was not taken, because a verdict is one enum
-value that every reader of a hook already compares by identity.
+the runner's lookup set. It lasts one attempt: the commit spends it whatever its outcome, so a copy
+of the job taken after it ran (a worker pool's cold re-check) does not evict the entry the job
+committed. The mark a rerun sets (`begin_rerun`) is spent the same way. A verdict flag on
+`REFUSE` was not taken, because a verdict is one enum value that every reader of a hook already
+compares by identity.
 
 `REPLACE` for a candidate outside the job's own address (another fingerprint, a read-only root, a
 `legacy` root) is `REFUSE`: the job's commit lands at its own address, so there is nothing else for
