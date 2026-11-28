@@ -2840,6 +2840,7 @@ class PortableStore(ResultStore):
         job.replace = True
         job.verify = None
         job.replaces = None
+        job.replace_attempt = job.attempt
         cdir = cdir_for(job.checksum)
         fingerprint = self.identity.fingerprint(job.context)
         shard = shard_for(cdir, job.checksum, self.header.shard)
@@ -2860,22 +2861,16 @@ class PortableStore(ResultStore):
         self, checksum: str, candidate: Candidate, task: "Task | None"
     ) -> str | None:
         """The output digest of the entry a rerun or ``REPLACE`` evicts, or None when it cannot
-        be served (then nothing is evicted). Raises `_Changed` and `FileNotFoundError` as
-        `_serve` does."""
-        try:
-            read = self._serve(checksum, candidate, task)
-        except (_Changed, FileNotFoundError):
-            raise
-        except OSError as err:
-            logger.debug("the entry to replace cannot be read: %s", err)
-            return None
-        if read is None:
+        be served (then nothing is evicted). Raises what `_serve` raises."""
+        read = self._serve(checksum, candidate, task)
+        if read is not None:
+            return read[0].digest
+        if self._present(checksum, candidate.context):
             logger.warning(
-                "%s cannot be served, so it is not replaced",
+                "%s is left in place, so it is not replaced",
                 candidate.entry.fingerprint,
             )
-            return None
-        return read[0].digest
+        return None
 
     def find(self, job: "Job", *, probe: bool = False) -> Lookup:
         """What ``job`` may reuse (RFC 0003 section 7.1): a `Hit` with the result to serve, a
@@ -3179,7 +3174,7 @@ class PortableStore(ResultStore):
             }
         files_from = wd if wd is not None else lease.cache_dir
         kind = "entry"
-        replace = job is not None and job.replace
+        replace = job is not None and job.replacing
         try:
             committed = self.publish(
                 checksum,
@@ -3190,7 +3185,7 @@ class PortableStore(ResultStore):
                 files_from,
                 verify=job.verify if job is not None else None,
                 replace=replace,
-                expected=job.replaces if job is not None else None,
+                expected=job.replaces if replace else None,
             )
         except UnencodableOutput:
             if job is None:

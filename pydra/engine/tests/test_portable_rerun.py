@@ -13,7 +13,7 @@ from pydra.engine.lease import LeaseSettings
 from pydra.engine.portable.identity import PydraIdentityV1
 import pytest
 
-from pydra.compose import python
+from pydra.compose import python, workflow
 from pydra.engine.portable.reuse import Miss, Replace, Verdict
 from pydra.engine.portable.store import StoreNotWritable
 from pydra.engine.submitter import Submitter
@@ -43,6 +43,18 @@ def _Const(log: str) -> int:
     with open(log, "a") as f:
         f.write("ran\n")
     return 7
+
+
+@workflow.define
+def _Inner(log: str) -> int:
+    tick = workflow.add(_Tick(log=log), name="tick")
+    return tick.out
+
+
+@workflow.define
+def _Outer(log: str) -> int:
+    inner = workflow.add(_Inner(log=log), name="inner")
+    return inner.out
 
 
 class _Calls:
@@ -215,11 +227,14 @@ def test_replace_verdict_commits_over_the_refused_entry(tmp_path):
     assert hook.calls("served") == [("served", None)]
 
 
+@pytest.mark.parametrize("dedupe", [True, False])
 @pytest.mark.parametrize("worker", ["debug", "cf"])
-def test_replace_through_the_submitter(tmp_path, worker):
+def test_replace_through_the_submitter(tmp_path, worker, dedupe):
+    """Without de-duplication the lease excludes nobody and the run keeps the mark of the
+    submitter's lookup, made before it gave the job its attempt."""
     log = tmp_path / "log"
     hook = Scripted()
-    store = make(tmp_path, reuse=hook)
+    store = make(tmp_path, reuse=hook, dedupe=dedupe)
     _run(tmp_path, store, log)
     hook.default = Verdict.REPLACE
     with Submitter(worker=worker, store=store, cache_root=tmp_path / "pc") as sub:
@@ -257,7 +272,50 @@ def test_the_mark_lasts_one_attempt(tmp_path, how):
         again = _recheck(job)
     assert again.outputs.out == 7 and log.read_text() == "ran\n" * 3
     assert len(quarantined(store.path)) == 1  # the committed entry was not evicted
-    assert job.replace is False and job.replaces is None
+
+
+@pytest.mark.parametrize("how", ["replace", "rerun"])
+def test_a_recheck_of_the_coordinators_job_never_evicts(tmp_path, how):
+    """The pool re-checks the job object its coordinator holds, which was marked before
+    dispatch and never commits: a worker's decoded copy does."""
+    log = tmp_path / "log"
+    hook = Scripted()
+    store = make(tmp_path, reuse=hook)
+    with Submitter(worker="debug", store=store, cache_root=tmp_path / "pc") as sub:
+        job_in(sub, _Const(log=str(log))).run()
+        held = job_in(sub, _Const(log=str(log)))
+        if how == "replace":
+            hook.default = Verdict.REPLACE
+            held.accept_found(store.find(held), complete=True)
+        else:
+            store.begin_rerun(held)
+        assert held.replace
+        worker = cloudpickle.loads(cloudpickle.dumps(held))
+        worker.attempt = uuid.uuid4().hex
+        fresh = worker.run(rerun=how == "rerun")
+        assert fresh.stored and len(quarantined(store.path)) == 1
+        hook.default = Verdict.SERVE
+        again = _recheck(held)
+    assert again.outputs.out == 7 and log.read_text() == "ran\n" * 3
+    assert len(quarantined(store.path)) == 1  # the committed entry was not evicted
+
+
+def test_replace_commits_over_a_nested_workflow_job(tmp_path):
+    log = tmp_path / "log"
+    hook = Scripted()
+    store = make(tmp_path, reuse=hook)
+
+    def run():
+        with Submitter(worker="debug", store=store, cache_root=tmp_path / "pc") as sub:
+            return sub(_Outer(log=str(log)))
+
+    assert run().outputs.out == 1
+    hook.default = Verdict.REPLACE
+    fresh = run()
+    assert fresh.outputs.out == 2 and fresh.stored
+    assert len(quarantined(store.path)) == 3  # the outer, inner and tick entries
+    hook.default = Verdict.SERVE
+    assert run().outputs.out == 2 and log.read_text() == "ran\n" * 2
 
 
 def test_replace_over_a_corrupt_own_entry_commits_into_the_empty_address(tmp_path):
