@@ -11,13 +11,13 @@ from pydra.engine.lease import LeaseSettings
 import pytest
 
 from pydra.compose import python
-from pydra.engine.portable.reuse import Verdict
+from pydra.engine.portable.reuse import Miss, Replace, Verdict
 from pydra.engine.portable.store import StoreNotWritable
 from pydra.engine.submitter import Submitter
 from pydra.utils.storagedir import StorageDir
 
 from .test_portable_quarantine import quarantined
-from .test_portable_reuse import Scripted, jobfor, put
+from .test_portable_reuse import Scripted, jobfor, licences, put
 from .test_portable_store import make
 from .test_portable_workdirs import job_in
 
@@ -181,6 +181,132 @@ def test_rerun_non_owner_cannot_evict_keeps_stored_false(tmp_path, monkeypatch):
     assert fresh.committed.served is False and hook.calls("served") == []
     assert store.read_own(job).outputs.out == 1  # the old entry is still the stored one
     assert quarantined(store.path) == []
+
+
+# -- a REPLACE verdict commits over the entry it refuses ----------------------------------------------
+
+
+def test_replace_verdict_commits_over_the_refused_entry(tmp_path):
+    log = tmp_path / "log"
+    hook = Scripted()
+    store = make(tmp_path, reuse=hook)
+    _run(tmp_path, store, log)
+    hook.default = Verdict.REPLACE
+    job, fresh = _run(tmp_path, store, log)
+    assert fresh.outputs.out == 2 and log.read_text() == "ran\nran\n"
+    assert fresh.committed.won and fresh.stored and not fresh.committed.served
+    assert store.read_own(job).outputs.out == 2
+    assert len(quarantined(store.path)) == 1  # the replaced entry, as after a rerun
+    hook.default = Verdict.SERVE
+    _, served = _run(tmp_path, store, log)
+    assert served.outputs.out == 2 and log.read_text() == "ran\nran\n"
+    assert hook.calls("served") == [("served", None)]
+
+
+@pytest.mark.parametrize("worker", ["debug", "cf"])
+def test_replace_through_the_submitter(tmp_path, worker):
+    log = tmp_path / "log"
+    hook = Scripted()
+    store = make(tmp_path, reuse=hook)
+    _run(tmp_path, store, log)
+    hook.default = Verdict.REPLACE
+    with Submitter(worker=worker, store=store, cache_root=tmp_path / "pc") as sub:
+        fresh = sub(_Tick(log=str(log)))
+    assert fresh.outputs.out == 2 and fresh.stored
+    hook.default = Verdict.SERVE
+    _, served = _run(tmp_path, store, log)
+    assert served.outputs.out == 2 and log.read_text() == "ran\nran\n"
+
+
+def test_refuse_recomputes_every_run_and_commits_nothing(tmp_path):
+    log = tmp_path / "log"
+    hook = Scripted()
+    store = make(tmp_path, reuse=hook)
+    _run(tmp_path, store, log)
+    hook.default = Verdict.REFUSE
+    for n in (2, 3):
+        job, fresh = _run(tmp_path, store, log)
+        assert fresh.outputs.out == n and fresh.stored is False
+    assert store.read_own(job).outputs.out == 1
+    assert quarantined(store.path) == []
+
+
+def test_find_answers_replace_with_the_digest_it_read(tmp_path):
+    hook = Scripted({None: Verdict.REPLACE})
+    store, job = _store_and_job(tmp_path, reuse=hook)
+    committed = put(store, job, None, out=5)
+    found = store.find(job)
+    assert isinstance(found, Replace)
+    assert found.replaces == committed.committed_digest
+    assert found.result is None and found.candidate is None
+    assert job.accept_found(found) is None
+    assert job.replace and job.replaces == committed.committed_digest
+    assert job.verify is None and hook.calls("served") == []
+    hook.verdicts = {}
+    assert job.accept_found(store.find(job)).outputs.out == 5
+    assert job.replace is False and job.replaces is None
+
+
+def test_replace_of_another_address_ends_the_lookup_as_refuse(tmp_path):
+    hook = Scripted()
+    store, job = _store_and_job(tmp_path, reuse=hook)
+    for licence in ("a", "b"):
+        put(store, job, licence)
+    first = licences(store, job)[0]
+    hook.verdicts = {first: Verdict.REPLACE}
+    hook.log.clear()
+    found = store.find(job)
+    assert isinstance(found, Miss)
+    assert hook.calls("verdict") == [("verdict", first)]
+    job.accept_found(found)
+    assert job.replace is False
+
+
+def test_replace_evicts_only_the_entry_it_refused(tmp_path, monkeypatch):
+    log = tmp_path / "log"
+    hook = Scripted()
+    store = make(tmp_path, reuse=hook)
+    _run(tmp_path, store, log)
+    hook.default = Verdict.REPLACE
+    real = store._evict_for_rerun
+
+    def another_digest_first(root, ref, expected):
+        store._evict(root, ref, expected)  # the refused entry goes ...
+        store.publish(  # ... and another writer commits a different one in its place
+            job.checksum, None, dict(job.context), {"out": 99}, job.task, None
+        )
+        real(root, ref, expected)
+
+    with Submitter(worker="debug", store=store, cache_root=tmp_path / "pc") as sub:
+        job = job_in(sub, _Tick(log=str(log)))
+        monkeypatch.setattr(store, "_evict_for_rerun", another_digest_first)
+        fresh = job.run()
+    assert fresh.outputs.out == 2 and fresh.stored is False
+    assert fresh.committed.served is False and fresh.committed.kept is not None
+    assert store.read_own(job).outputs.out == 99  # the concurrent commit stands
+    assert len(quarantined(store.path)) == 1  # only the entry the job refused
+
+
+def test_two_replacers_of_one_entry_commit_once(tmp_path):
+    hook = Scripted({None: Verdict.REPLACE})
+    store = make(tmp_path, reuse=hook)
+    first, second = jobfor(tmp_path, store), jobfor(tmp_path, store)
+    put(store, first, None, out=5)
+    for job in (first, second):
+        job.accept_found(store.find(job))
+    assert first.replaces == second.replaces is not None
+
+    def commit(job, out):
+        return store.publish(
+            job.checksum, None, dict(job.context), {"out": out}, job.task, None,
+            replace=job.replace, expected=job.replaces,
+        )  # fmt: skip
+
+    assert commit(first, 6).stored
+    lost = commit(second, 7)
+    assert lost.stored is False and lost.kept is not None
+    assert store.read_own(first).outputs.out == 6
+    assert len(quarantined(store.path)) == 1
 
 
 # -- the own address, records of replaced entries -------------------------------------------------
