@@ -69,6 +69,8 @@ jobs:
           LABEL: ${{ github.event.label.name }}
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           BASE_CHANGED: ${{ github.event.changes.base && 'true' || 'false' }}
+          BASE: ${{ github.event.pull_request.base.ref }}
+          DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           run=true
           full=true
