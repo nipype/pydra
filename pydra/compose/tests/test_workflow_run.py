@@ -2120,8 +2120,8 @@ def test_workflow_cache_node_refs(worker: str, tmp_path: Path):
     with Submitter(worker=worker, cache_root=tmp_path) as sub:
         result = sub(Worky(x=2, y=3))
 
-    mult_ref = result.cache_dir / "_nodes" / "node-mult" / "single"
-    add2_ref = result.cache_dir / "_nodes" / "node-add2" / "single"
+    mult_ref = result.cache_dir / "_nodes" / "mult"
+    add2_ref = result.cache_dir / "_nodes" / "add2"
 
     assert mult_ref.is_symlink()
     assert add2_ref.is_symlink()
@@ -2141,7 +2141,7 @@ def test_workflow_split_cache_node_refs(worker: str, tmp_path: Path):
     with Submitter(worker=worker, cache_root=tmp_path) as sub:
         result = sub(Worky(x=[1, 2]))
 
-    node_refs = result.cache_dir / "_nodes" / "node-add2"
+    node_refs = result.cache_dir / "_nodes" / "add2"
 
     assert sorted(path.name for path in node_refs.iterdir()) == ["0", "1"]
     assert all(path.is_symlink() for path in node_refs.iterdir())

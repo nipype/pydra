@@ -1,5 +1,6 @@
 import logging
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import cloudpickle as cp
@@ -18,7 +19,7 @@ from pydra.engine.tests.utils import Multiply, RaiseXeq1
 def test_result_falls_back_to_cache_dir_ref(tmp_path):
     cache_root = tmp_path / "cache"
     cache_root.mkdir()
-    cache_dir_ref = tmp_path / "workflow" / "_nodes" / "node-mult" / "single"
+    cache_dir_ref = tmp_path / "workflow" / "_nodes" / "mult"
     submitter = Submitter(cache_root=cache_root)
     cache_dir_ref.parent.mkdir(parents=True)
     cache_dir_ref.symlink_to("missing-cache-dir", target_is_directory=True)
@@ -50,7 +51,7 @@ def test_result_falls_back_to_cache_dir_ref(tmp_path):
 
 
 def test_cache_dir_ref_oserror_is_nonfatal(tmp_path, monkeypatch, caplog):
-    cache_dir_ref = tmp_path / "workflow" / "_nodes" / "node-mult" / "single"
+    cache_dir_ref = tmp_path / "workflow" / "_nodes" / "mult"
     job = Job(
         name="mult",
         task=Multiply(x=2, y=10),
@@ -70,6 +71,39 @@ def test_cache_dir_ref_oserror_is_nonfatal(tmp_path, monkeypatch, caplog):
         job.create_cache_dir_ref()
 
     assert "Could not create cache reference" in caplog.text
+
+
+@pytest.mark.skipif(
+    sys.platform.startswith("win"), reason="symlinks not supported on Windows"
+)
+def test_top_level_run_refs(tmp_path, monkeypatch):
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 30, 16, 57, 59, tzinfo=tz)
+
+    monkeypatch.setattr("pydra.engine.submitter.datetime", FixedDateTime)
+
+    @workflow.define
+    def Worky(x, y):
+        mult = workflow.add(Multiply(x=x, y=y), name="mult")
+        return mult.out
+
+    with Submitter(cache_root=tmp_path) as submitter:
+        first = submitter(Multiply(x=2, y=10))
+        second = submitter(Multiply(x=2, y=10))
+        workflow_result = submitter(Worky(x=2, y=10))
+
+    run_refs = {path.name: path for path in (tmp_path / "runs").iterdir()}
+
+    assert set(run_refs) == {
+        "Multiply-20261130165759",
+        "Multiply-20261130165759-1",
+        "Worky-20261130165759",
+    }
+    assert run_refs["Multiply-20261130165759"].resolve() == first.cache_dir
+    assert run_refs["Multiply-20261130165759-1"].resolve() == second.cache_dir
+    assert run_refs["Worky-20261130165759"].resolve() == workflow_result.cache_dir
 
 
 def test_save(tmpdir):

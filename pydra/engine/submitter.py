@@ -200,6 +200,7 @@ class Submitter:
         """
         from pydra.environments.base import Environment
 
+        run_name = type(task).__name__
         if raise_errors is None:
             raise_errors = self.worker.plugin_name() == "debug"
         if not isinstance(raise_errors, bool):
@@ -250,8 +251,9 @@ class Submitter:
             environment=environment,
             hooks=hooks,
         )
+        run_start_time = datetime.now()
         try:
-            self.run_start_time = datetime.now()
+            self.run_start_time = run_start_time
             self.submit(job, rerun=rerun)
         except Exception as exc:
             error_msg = (
@@ -277,7 +279,40 @@ class Submitter:
                     "and resubmit."
                 )
             raise RuntimeError(f"Job {job} has no result in {str(job.cache_dir)!r}")
+        self._create_run_ref(run_name, result.cache_dir, run_start_time)
         return result
+
+    def _create_run_ref(
+        self,
+        task_name: str,
+        cache_dir: Path,
+        started_at: datetime,
+    ) -> None:
+        """Create a timestamped reference for a top-level task execution."""
+        runs_dir = self.cache_root / "runs"
+        timestamp = started_at.strftime("%Y%m%d%H%M%S")
+        reference_stem = f"{quote(task_name, safe='')}-{timestamp}"
+        reference = runs_dir / reference_stem
+        relative_target = os.path.relpath(cache_dir, start=runs_dir)
+        try:
+            runs_dir.mkdir(parents=True, exist_ok=True)
+            counter = 0
+            while True:
+                if counter:
+                    reference = runs_dir / f"{reference_stem}-{counter}"
+                try:
+                    reference.symlink_to(relative_target, target_is_directory=True)
+                except FileExistsError:
+                    counter += 1
+                else:
+                    break
+        except OSError as exc:
+            logger.warning(
+                "Could not create run reference %s -> %s: %s",
+                reference,
+                cache_dir,
+                exc,
+            )
 
     def submit(self, job: "Job[TaskType]", rerun: bool = False) -> None:
         """Submit a job to the worker.
@@ -714,9 +749,10 @@ class NodeExecution(ty.Generic[TaskType]):
     def _cache_dir_ref(self, state_index: int | None) -> Path | None:
         if self.cache_dir is None:
             return None
-        state_name = "single" if state_index is None else str(state_index)
-        node_name = f"node-{quote(self.name, safe='')}"
-        return self.cache_dir / "_nodes" / node_name / state_name
+        node_ref = self.cache_dir / "_nodes" / quote(self.name, safe="")
+        if state_index is None:
+            return node_ref
+        return node_ref / str(state_index)
 
     @property
     def started(self) -> bool:
