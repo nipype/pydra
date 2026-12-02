@@ -36,6 +36,7 @@ import attrs
 
 from pydra.engine.executor import Handle
 from pydra.engine.lease import LeaseTimeout
+from pydra.engine.portable.store import Committed
 from pydra.engine.runner import Failed, NotRun
 from pydra.utils.digest import jcs
 from pydra.utils.general import is_workflow
@@ -413,6 +414,12 @@ class WarmPool:
         How a job travels to a worker (default `PrivatePickle`).
     probe : bool
         Probe the storage when the pool is created.
+    by_reference : bool
+        Report a job that settled done as the `Committed` naming its entry, read from its
+        commit record without reading the entry; a caller reads the result through the store
+        (`Job.result`, ``store.read_committed``). A done job with no commit record (one a worker
+        found already stored) is still reported as its `Result`. Needs a store that records
+        commits (`PortableStore`).
 
     Raises
     ------
@@ -453,7 +460,14 @@ class WarmPool:
         settings: PoolSettings = PoolSettings(),
         codec: JobCodec = PrivatePickle(),
         probe: bool = True,
+        by_reference: bool = False,
     ):
+        if by_reference and not callable(getattr(store, "committed", None)):
+            raise TypeError(
+                f"by_reference=True needs a store that records commits (a PortableStore), "
+                f"not {type(store).__name__}"
+            )
+        self.by_reference = by_reference
         pool_facts_recorded(store)  # before the pool is touched
         self.batches = True
         classify_ref = (
@@ -1564,9 +1578,12 @@ class WarmPool:
         from pydra.engine.portable.reuse import Candidate
 
         job = j.job
-        if result is None or isinstance(result, Failed) or result.errored:
+        if isinstance(result, Committed):
+            committed = result
+        elif result is None or isinstance(result, Failed) or result.errored:
             return
-        committed = result.committed
+        else:
+            committed = result.committed
         key = residency_key(j.residency) or "none"
         batch = int((outcome.get("sample") or {}).get("batch_size") or 1)
         if committed is None:
@@ -1709,6 +1726,12 @@ class WarmPool:
             why = outcome.get("reason") or (outcome.get("fault") or {}).get("message")
             return ("held", NotRun(f"held: {why}", held=True))
         if kind == "done":
+            if self.by_reference and (
+                committed := self._committed(
+                    j.job, attempt, settled=not outcome.get("served")
+                )
+            ):
+                return ("report", committed)
             # a result a taker found already committed is not in this attempt's work directory
             result = self._result(j.job, attempt, settled=not outcome.get("served"))
             if result is None:
@@ -1733,13 +1756,29 @@ class WarmPool:
             )
         return None
 
-    def _result(self, job: "Job", attempt: str, settled: bool) -> "Outcome":
+    @staticmethod
+    def _at_attempt(job: "Job", attempt: str) -> None:
         job.attempt = attempt
         job._work_dir_memo = None
+
+    def _result(self, job: "Job", attempt: str, settled: bool) -> "Outcome":
+        self._at_attempt(job, attempt)
         try:
             return job.result(settled=settled)
         except Exception as exc:
             return Failed(exc)
+
+    def _committed(self, job: "Job", attempt: str, settled: bool) -> "Committed | None":
+        """The commit record of ``job``'s ``attempt``; None when it has none or it cannot be
+        read."""
+        self._at_attempt(job, attempt)
+        try:
+            return job.store.committed(job, settled=settled)
+        except Exception:
+            logger.debug(
+                "the commit record of %s is unreadable", job.name, exc_info=True
+            )
+            return None
 
     def _judge(self, t: _Ticket, now: float) -> None:
         """Take a followed ticket of a class this coordinator does not start once it has not moved

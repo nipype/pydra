@@ -58,6 +58,7 @@ logger = logging.getLogger("pydra.submitter")
 
 if ty.TYPE_CHECKING:
     from pydra.compose.base import Task, Outputs
+    from pydra.engine.portable.store import Committed
     from pydra.engine.node import Node
     from pydra.engine.plan import Plan
     from pydra.engine.store import ResultStore
@@ -1337,8 +1338,23 @@ class NotRun:
     held: bool
 
 
-# None: the worker returned no result, which the store holds
-Outcome = ty.Union["Result", Failed, NotRun, None]
+# None: the worker returned no result, which the store holds; a Committed names the entry
+# the job's result is in, which the store reads
+Outcome = ty.Union["Result", "Committed", Failed, NotRun, None]
+
+
+def _held_outcome(job: Job, outcome: Outcome) -> "Result | Failed | None":
+    """``outcome`` as a job holds it: a `Committed` is set as ``job.committed`` and the
+    result it names is read through the store, a failure to read it a `Failed`"""
+    from pydra.engine.portable.store import Committed
+
+    if not isinstance(outcome, Committed):
+        return outcome
+    job.committed = outcome
+    try:
+        return job.store.read_committed(job, outcome)
+    except Exception as exc:
+        return Failed(exc)
 
 
 @attrs.frozen
@@ -2449,20 +2465,24 @@ class GraphRunner:
         ----------
         job : Job
             A job from :meth:`ready`
-        outcome : Result | Failed | NotRun
+        outcome : Result | Committed | Failed | NotRun
             What came of running it. A :class:`Failed` is recorded as the job's error and
             the elements that read the job become unrunnable. A ``Result`` is held on the
             job as given (whatever attributes it carries stay on it), so readers use it
-            without a store read; an errored one is a failure of the run. A
+            without a store read; an errored one is a failure of the run. A ``Committed``
+            becomes ``job.committed``, and the result it names is read through the store
+            and held as a ``Result`` is. A
             :class:`NotRun` leaves the job pending, its readers blocked and no error
             recorded, until :meth:`retry`. The twins held behind the job take a
-            ``Result`` or ``Failed`` as theirs. None when the worker returned no result.
+            ``Result``, ``Committed`` or ``Failed`` as theirs. None when the worker
+            returned no result.
         """
         self._in_flight.discard(job)
         self._quiescent = False
         if isinstance(outcome, NotRun):
             self._not_run[job] = outcome
             return
+        outcome = _held_outcome(job, outcome)
         job._awaiting_run = False
         frame = self._frame_of.get(job, self._root)
         if isinstance(outcome, Failed):
