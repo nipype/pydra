@@ -12,6 +12,7 @@ point. That check is not race-free, so a ``shared`` root is refused there with
 `PlatformUnsupported`.
 """
 
+import contextlib
 import errno
 import hashlib
 import math
@@ -542,6 +543,38 @@ class StorageDir:
                 raise
         return StorageDir(sub, fd, self.policy, self.trust, is_root=False)
 
+    def mkdir(self, name: str, mode: int | None = None) -> None:
+        """Make the directory ``name`` here; with ``mode``, give it that mode whatever the umask.
+
+        Raises
+        ------
+        FileExistsError
+            ``name`` exists, as a symlink or anything else.
+        """
+        self._live()
+        self._name(name)
+        if mode is not None:
+            _check_mode("mode", mode)
+        made = 0o777 if mode is None else mode
+        if self._path_mode:
+            self._guard()
+            os.mkdir(self._sub(name), made)
+            if mode is not None and not IS_WINDOWS:
+                os.chmod(self._sub(name), mode)
+            return
+        os.mkdir(name, made, dir_fd=self._fd)
+        if mode is not None:
+            try:
+                fd = self._open_dir_fd(name)
+            except WrongKindError as err:
+                raise FileExistsError(
+                    errno.EEXIST, "replaced right after it was made", self._sub(name)
+                ) from err
+            try:
+                os.fchmod(fd, mode)
+            finally:
+                os.close(fd)
+
     # -- members -----------------------------------------------------------------------
 
     def open_new(self, name: str, mode: int) -> ty.BinaryIO:
@@ -793,6 +826,64 @@ class StorageDir:
         self._live()
         if self._fd is not None:
             os.fsync(self._fd)
+
+    @property
+    def descriptor_backed(self) -> bool:
+        """Whether this handle is a descriptor: every operation is relative to it, so it
+        follows no symlink and keeps naming the directory after its path is renamed."""
+        return not self._path_mode
+
+    def dup(self) -> "StorageDir":
+        """A handle of this directory of its own, which `close` of this one does not affect."""
+        self._live()
+        fd = None if self._path_mode else os.dup(self._fd)
+        return StorageDir(
+            self.path, fd, self.policy, self.trust, self._chain, is_root=self._is_root
+        )
+
+    def set_times(self, times: tuple[float, float]) -> None:
+        """Set the access and modification times of this directory, through its descriptor."""
+        self._live()
+        if self._path_mode:
+            self._guard()
+            os.utime(self.path, times)
+            return
+        os.utime(self._fd, times)
+
+    def replace(self, name: str, new_name: str) -> None:
+        """Rename the file ``name`` over ``new_name`` in this directory, replacing it on every
+        platform."""
+        self._live()
+        self._name(name)
+        self._name(new_name)
+        if self._path_mode:
+            self._guard()
+            self._member(name)
+            os.replace(self._sub(name), self._sub(new_name))
+            return
+        os.replace(name, new_name, src_dir_fd=self._fd, dst_dir_fd=self._fd)
+
+    def remove_tree(
+        self,
+        name: str,
+        retry: ty.Callable[[ty.Callable[[str], None], str], None] | None = None,
+    ) -> None:
+        """Remove the directory ``name`` and everything in it, never following a symlink; a
+        directory of this user's that it cannot search or write is made so first. Each
+        removal is ``retry(remove, name)`` when given."""
+        call = retry or (lambda fn, n: fn(n))
+        with self.child(name) as d:
+            if not IS_WINDOWS:
+                st = d.fstat()
+                if st.st_uid == os.geteuid() and st.st_mode & 0o700 != 0o700:
+                    with contextlib.suppress(OSError):
+                        d.set_mode(stat.S_IMODE(st.st_mode) | 0o700)
+            for e in list(d.scandir()):
+                if e.is_dir():
+                    d.remove_tree(e.name, retry)
+                else:
+                    call(d.unlink, e.name)
+        call(self.rmdir, name)
 
     # -- lifetime ----------------------------------------------------------------------
 
