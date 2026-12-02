@@ -147,7 +147,9 @@ The coordinator
    pool event: a ``pydra.pool`` log record whose ``event`` attribute names it.
 5. **Settle.** Each poll it lists ``settled/`` of each queue and reads a ticket's outcomes only
    when its count moved, reporting each job's newest outcome: a ``done`` job's result is read back
-   from the store.
+   from the store, or, for a pool made with ``by_reference=True``, the job's commit record
+   (``_committed.json``) is read and the ``Committed`` naming its entry reported, without reading
+   the entry.
 6. **Close.** ``close`` writes the epoch's ``ended`` mark and, when the coordinator still holds the
    newest epoch, stops the workers its substrate lists.
 
@@ -192,7 +194,9 @@ on its queue) or policy. A crash alone in its call is charged to the job, up to
 Outcomes seen by the run
 ------------------------
 
-Every job submitted to a pool is reported exactly once: as its ``Result``, as ``Failed`` (the
+Every job submitted to a pool is reported exactly once: as its ``Result`` (or its ``Committed``
+under ``by_reference=True``, which the caller reads through the store with
+``store.read_committed(job, committed)``; a ``GraphRunner`` does so itself), as ``Failed`` (the
 typed fault, or ``UnplaceableJob``), or as ``NotRun`` (``held=True`` for a broken class or a held
 residency). Each call's facts (``pool-facts@1``: the class, the hardware, whether the residency was
 cold, the calls since its load) reach the audit record and ``Result.runtime``; under a store whose

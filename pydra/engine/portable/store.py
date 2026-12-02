@@ -2456,6 +2456,19 @@ class PortableStore(ResultStore):
             return self._failed(job, wd, "no result of the job was found")
         return None
 
+    def committed(self, job: "Job", *, settled: bool = False) -> Committed | None:
+        """The `Committed` that ``<work dir>/_committed.json`` of ``job``'s attempt names,
+        read without reading an entry (after the visibility retry when ``settled``). None
+        when there is none; the result is then read with `read_result`."""
+        wd = self._maybe_work_dir(job)
+        if wd is None:
+            return None
+        try:
+            doc = self._committed_doc(job, wd, settled)
+        except OSError:
+            return None
+        return None if doc is None else self._committed_of(doc, wd)
+
     def read_committed(self, job: "Job", committed: Committed) -> Result | None:
         """The result the process that ran ``job`` holds as ``committed``: its entry, or the
         outputs kept in the job's work directory."""
