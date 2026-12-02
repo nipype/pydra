@@ -191,6 +191,18 @@ recorded in different contexts never overwrite each other:
 * ``code``: when the checksum reached tasks with declared versions, the digest of the
   code of each (see `Declared versions`_).
 
+A package that vendors pydra (a copy of its tree imported under the package's own name)
+would have its own distribution recorded for pydra's modules. Its vendoring step may
+generate ``<copy>/utils/_engine.py`` declaring
+``__engine_identity__ = {"version": ..., "commit": ..., "requires": [...]}``: pydra's
+version, the 40-hex commit the copy was taken from and pydra's declared requirements. The
+copy's modules are then recorded as ``pydra: <version>@<commit>``, with the installed
+closure of those requirements, as an install of pydra records them. A requirement that
+cannot be parsed is refused. When an installed pydra is reached beside the copy (a module of
+it, or through those requirements), ``pydra`` is recorded as unknown and the result is
+reused by no other process. pydra installed as a distribution has no such file, and its
+contexts are unchanged.
+
 A distribution is identified by its version and, when it was not installed from an
 index, by what it was installed from, which is read only for the distributions a task
 reaches: the commit or archive hash it records; for an install from a local directory,
