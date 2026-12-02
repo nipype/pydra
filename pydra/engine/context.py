@@ -353,13 +353,21 @@ def _installed_digest(reached: frozenset[str]) -> str:
     return _digest(e.encode() for e in entries)
 
 
-def _value_modules(value: ty.Any, modules: set[str]) -> None:
+def _value_modules(
+    value: ty.Any, modules: set[str], skip_unversioned: bool = False
+) -> None:
     """Collect the modules of the types of `value` and of the values it holds in
-    builtin containers and attrs and dataclass instances"""
+    builtin containers and attrs and dataclass instances. With ``skip_unversioned``, a value whose
+    type has an unversioned registered digest adds nothing, nor do the values it holds.
+    """
+    from pydra.utils.digest import is_unversioned_digest
+
     stack, seen = [value], set()
     while stack:
         value = stack.pop()
         tp = type(value)
+        if skip_unversioned and is_unversioned_digest(tp):
+            continue
         modules.add(type_module(tp))
         if id(value) in seen:
             continue

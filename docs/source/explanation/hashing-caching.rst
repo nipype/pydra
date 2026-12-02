@@ -240,6 +240,25 @@ the contents of a file should only need to be hashed once unless it is modified.
     has lapsed since it was last modified, and may be recalculated in some rare cases.
 
 
+Registering typed digests
+-------------------------
+
+:func:`pydra.utils.digest.register_digest` registers ``fn(value) -> "<tag>@<n>:<hex>"`` as
+the digest of exactly one type, at any depth of an input value. The distribution that owns
+the type is keyed beside it in the record's ``task.values``, as for any library type. A
+type whose digest already identifies its value, whatever package version computed it, is
+registered with ``versioned=False``: its distribution is left out of ``task.values``, and
+the values it holds are not looked at for others, so a value of it has one checksum
+whether its package is installed from an index or editable from a checkout. Bump ``<n>``
+when what ``fn`` computes changes.
+
+.. code-block:: python
+
+    from pydra.utils.digest import register_digest
+
+    register_digest(Ref, lambda ref: f"myref@1:{ref.sha256}", versioned=False)
+
+
 Registering custom bytes_repr functions
 ---------------------------------------
 

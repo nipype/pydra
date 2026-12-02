@@ -39,6 +39,7 @@ __all__ = [
     "fileset_digest",
     "holds_references",
     "is_canonical_array",
+    "is_unversioned_digest",
     "jcs",
     "lookup_tag",
     "register_codec",
@@ -164,7 +165,8 @@ def _sha256(data: bytes) -> str:
 class Codec:
     """The registry entry of one type: a ``$codec`` (``encode``/``decode``), a ``$fileset``
     type tag, and/or a registered ``digest`` function. ``tag`` is None for a digest-only
-    entry."""
+    entry. ``versioned=False``: the registered digest is the value's whole identity, and the
+    distribution that owns the type is not keyed."""
 
     type: type
     tag: str | None = None
@@ -172,6 +174,7 @@ class Codec:
     decode: ty.Callable | None = None
     fileset: bool = False
     digest: ty.Callable[[ty.Any], str] | None = None
+    versioned: bool = True
     # a tag pydra gave a ``fileformats`` class itself; a user registration replaces it
     default: bool = False
 
@@ -200,7 +203,7 @@ def _register(entry: Codec) -> None:
             )
         # a default tag is replaced by a registration; a registered digest is kept, and
         # the default tag stays readable through `lookup_fileset_tag`
-        entry = attrs.evolve(entry, digest=prior.digest)
+        entry = attrs.evolve(entry, digest=prior.digest, versioned=prior.versioned)
     _BY_TAG[entry.tag] = entry
     _BY_TYPE[entry.type] = entry
 
@@ -220,18 +223,27 @@ def register_fileset_tag(type_: type, tag: str) -> None:
 
 
 def register_digest(
-    type_: type, fn: ty.Callable[[ty.Any], str], *, replace: bool = False
+    type_: type,
+    fn: ty.Callable[[ty.Any], str],
+    *,
+    replace: bool = False,
+    versioned: bool = True,
 ) -> None:
     """Register ``fn(value) -> "<tag>@<n>:<hex>"`` as the digest of exactly ``type_``.
 
     It applies at any depth, where a digest form holds ``{"$digest": "<digest>"}``. A type
-    that already has one raises ``ValueError`` unless ``replace=True``.
+    that already has one raises ``ValueError`` unless ``replace=True``. With
+    ``versioned=False`` the digest is the value's whole identity: the distribution that owns
+    ``type_`` is left out of the record's ``task.values``, and the value is not walked for
+    others (RFC 0004 section 4.1).
     """
     prior = _entry(type_)
     if prior is not None and prior.digest is not None and not replace:
         raise ValueError(f"{type_!r} already has a registered digest")
     entry = (
-        attrs.evolve(prior, digest=fn) if prior is not None else Codec(type_, digest=fn)
+        attrs.evolve(prior, digest=fn, versioned=versioned)
+        if prior is not None
+        else Codec(type_, digest=fn, versioned=versioned)
     )
     _BY_TYPE[type_] = entry
     if entry.tag is not None and not entry.default:
@@ -266,6 +278,12 @@ def _entry(type_: type) -> Codec | None:
 def entry_of(type_: type) -> Codec | None:
     """The entry of exactly ``type_``: registered, or a default ``$fileset`` one."""
     return _entry(type_)
+
+
+def is_unversioned_digest(type_: type) -> bool:
+    """Whether exactly ``type_`` has a digest registered with ``versioned=False``."""
+    entry = _BY_TYPE.get(type_)
+    return entry is not None and entry.digest is not None and not entry.versioned
 
 
 def lookup_tag(tag: str) -> Codec | None:
