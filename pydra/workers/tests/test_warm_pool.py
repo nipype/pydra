@@ -1801,6 +1801,89 @@ def test_served_result_read_without_the_visibility_wait(
     assert sorted(settled for _, settled in reads) == [False, True]
 
 
+def _recorded_entry_reads(monkeypatch) -> list:
+    """The cdirs of the entries this process reads from a `PortableStore` from now on"""
+    from pydra.engine.portable.store import PortableStore
+
+    reads = []
+    inner = PortableStore._read_entry
+
+    def recording(self, root, ref, *args, **kwargs):
+        reads.append(ref.cdir)
+        return inner(self, root, ref, *args, **kwargs)
+
+    monkeypatch.setattr(PortableStore, "_read_entry", recording)
+    return reads
+
+
+@pytest.mark.parametrize("by_reference", [True, False])
+def test_pool_report_reads_no_output_member(
+    tmp_path, tasks, pools, monkeypatch, by_reference
+):
+    """A pool made ``by_reference`` reports a done job as the `Committed` that names its entry,
+    and the coordinator reads no entry to report it; a default pool reads each job's entry
+    """
+    from pydra.engine.portable.store import Committed
+
+    sub = _submitter(tmp_path)
+    pool = _warm(tmp_path, pools, sub, by_reference=by_reference)
+    reported = []
+    pool.bind(lambda job, outcome: reported.append((job, outcome)))
+    jobs = _round(sub, tasks, [1, 2])
+    reads = _recorded_entry_reads(monkeypatch)
+    pool.submit(jobs)
+    _wait(lambda: len(reported) == 2, "both outcomes")
+    if by_reference:
+        assert [type(outcome) for _, outcome in reported] == [Committed, Committed]
+        assert reads == []
+    else:
+        assert not any(isinstance(outcome, Committed) for _, outcome in reported)
+        assert sorted(reads) == sorted(job.checksum for job in jobs)
+
+
+def test_committed_report_names_the_entry(tmp_path, tasks, pools):
+    """The reported `Committed` names the job's entry, which the store reads back; a pool made
+    without ``by_reference`` reports the `Result` as before"""
+    from pydra.engine.portable.layout import cdir_for
+    from pydra.engine.portable.store import Committed
+
+    sub = _submitter(tmp_path)
+    pool = _warm(tmp_path, pools, sub, by_reference=True)
+    reported = []
+    pool.bind(lambda job, outcome: reported.append((job, outcome)))
+    pool.submit(_round(sub, tasks, [3]))
+    _wait(lambda: reported, "the outcome")
+    [(job, committed)] = reported
+    assert isinstance(committed, Committed) and committed.stored
+    assert committed.entry.cdir == cdir_for(job.checksum)
+    assert committed.entry.fingerprint == sub.store.identity.fingerprint(job.context)
+    assert sub.store.read_committed(job, committed).outputs.out == 3
+    pool.close()
+    sub = _submitter(tmp_path / "plain")
+    pool = _warm(tmp_path / "plain", pools, sub)
+    reported.clear()
+    pool.bind(lambda job, outcome: reported.append((job, outcome)))
+    pool.submit(_round(sub, tasks, [3]))
+    _wait(lambda: reported, "the outcome")
+    [(_, result)] = reported
+    assert not isinstance(result, Committed) and result.outputs.out == 3
+
+
+def test_runner_reads_a_committed_report_through_the_store(tmp_path, tasks, pools):
+    """A `GraphRunner` driven over a ``by_reference`` pool holds each job's `Committed` and reads
+    its result through the store"""
+    sub = _submitter(tmp_path)
+    pool = _warm(tmp_path, pools, sub, by_reference=True)
+    from pydra.engine.portable.store import Committed
+
+    runner = _drive(sub, tasks.Many(xs=[1, 2]), pool)
+    assert runner.done and not runner.failed
+    assert sorted(type(o).__name__ for _, o in runner.reported) == ["Committed"] * 2
+    for job, committed in runner.reported:
+        assert job.committed == committed and isinstance(committed, Committed)
+        assert job.result().outputs.out == job.task.x
+
+
 def test_content_fault_reported_as_the_jobs_errored_result(tmp_path, tasks, pools):
     """A task that raises is ``failed`` with a content fault; the pool reports the job's own errored
     result (its ``_error.json``), not a bare ``Failed``."""
