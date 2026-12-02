@@ -2,6 +2,7 @@
 
 import hashlib
 
+import numpy
 import pytest
 
 from fileformats.generic import File
@@ -348,6 +349,40 @@ def test_walk_packages_are_sorted(monkeypatch):
     walk = task_record(Add(a=1))["walk"]
     assert walk["user_packages"] == ["a", "b"]
     assert walk["library_packages"] == ["c", "d"]
+
+
+def _add(a: int) -> int:
+    return a + 1
+
+
+def _add_numpy(a: int) -> int:
+    return int(numpy.add(a, 1))
+
+
+def test_versioned_task_record_ignores_user_packages(monkeypatch):
+    """A task with a declared version whose walk recorded no reference has no package
+    overrides in ``walk``, so ``PYDRA_USER_PACKAGES`` does not change its checksum"""
+    monkeypatch.delenv("PYDRA_USER_PACKAGES", raising=False)
+    versioned = python.define(_add, version="1")
+    unset = task_record(versioned(a=1))
+    assert unset["task"]["refs"] == []
+    monkeypatch.setenv("PYDRA_USER_PACKAGES", "zeta,-numpy")
+    record = task_record(versioned(a=1))
+    assert record["walk"]["user_packages"] == []
+    assert record["walk"]["library_packages"] == []
+    assert record == unset
+    assert versioned(a=1)._checksum == record_checksum(unset)
+
+
+def test_unversioned_task_record_keeps_user_packages(monkeypatch):
+    """A task without a declared version, and a versioned one whose walk recorded a
+    reference, keep the overrides in ``walk``"""
+    monkeypatch.setenv("PYDRA_USER_PACKAGES", "zeta,-numpy")
+    for task in (python.define(_add)(a=1), python.define(_add_numpy, version="1")(a=1)):
+        walk = task_record(task)["walk"]
+        assert walk["user_packages"] == ["zeta"]
+        assert walk["library_packages"] == ["numpy"]
+    assert task_record(task)["task"]["refs"]
 
 
 def test_hash_changes_with_no_executor_name():
