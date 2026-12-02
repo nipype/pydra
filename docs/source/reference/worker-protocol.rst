@@ -107,6 +107,22 @@ is older than ``stale_after`` on the storage clock; takeover renames the holder'
 so of several takers exactly one succeeds, and a holder that was taken over learns it at its next
 heartbeat or when it calls ``prove()``.
 
+A named lease may also be taken under an open directory:
+``DirectoryLease.at("name.lease", settings, directory=storage_dir, mode=0o750)``, where
+``storage_dir`` is a descriptor-backed :class:`~pydra.utils.storagedir.StorageDir` (POSIX; a
+path-backed one, as on Windows, is refused with ``PlatformUnsupported``). While taken, the lease
+works through a handle of the directory of its own, made for each take and closed at release, so
+closing ``storage_dir`` does not affect it. Every operation of the
+lease, the storage probe included, goes through that handle and follows no symlink: a symlink at
+the lease's name is judged and removed as a stale legacy lock, and one where a holder's token
+directory should be is cleared as remains, never followed. The lease keeps working after the
+directory's path is renamed, and its on-disk form is the path form's. It is beaten by its own
+thread, not by a ``LeaseBeater``. ``mode`` gives the lease and token directories that mode whatever
+the umask, for both forms. A lease made without either has the same on-disk form and makes the
+same creating, removing and renaming calls as before, with one change for both forms: a regular
+file where a holder's token directory should be is cleared as stale remains, where a path lease
+used to raise ``NotADirectoryError``.
+
 ``pool.json`` records the four staleness fields of the pool's ``LeaseSettings`` (``stale_after``,
 ``renew_fraction``, ``attribute_delay``, ``timeout``); a process whose settings differ in any of
 them refuses the pool. ``attribute_delay`` is how late a client may see a directory's mtime;

@@ -28,6 +28,7 @@ from ._version import __version__
 logger = logging.getLogger("pydra")
 if ty.TYPE_CHECKING:
     from pydra.compose.base import Task, Field  # noqa
+    from pydra.utils.storagedir import StorageDir
     from pydra.compose import workflow
 
 
@@ -78,7 +79,9 @@ result is ``0o644 & ~umask``"""
 
 
 @contextlib.contextmanager
-def atomic_write(path: os.PathLike, mode: str = "wb") -> ty.Iterator[ty.IO]:
+def atomic_write(
+    path: os.PathLike, mode: str = "wb", *, directory: "StorageDir | None" = None
+) -> ty.Iterator[ty.IO]:
     """Open a temporary file beside ``path`` and move it over ``path`` on success.
 
     The destination is replaced with ``os.replace`` only after the file has been
@@ -90,21 +93,43 @@ def atomic_write(path: os.PathLike, mode: str = "wb") -> ty.Iterator[ty.IO]:
     Parameters
     ----------
     path : os.PathLike
-        the final name of the file
+        the final name of the file; with ``directory``, its name there
     mode : str, optional
         ``"wb"`` (default) or ``"w"``
+    directory : StorageDir, optional
+        The open directory the file is written in, through its handle and following no
+        symlink; the file is created with ``CACHE_FILE_MODE``
     """
     path = Path(path)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, CACHE_FILE_MODE)
+    if directory is None:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, CACHE_FILE_MODE)
+
+        def replace() -> None:
+            os.replace(temporary, path)
+
+        def discard() -> None:
+            temporary.unlink(missing_ok=True)
+
+    else:
+        with directory.open_new(temporary.name, CACHE_FILE_MODE) as created:
+            fd = os.dup(created.fileno())
+
+        def replace() -> None:
+            directory.replace(temporary.name, path.name)
+
+        def discard() -> None:
+            with contextlib.suppress(FileNotFoundError):
+                directory.unlink(temporary.name)
+
     try:
         with os.fdopen(fd, mode) as fp:
             yield fp
             fp.flush()
             os.fsync(fp.fileno())
-        os.replace(temporary, path)
+        replace()
     except BaseException:
-        temporary.unlink(missing_ok=True)
+        discard()
         raise
 
 

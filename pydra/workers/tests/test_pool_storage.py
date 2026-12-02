@@ -23,6 +23,7 @@ import pytest
 
 from pydra.engine.lease import LeaseSettings
 from pydra.utils.digest import jcs
+from pydra.utils.storage import PROBE_PREFIX
 from pydra.utils.storagedir import StorageDir, StorePolicy
 from pydra.workers.pool import storage as pool_storage
 from pydra.workers.pool.storage import (
@@ -399,6 +400,8 @@ def test_every_index_outcome_settle_write_syncs(tmp_path, monkeypatch):
     (half,) = taker.move([[two]], "cpu", cause="replaced")
     taker.release()
 
+    # the lease storage probe's scratch directory is not a write of the protocol
+    events[:] = [e for e in events if PROBE_PREFIX not in e[1]]
     links = [e for e in events if e[0] == "link"]
     finals = [e[3] for e in links]
     made = {
