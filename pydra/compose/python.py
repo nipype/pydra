@@ -302,6 +302,7 @@ class PythonTask(base.Task[PythonOutputsType]):
     # task's key (`pydra.utils.identity.field_digests`).
     _batched: ty.ClassVar[ty.Callable[..., ty.Sequence[ty.Any]] | None] = None
     _units: ty.ClassVar[ty.Callable[..., float | None] | None] = None
+    _unkeyed_refusal: ty.ClassVar[str | None] = None
     _batch: ty.ClassVar[int | None] = None  # the declared most jobs of one batched call
 
     def _run(self, job: "Job[PythonTask]", rerun: bool = True) -> None:

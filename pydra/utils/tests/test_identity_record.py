@@ -1,6 +1,8 @@
 """The identity record is the preimage of the job checksum (RFC 0004 section 3.1, I1)."""
 
 import hashlib
+import typing as ty
+from pathlib import Path
 
 import numpy
 import pytest
@@ -16,6 +18,7 @@ from pydra.engine.portable.identity import (
 )
 from pydra.engine.submitter import Submitter
 from pydra.utils.digest import jcs
+from pydra.utils.general import get_fields
 from pydra.utils.identity import (
     IDENTITY_SCHEME,
     job_record,
@@ -383,6 +386,155 @@ def test_unversioned_task_record_keeps_user_packages(monkeypatch):
         assert walk["user_packages"] == ["zeta"]
         assert walk["library_packages"] == ["numpy"]
     assert task_record(task)["task"]["refs"]
+
+
+def _carried_task():
+    """A task whose ``note`` input is carried with the job and not keyed"""
+
+    def Carried(a: int, note: ty.Any, where: str = "") -> ty.Any:
+        if where:
+            Path(where, f"run-{len(list(Path(where).iterdir()))}").touch()
+        return note
+
+    return python.define(Carried, inputs={"note": python.arg(type=ty.Any, keyed=False)})
+
+
+def test_unkeyed_input_is_not_in_the_record():
+    """An input declared ``keyed=False`` is left out of the record's ``inputs`` and
+    ``task.values``, so the checksum does not depend on it"""
+    Carried = _carried_task()
+    record = task_record(Carried(a=1, note=numpy.zeros(1)))
+    assert set(record["inputs"]) == {"a", "where"}
+    assert record["task"]["values"] == []
+    assert Carried(a=1, note="x")._checksum == Carried(a=1, note="y")._checksum
+    assert Carried(a=1, note="x")._checksum != Carried(a=2, note="x")._checksum
+
+
+def test_keyed_default_keeps_field_hashes():
+    """A field left keyed hashes as before ``keyed`` existed, so no task class that
+    holds one moves"""
+    from pydra.utils.hash import hash_object
+
+    assert get_fields(_carried_task()).note.keyed is False
+    assert hash_object(python.arg(name="a", type=int, default=1)).hex() == (
+        "3d3e614168326913d3e945971056b186"
+    )
+    assert hash_object(shell.arg(name="a", type=int, argstr="-a")).hex() == (
+        "1c40a7461db7cc4a3b7e98afe6a8b0ac"
+    )
+
+
+def test_jobs_differing_only_in_unkeyed_input_are_twins(tmp_path):
+    """Two jobs whose inputs differ only in an unkeyed one have one checksum: one runs
+    and the other takes its result"""
+    Carried = _carried_task()
+    runs = tmp_path / "runs"
+    runs.mkdir()
+
+    @workflow.define
+    def Twins(notes: list, where: str) -> list:
+        return workflow.add(Carried(a=1, where=where).split(note=notes)).out
+
+    outputs = Twins(notes=["x", "y"], where=str(runs))(
+        cache_root=tmp_path / "cache", worker="debug"
+    )
+    assert len(list(runs.iterdir())) == 1
+    assert outputs.out in (["x", "x"], ["y", "y"])
+
+
+def test_unkeyed_input_reaches_the_worker(any_worker, tmp_path):
+    """An unkeyed input is carried with the job to the worker that runs it"""
+    outputs = _carried_task()(a=1, note="carried")(
+        cache_root=tmp_path, worker=any_worker
+    )
+    assert outputs.out == "carried"
+
+
+@python.define
+def _Inc(a: int, b: int) -> int:
+    return a + b
+
+
+@pytest.mark.parametrize("arg", [workflow.arg, python.arg])
+def test_unkeyed_workflow_input_is_refused(arg):
+    """A workflow input feeds keyed inputs of its nodes, so it cannot be unkeyed, whatever
+    field class declares it: a workflow that would serve ``Wf(a=1, b=10)``'s result to
+    ``Wf(a=1, b=20)`` cannot be defined"""
+    from pydra.compose.base import UnkeyedInputError
+
+    with pytest.raises(UnkeyedInputError, match=r"\['b'\] of Wf.*keyed inputs.*Keep"):
+
+        @workflow.define(inputs={"b": arg(type=int, keyed=False)})
+        def Wf(a: int, b: int) -> int:
+            return workflow.add(_Inc(a=a, b=b)).out
+
+
+def test_unkeyed_workflow_class_input_is_refused():
+    """The class form of a workflow refuses an unkeyed input too"""
+    from pydra.compose.base import UnkeyedInputError
+
+    with pytest.raises(UnkeyedInputError, match=r"\['b'\]"):
+
+        @workflow.define
+        class Wf(workflow.Task["Wf.Outputs"]):
+            a: int
+            b: int = python.arg(keyed=False)
+
+            @staticmethod
+            def constructor(a: int, b: int) -> int:
+                return workflow.add(_Inc(a=a, b=b)).out
+
+            class Outputs(workflow.Outputs):
+                out: int
+
+
+def test_unkeyed_shell_input_is_refused():
+    """A shell input reaches the command line, so it cannot be unkeyed: a task that would
+    serve ``echo 1 X``'s output to ``echo 1 Y`` cannot be defined"""
+    from pydra.compose.base import UnkeyedInputError
+
+    with pytest.raises(UnkeyedInputError, match=r"\['n'\].*command line.*Keep"):
+        shell.define(
+            "echo <a:int>",
+            inputs={"n": shell.arg(type=str, argstr="", keyed=False)},
+        )
+
+
+def test_keyed_set_after_definition_on_a_workflow_changes_nothing(tmp_path):
+    """A workflow's inputs are keyed whatever its fields say later: unkeying one after the
+    task is defined leaves the checksums distinct and each result its own"""
+
+    @workflow.define
+    def Wf(a: int, b: int) -> int:
+        return workflow.add(_Inc(a=a, b=b)).out
+
+    get_fields(Wf).b.keyed = False
+    assert "b" in task_record(Wf(a=1, b=10))["inputs"]
+    assert Wf(a=1, b=10)._checksum != Wf(a=1, b=20)._checksum
+    cache = tmp_path / "cache"
+    assert Wf(a=1, b=10)(cache_root=cache, worker="debug").out == 11
+    assert Wf(a=1, b=20)(cache_root=cache, worker="debug").out == 21
+
+
+def test_keyed_set_after_definition_on_a_shell_task_changes_nothing(tmp_path):
+    """A shell task's inputs are keyed whatever its fields say later"""
+    Echo = shell.define("echo <a:int> <n:str>")
+    get_fields(Echo).n.keyed = False
+    assert "n" in task_record(Echo(a=1, n="X"))["inputs"]
+    assert Echo(a=1, n="X")._checksum != Echo(a=1, n="Y")._checksum
+    cache = tmp_path / "cache"
+    assert Echo(a=1, n="X")(cache_root=cache).stdout == "1 X\n"
+    assert Echo(a=1, n="Y")(cache_root=cache).stdout == "1 Y\n"
+
+
+def test_keyed_set_after_definition_on_a_python_task_takes_effect():
+    """A Python task reads ``keyed`` where its key is computed, so unkeying a field after
+    the task is defined is the same as declaring it unkeyed"""
+    Carried = _carried_task()
+    get_fields(Carried).note.keyed = True
+    assert Carried(a=1, note="x")._checksum != Carried(a=1, note="y")._checksum
+    get_fields(Carried).note.keyed = False
+    assert Carried(a=1, note="x")._checksum == Carried(a=1, note="y")._checksum
 
 
 def test_hash_changes_with_no_executor_name():

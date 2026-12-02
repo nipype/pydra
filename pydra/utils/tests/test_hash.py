@@ -2748,3 +2748,40 @@ def test_by_value_factory_classes_keep_their_computed_attributes_in_another_proc
     assert expected[0] != expected[1]
     child = _digests_in_subprocess(tmp_path, module, classes)
     assert [d for d, _ in child] == expected
+
+
+def test_hash_if_set_defaults_are_checked():
+    """A ``hash_if_set`` field needs a ``None`` or bool default, refused when it is defined;
+    a value equal to but not identical with its default is hashed, and an array value does
+    not raise"""
+    import attrs
+    import numpy as np
+
+    from pydra.compose import python
+    from pydra.utils.hash import hash_if_set_field, hashed_attribute
+
+    for bad in ([], attrs.Factory(list), 0, "x"):
+        with pytest.raises(TypeError, match="None, True or False"):
+            hash_if_set_field(bad)
+
+    @attrs.define
+    class Marked:
+        flag: ty.Any = hash_if_set_field(None)
+
+    flag = attrs.fields(Marked).flag
+    assert not hashed_attribute(flag, None)
+    assert hashed_attribute(flag, np.zeros(2))
+    assert hashed_attribute(flag, "set")
+    # an unprovided field takes the identity path: it hashes as it did before
+    provided = attrs.fields(python.arg).provided
+    assert not hashed_attribute(provided, None)
+    assert hash_object(python.arg(name="a", type=int, default=1)).hex() == (
+        "3d3e614168326913d3e945971056b186"
+    )
+
+    @attrs.define
+    class Legacy:
+        items: list = attrs.field(factory=list, metadata={"hash_if_set": True})
+
+    with pytest.raises(TypeError, match="None, True or False"):
+        hashed_attribute(attrs.fields(Legacy).items, [])
