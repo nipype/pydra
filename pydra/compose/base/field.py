@@ -190,7 +190,7 @@ class Unfilled(enum.Enum):
 
 def _strip_type(type_: ty.Any, self: "Field") -> ty.Any:
     """Strip the metadata of an annotated type, recording a ``ProvidedBy`` marker as the
-    field's ``provided``"""
+    field's ``provided`` and ``provider_keyed``"""
     type_ = default_if_none(ty.Any)(type_)
     if ty.get_origin(type_) is ty.Annotated:
         from pydra.engine.resident import ProvidedBy
@@ -203,6 +203,7 @@ def _strip_type(type_: ty.Any, self: "Field") -> ty.Any:
                         f"{meta.name!r}"
                     )
                 self.provided = meta.name
+                self.provider_keyed = self.provider_keyed and meta.keyed
     return strip_annotated(type_)
 
 
@@ -247,12 +248,16 @@ class Field:
         The name of the provider of the field's value (RFC 0005 section 3.1): the field's
         value is the spec, hashed like any input, and the task function receives the
         state the provider loads from it. ``Provided[T, name]`` is the same marker
+    provider_keyed: bool, optional
+        Whether the provider's name enters the identity record, by default True;
+        ``Annotated[T, ProvidedBy(name, keyed=False)]`` is the same marker
     """
 
     name: str | None = None
     # Hashed with the field only when not its default (see `pydra.utils.hash`), so the hash
     # of a field that is not provided is as it was
     provided: str | None = hash_if_set_field(None)
+    provider_keyed: bool = hash_if_set_field(True)
     type: ty.Type[ty.Any] = attrs.field(
         validator=is_type,
         default=ty.Any,

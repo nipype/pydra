@@ -13,6 +13,7 @@ from pydra.engine.resident import (
     Device,
     Footprint,
     Provided,
+    ProvidedBy,
     provided_fields,
     ResidentKey,
     ResidentSet,
@@ -21,6 +22,8 @@ from pydra.engine.resident import (
 )
 from pydra.engine.job import Job
 from pydra.utils.digest import digest
+from pydra.utils.hash import hash_object
+from pydra.utils.identity import task_record
 
 # the test module is not importable by name in a worker process: send it by value
 cp.register_pickle_by_value(sys.modules[__name__])
@@ -212,6 +215,79 @@ def test_provided_is_hashed_when_set():
 
     sums = {make(dict), make(Provided[dict, "toy"]), make(Provided[dict, "other"])}
     assert len(sums) == 3
+
+
+def _embed_task(provider: ty.Any):
+    def embed(x: int, model: provider) -> tuple[int, str, int]:
+        return x, model.token, model.pid
+
+    return python.define(embed)
+
+
+def test_unkeyed_provider_name_is_not_in_the_record():
+    """A field whose ``ProvidedBy`` is ``keyed=False`` is recorded as provided, but not by
+    whom: one checksum whatever the provider's name, never a plain field's, and the spec
+    stays keyed"""
+    unkeyed = _embed_task(ty.Annotated[dict, ProvidedBy("toy", keyed=False)])
+    renamed = _embed_task(ty.Annotated[dict, ProvidedBy("other", keyed=False)])
+    plain = _embed_task(dict)
+    keyed = _embed_task(Provided[dict, "toy"])
+    record = task_record(unkeyed(x=1, model={"id": "m"}))
+    assert "provided" in record["task"]
+    assert "model" in record["inputs"]
+    checksum = unkeyed(x=1, model={"id": "m"})._checksum
+    assert checksum == renamed(x=1, model={"id": "m"})._checksum
+    assert checksum != plain(x=1, model={"id": "m"})._checksum
+    assert checksum != keyed(x=1, model={"id": "m"})._checksum
+    assert checksum != unkeyed(x=1, model={"id": "n"})._checksum
+    assert python.arg(provided="toy", provider_keyed=False).provider_keyed is False
+
+
+def _kind(model: ty.Any) -> str:
+    return type(model).__name__
+
+
+def test_unkeyed_provided_field_never_shares_a_plain_fields_result(tmp_path):
+    """A task whose field becomes provided by an unkeyed provider receives the loaded state,
+    not the result its plain version stored for the spec"""
+    plain = python.define(_kind)
+    provided = python.define(
+        _kind,
+        inputs={"model": python.arg(provided="toy", provider_keyed=False)},
+    )
+    spec = {"id": "m1"}
+    with Submitter(cache_root=tmp_path, providers=[ToyProvider()]) as sub:
+        assert sub(plain(model=spec)).outputs.out == "dict"
+        assert sub(provided(model=spec)).outputs.out == "ToyModel"
+
+
+def test_keyed_provided_default_unchanged():
+    """A provider is keyed by default: ``task.provided``, the marker and the field hash as
+    they did before ``keyed`` existed"""
+    task = _embed_task(Provided[dict, "toy"])(x=1, model={"id": "m"})
+    assert task_record(task)["task"]["provided"] == (
+        "py@1:0a973bbcf1b923157b31d18c92c5ac27"
+    )
+    assert ProvidedBy("toy").keyed is True
+    assert hash_object(ProvidedBy("toy")).hex() == "2348d2232843e50ac8c3ffc224de1452"
+    assert hash_object(python.arg(provided="toy")).hex() == (
+        "598abe41e447443d9e41ed2064900838"
+    )
+
+
+def test_unkeyed_provider_still_loads_and_is_resident(tmp_path):
+    """An unkeyed provider loads the state as a keyed one does, once per spec, and the
+    job's residency names it"""
+    Embed = _embed_task(ty.Annotated[dict, ProvidedBy("toy", keyed=False)])
+    task = Embed(x=1, model={"id": "m1"})
+    assert provided_fields(task) == [("model", "toy")]
+    job = Job(task, submitter=Submitter(providers=[ToyProvider()]), name="e")
+    assert residency_digest(job) is not None
+    with Submitter(cache_root=tmp_path, providers=[ToyProvider()]) as sub:
+        r1 = sub(Embed(x=1, model={"id": "m1"}))
+        r2 = sub(Embed(x=2, model={"id": "m1"}))
+    assert LOADS == ["m1"]
+    assert r1.outputs.out[1] == r2.outputs.out[1]
 
 
 class ExplodingProvider(ToyProvider):

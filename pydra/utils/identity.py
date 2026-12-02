@@ -138,10 +138,11 @@ def field_digests(
         if "Outputs" in carried
         else type_digest(task.Outputs, cache)
     )
-    # which provider fills a field is part of the task's interface (RFC 0005 section
-    # 3.1); keyed only when a field is provided, so other records are as they were
+    # which fields are provided, and by whom, is part of the task's interface (RFC 0005
+    # section 3.1); an unkeyed provider is recorded as "". Keyed only when a field is
+    # provided, so other records are as they were
     if provided := {
-        f.name: f.provided
+        f.name: f.provided if f.provider_keyed else ""
         for f in fields.values()
         if getattr(f, "provided", None) is not None
     }:

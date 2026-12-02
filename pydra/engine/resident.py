@@ -18,6 +18,8 @@ from contextlib import ExitStack, contextmanager
 
 import attrs
 
+from pydra.utils.hash import hash_if_set_field
+
 if ty.TYPE_CHECKING:
     from pydra.engine.job import Job
     from pydra.engine.submitter import Submitter
@@ -65,9 +67,11 @@ class Footprint:
 
 @attrs.frozen
 class ProvidedBy:
-    """The ``Annotated`` marker that names the provider of a field's value"""
+    """The ``Annotated`` marker that names the provider of a field's value. With
+    ``keyed=False`` the provider's name is left out of the task's identity record."""
 
     name: str
+    keyed: bool = hash_if_set_field(True)
 
 
 class Provided:

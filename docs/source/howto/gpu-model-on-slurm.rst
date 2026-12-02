@@ -67,6 +67,13 @@ The provider must be importable by the workers (define it in a module on their `
 not in a notebook cell), and ``version()`` must return the same string wherever it runs: placement
 decisions recorded for a residency bind only the code that recorded them.
 
+The provider's name is part of the checksum too, so renaming a provider recomputes its tasks. When
+the spec already says everything that decides the result, annotate the field
+``Annotated[T, ProvidedBy(name, keyed=False)]`` (or declare it ``python.arg(provided=name,
+provider_keyed=False)``): the record still says that the field is provided, so the task never
+shares a result with its unprovided version, but not by whom, and the provider still loads and
+keeps the state.
+
 
 Describe the workers
 --------------------
