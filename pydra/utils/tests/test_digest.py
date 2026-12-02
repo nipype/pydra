@@ -16,6 +16,7 @@ from pydra.utils.digest import (
     digest,
     digest_form,
     fileset_digest,
+    is_unversioned_digest,
     jcs,
     lookup_tag,
     register_codec,
@@ -202,6 +203,23 @@ def test_register_digest():
         digest(R())
     with pytest.raises(ValueError):
         digest([R()])
+
+
+def test_register_digest_versioned():
+    """``versioned`` defaults to True, is set by a registration or a replacement, and is
+    kept when a codec is registered for the type afterwards"""
+
+    class S:
+        pass
+
+    register_digest(S, lambda s: "s@1:" + "0" * 64)
+    assert not is_unversioned_digest(S)
+    register_digest(S, lambda s: "s@1:" + "0" * 64, replace=True, versioned=False)
+    assert is_unversioned_digest(S)
+    register_codec(S, "test.versioned.S", lambda s: {}, lambda d: S())
+    assert is_unversioned_digest(S)
+    assert digest(S()) == "s@1:" + "0" * 64
+    assert not is_unversioned_digest(int)
 
 
 def test_jcs_rfc8785_vectors():
