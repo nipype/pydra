@@ -1,4 +1,4 @@
-from .field import Field, Arg, Out, NO_DEFAULT
+from .field import Field, Arg, Out, NO_DEFAULT, UnkeyedInputError
 from .helpers import (
     ensure_field_objects,
     parse_doc_string,
@@ -16,6 +16,7 @@ __all__ = [
     "Arg",
     "Out",
     "NO_DEFAULT",
+    "UnkeyedInputError",
     "ensure_field_objects",
     "parse_doc_string",
     "extract_function_inputs_and_outputs",

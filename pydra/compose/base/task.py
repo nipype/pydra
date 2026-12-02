@@ -19,7 +19,7 @@ from pydra.utils.general import (
     attrs_values,
 )
 from pydra.utils.hash import Cache, TaskFunction, hash_single, register_serializer
-from .field import Field, Arg, Out
+from .field import Field, Arg, Out, is_keyed
 
 if ty.TYPE_CHECKING:
     from pydra.engine.job import Job
@@ -194,6 +194,10 @@ class Task(ty.Generic[OutputsType]):
 
     RESERVED_FIELD_NAMES = ("split", "combine")
     BASE_ATTRS = ()
+    # why this kind of task refuses an unkeyed input (`build_task_class`); None: accepts it
+    _unkeyed_refusal: ty.ClassVar[str | None] = (
+        "only a Python task's function receives its inputs alone"
+    )
 
     def __call__(
         self,
@@ -589,11 +593,12 @@ class Task(ty.Generic[OutputsType]):
         ]
 
     def _checksum_inputs(self, hashed: bool = True) -> dict[str, ty.Any]:
-        """The inputs that enter the checksum, as they are hashed or as they are set."""
+        """The inputs that enter the checksum, as they are hashed or as they are set: the
+        keyed inputs that are set."""
         inputs = {}
         for field in get_fields(self):
-            if isinstance(field, Out):
-                continue  # Skip output fields
+            if isinstance(field, Out) or not is_keyed(self, field):
+                continue
             # removing values that are not set from hash calculation
             if getattr(self, field.name) is attrs.NOTHING:
                 continue
