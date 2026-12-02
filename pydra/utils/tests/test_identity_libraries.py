@@ -15,9 +15,11 @@ from packaging.version import Version
 
 from pydra.compose import python
 from pydra.engine import context
+from pydra.utils import digest as digest_module
 from pydra.utils import hash as hash_module
+from pydra.utils.digest import register_digest
 from pydra.utils.hash import Cache, bytes_repr, hash_function, owner_of
-from pydra.utils.identity import task_record
+from pydra.utils.identity import record_checksum, task_record
 
 FAKELIB = "def scale(a):\n    return 2 * a\n\n\nclass Thing:\n    pass\n"
 USER = (
@@ -427,3 +429,88 @@ def test_real_installed_numpy_owner():
     assert Path(numpy.__file__).resolve() in files
     assert owner_of("numpy") == ("numpy", Version(dist.version).public)
     assert hash_module.library_owner("numpy.linalg").startswith("numpy==")
+
+
+THING_DIGEST = "thing@1:" + "0" * 64
+
+
+@pytest.fixture
+def registry(monkeypatch):
+    """The digest registry as it was before the test"""
+    monkeypatch.setattr(digest_module, "_BY_TAG", dict(digest_module._BY_TAG))
+    monkeypatch.setattr(digest_module, "_BY_TYPE", dict(digest_module._BY_TYPE))
+
+
+def _thing_record(libs, value):
+    return task_record(python.define(libs.user.g)(x=value))
+
+
+def test_unversioned_registered_type_adds_no_dist_value(libs, registry):
+    """A type registered ``versioned=False`` is identified by its digest alone: the
+    distribution that owns it is not in ``task.values``"""
+    import fakelib
+
+    register_digest(fakelib.Thing, lambda _: THING_DIGEST, versioned=False)
+    record = _thing_record(libs, fakelib.Thing())
+    assert record["task"]["values"] == []
+    assert record["inputs"]["x"] == THING_DIGEST
+
+
+def test_versioned_default_keeps_dist_value(libs, registry, monkeypatch):
+    """A registered digest is versioned by default: the owner stays in ``task.values`` and
+    the record is byte-identical to one built before ``versioned=`` existed"""
+    import fakelib
+
+    monkeypatch.delenv("PYDRA_USER_PACKAGES", raising=False)
+    monkeypatch.delenv("PYDRA_CODE_HASH", raising=False)
+    register_digest(fakelib.Thing, lambda _: THING_DIGEST)
+    record = _thing_record(libs, fakelib.Thing())
+    assert record["task"]["values"] == ["dist:fakelib==1.0"]
+    # the record's digest before the option was added
+    assert record_checksum(record) == (
+        "python-5e08dd1408bf1d1304d00d64505c38a3ac568b05efab024c6a581e1b694d80fb"
+    )
+
+
+def test_unversioned_type_inside_list_adds_no_dist_value(libs, registry):
+    """An unversioned type adds no value at any depth, and is not walked into"""
+    import fakelib
+
+    register_digest(fakelib.Thing, lambda _: THING_DIGEST, versioned=False)
+    nested = [fakelib.Thing(), {"k": (fakelib.Thing(),)}]
+    assert _thing_record(libs, nested)["task"]["values"] == []
+    # a value of another type of the library beside it is still keyed
+    other = type("Other", (), {"__module__": "fakelib"})
+    values = _thing_record(libs, [fakelib.Thing(), other()])["task"]["values"]
+    assert values == ["dist:fakelib==1.0"]
+
+
+def test_record_equal_on_editable_and_index_install(
+    libs, registry, tmp_path, monkeypatch
+):
+    """The record of an unversioned type's value is the same whether its distribution is
+    installed from an index or editable from a source tree (named library code on both);
+    a versioned one differs"""
+    import fakelib
+
+    monkeypatch.setenv("PYDRA_USER_PACKAGES", "-fakelib")
+
+    def records():
+        return _thing_record(libs, fakelib.Thing())
+
+    register_digest(fakelib.Thing, lambda _: THING_DIGEST)
+    index = records()
+    source = tmp_path / "src"
+    (source / "fakelib").mkdir(parents=True)
+    (source / "fakelib" / "__init__.py").write_text(FAKELIB)
+    sys.modules["fakelib"].__file__ = str(source / "fakelib" / "__init__.py")
+    editable = {"url": source.as_uri(), "dir_info": {"editable": True}}
+    libs.install(direct=editable, files=("fakelib.pth",), top_level={})
+    assert records()["task"]["values"][0].startswith("dist:fakelib==dir:")
+    assert records() != index
+    register_digest(
+        fakelib.Thing, lambda _: THING_DIGEST, replace=True, versioned=False
+    )
+    unversioned_editable = records()
+    libs.install()
+    assert unversioned_editable == records()
