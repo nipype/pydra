@@ -19,7 +19,7 @@ from pydra.utils.typing import (
     MultiOutputFile,
     is_lazy,
 )
-from .field import Field, Arg, Out
+from .field import Field, Arg, Out, UnkeyedInputError
 from .helpers import sanitize_xor
 
 if ty.TYPE_CHECKING:
@@ -86,6 +86,14 @@ def build_task_class(
         name = klass.__name__
     if name is not None:
         name = class_name(name)
+    if (refusal := spec_type._unkeyed_refusal) is not None:
+        # the declarations, refused early; the key ignores them anyway (`is_keyed`)
+        if unkeyed := [n for n, i in inputs.items() if not getattr(i, "keyed", True)]:
+            raise UnkeyedInputError(
+                f"input(s) {unkeyed} of {name or 'the task'} cannot be keyed=False: "
+                f"{refusal}. Keep them keyed, or pass the value to a Python task node "
+                "that declares it unkeyed"
+            )
     if reserved_names := [n for n in inputs if n in spec_type.RESERVED_FIELD_NAMES]:
         raise ValueError(
             f"{reserved_names} are reserved and cannot be used for {spec_type} field names"

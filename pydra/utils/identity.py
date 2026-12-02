@@ -207,12 +207,14 @@ def library_values(task: "Task") -> list[str]:
     """The distributions that own the library types of the input values of ``task``, as
     sorted ``dist:{dist}=={identity}`` strings (RFC 0004 section 4.1). A type of the standard
     library or the engine, of user code, of no single distribution (the context records it
-    as unknown), or with an unversioned registered digest is left out."""
+    as unknown), or with an unversioned registered digest is left out, as are the values of
+    unkeyed inputs."""
+    from pydra.compose.base.field import is_keyed
     from pydra.engine.context import _value_modules
 
     modules: set[str] = set()
     for field in get_fields(task):
-        if field.name != task._executor_name:
+        if field.name != task._executor_name and is_keyed(task, field):
             _value_modules(getattr(task, field.name), modules, skip_unversioned=True)
     owners = {
         o

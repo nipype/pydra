@@ -2602,13 +2602,32 @@ def hashed_attribute(attribute: "attrs.Attribute", value: ty.Any = None) -> bool
     """Whether an attrs attribute is part of the identity of its instance: the attributes
     that take part in comparisons, except documentation (``metadata={"pydra.documentation":
     True}``, a field's ``help``), which attrs equality sees and an identity does not, and
-    an attribute marked ``hash_if_set`` while it is ``None``, so that adding such an
-    attribute leaves the hash of every object that does not set it unchanged"""
-    return (
-        bool(attribute.eq)
-        and not attribute.metadata.get("pydra.documentation", False)
-        and not (attribute.metadata.get("hash_if_set") and value is None)
+    an attribute marked ``hash_if_set`` (`hash_if_set_field`) while it is its default, so
+    that adding such an attribute leaves the hash of every object that does not set it
+    unchanged"""
+    if attribute.metadata.get("hash_if_set"):
+        _check_hash_if_set_default(attribute.name, attribute.default)
+        if value is attribute.default:
+            return False
+    return bool(attribute.eq) and not attribute.metadata.get(
+        "pydra.documentation", False
     )
+
+
+def hash_if_set_field(default: bool | None = None) -> ty.Any:
+    """An attrs field that is hashed only when it is not ``default``, which is ``None``,
+    ``True`` or ``False`` (compared by identity); any other default raises ``TypeError``.
+    """
+    _check_hash_if_set_default("a hash_if_set field", default)
+    return attrs.field(default=default, metadata={"hash_if_set": True})
+
+
+def _check_hash_if_set_default(name: str, default: ty.Any) -> None:
+    if not (default is None or isinstance(default, bool)):
+        raise TypeError(
+            f"{name} is hashed only when set, so its default must be None, True or "
+            f"False, not {default!r}"
+        )
 
 
 def bytes_repr_mapping_contents(mapping: Mapping, cache: Cache) -> Iterator[bytes]:

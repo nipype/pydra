@@ -265,6 +265,7 @@ class ShellTask(base.Task[ShellOutputsType]):
     )
 
     RESERVED_FIELD_NAMES = base.Task.RESERVED_FIELD_NAMES + ("cmdline",)
+    _unkeyed_refusal = "a shell input reaches the command line or an output template"
 
     def _run(self, job: "Job[ShellTask]", rerun: bool = True) -> None:
         """Run the shell command, through a warm environment serving this process
