@@ -425,10 +425,16 @@ def reached_modules(task: "Task") -> set[str] | None:
 def _requirements(name: str) -> frozenset[str]:
     """The installed distributions `name` requires, transitively, under the markers of
     the running interpreter (requirements of extras are not followed)"""
+    return _closure(tuple(_distributions()[name].requires), name)
+
+
+def _closure(specs: ty.Sequence[str], name: str | None = None) -> frozenset[str]:
+    """The installed distributions the requirement ``specs`` name, transitively, under the
+    markers of the running interpreter, leaving out ``name``"""
     distributions = _distributions()
-    closure, stack = set(), [name]
+    closure, stack = set(), [list(specs)]
     while stack:
-        for spec in distributions[stack.pop()].requires:
+        for spec in stack.pop():
             try:
                 requirement = Requirement(spec)
             except InvalidRequirement:
@@ -438,16 +444,92 @@ def _requirements(name: str) -> frozenset[str]:
             dep = _normalise(requirement.name)
             if dep in distributions and dep not in closure and dep != name:
                 closure.add(dep)
-                stack.append(dep)
+                stack.append(distributions[dep].requires)
     return frozenset(closure)
+
+
+ENGINE = "pydra"
+"""The name the engine is recorded under in ``packages``"""
+
+_ROOT = __name__.rsplit(".", 2)[0]
+"""The package this copy of pydra is imported as: ``pydra``, or the name a vendoring
+package gives its copy"""
+
+_HEX40 = re.compile(r"^[0-9a-f]{40}$")
+
+
+@functools.cache
+def engine_identity() -> dict[str, ty.Any] | None:
+    """The engine identity a vendoring package declares for its copy of pydra in the
+    generated ``<package>/utils/_engine.py``, as ``__engine_identity__ = {"version",
+    "commit", "requires"}`` (pydra's version, its 40-hex source commit and its declared
+    requirements); None when there is none, as for pydra installed as a distribution."""
+    try:
+        module = importlib.import_module(f"{_ROOT}.utils._engine")
+    except ModuleNotFoundError as err:
+        if err.name != f"{_ROOT}.utils._engine":
+            raise
+        return None
+    return _checked_identity(getattr(module, "__engine_identity__", None))
+
+
+def _checked_identity(identity: ty.Any) -> dict[str, ty.Any]:
+    where = f"{_ROOT}.utils._engine.__engine_identity__"
+    if not (
+        isinstance(identity, dict)
+        and set(identity) == {"version", "commit", "requires"}
+        and isinstance(identity["version"], str)
+        and identity["version"]
+        and "@" not in identity["version"]
+        and isinstance(identity["commit"], str)
+        and _HEX40.match(identity["commit"])
+        and isinstance(identity["requires"], list)
+        and all(isinstance(r, str) for r in identity["requires"])
+    ):
+        raise ValueError(
+            f"{where} must be a dict of exactly a version (no '@'), a 40-hex commit and "
+            f"a list of requirement strings, not {identity!r}"
+        )
+    for spec in identity["requires"]:
+        try:
+            Requirement(spec)
+        except InvalidRequirement as err:
+            raise ValueError(
+                f"{where} requires {spec!r}, which is not a requirement: {err}"
+            ) from err
+    return identity
+
+
+@functools.cache
+def _engine_closure() -> tuple[frozenset[str], bool]:
+    """The installed closure of the declared engine's requirements, leaving the engine
+    out, and whether an installed pydra is in it"""
+    requires = tuple(engine_identity()["requires"])
+    return _closure(requires, ENGINE), ENGINE in _closure(requires)
 
 
 def package_versions(modules: ty.Iterable[str]) -> dict[str, str | None]:
     """The identities (see `_identify`) of the distributions that installed `modules`
     and of those they require, by normalised name; a module no distribution installed
-    is listed by its name with None"""
+    is listed by its name with None. The modules of a copy of pydra that declares its
+    `engine_identity` are recorded as ``pydra: <version>@<commit>`` and the installed
+    closure of its declared requirements instead; when an installed pydra is reached
+    beside it (by a module, or through those requirements), ``pydra`` is None, so the
+    context is unknown and its result is reused by no other process."""
     distributions = _distributions()
     versions = {}
+    engine = engine_identity()
+    engine_modules = set()
+    if engine is not None:
+        engine_modules = {m for m in modules if m == _ROOT or m.startswith(_ROOT + ".")}
+        modules = set(modules) - engine_modules
+    if engine_modules:
+        deps, conflict = _engine_closure()
+        for dep in deps:
+            dist = distributions[dep]
+            if dist.identity is None:
+                _unknown(f"distribution {dist.name!r}", dist.reason)
+            versions[dep] = dist.identity
     for module in sorted(set(modules)):
         owners = _owners(module)
         if owners is None:
@@ -456,10 +538,24 @@ def package_versions(modules: ty.Iterable[str]) -> dict[str, str | None]:
             continue
         for name in owners:
             for dep in {name} | _requirements(name):
+                if engine_modules and dep == ENGINE:
+                    conflict = True
+                    continue
                 dist = distributions[dep]
                 if dist.identity is None:
                     _unknown(f"distribution {dist.name!r}", dist.reason)
                 versions[dep] = dist.identity
+    if engine_modules:
+        declared = f"{engine['version']}@{engine['commit']}"
+        # anything already under the engine's name (an unowned module called pydra) is
+        # another pydra beside the declared one
+        conflict = conflict or ENGINE in versions
+        versions[ENGINE] = None if conflict else declared
+        if conflict:
+            _unknown(
+                f"the engine {ENGINE}=={declared}",
+                "an installed pydra is reached beside it",
+            )
     return dict(sorted(versions.items()))
 
 
@@ -675,6 +771,8 @@ def clear_caches() -> None:
     read again (after installing into the running interpreter); results recorded with
     unknown versions before are then no longer reused"""
     for cached in (
+        engine_identity,
+        _engine_closure,
         _distributions,
         _package_distributions,
         _requirements,
