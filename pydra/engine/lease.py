@@ -5,6 +5,7 @@
 """
 
 import asyncio
+import contextlib
 import errno
 import getpass
 import importlib
@@ -16,6 +17,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -26,8 +28,12 @@ import weakref
 from pathlib import Path
 import attrs
 from pydra.utils.general import atomic_write
-from pydra.utils.storage import require_lease_storage, storage_now
-from pydra.utils.storagedir import IS_WINDOWS
+from pydra.utils.storage import (
+    PlatformUnsupported,
+    require_lease_storage,
+    storage_now,
+)
+from pydra.utils.storagedir import IS_WINDOWS, StorageDir, WrongKindError
 
 logger = logging.getLogger("pydra")
 
@@ -418,6 +424,162 @@ def _describe(holder: dict | None, age: float | None, anonymous: bool = False) -
     return who
 
 
+class _PathFiles:
+    """The file operations of a lease, on paths (the default form)."""
+
+    def mkdir(self, path: Path, mode: int | None = None) -> None:
+        if mode is None:
+            os.mkdir(path)
+            return
+        os.mkdir(path, mode)
+        if not IS_WINDOWS:
+            os.chmod(path, mode)
+
+    def rmdir(self, path: Path) -> None:
+        os.rmdir(path)
+
+    def unlink(self, path: Path) -> None:
+        os.unlink(path)
+
+    def rename(self, source: Path, target: Path) -> None:
+        os.rename(source, target)
+
+    def listdir(self, path: Path) -> list[str]:
+        return os.listdir(path)
+
+    def lstat(self, path: Path) -> os.stat_result:
+        return os.lstat(path)
+
+    def rmtree(self, path: Path) -> None:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return
+        if stat.S_ISDIR(st.st_mode):
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+
+    def read_text(self, path: Path) -> str:
+        return path.read_text()
+
+    def write_json(self, path: Path, record: dict) -> None:
+        with atomic_write(path, "w") as f:
+            json.dump(record, f)
+
+    def make_parent(self, lockfile: Path) -> None:
+        lockfile.parent.mkdir(parents=True, exist_ok=True)
+
+    def require_storage(self, lockfile: Path) -> None:
+        self.make_parent(lockfile)
+        require_lease_storage(lockfile.parent)
+
+    def now(self, lockfile: Path) -> float:
+        return storage_now(lockfile.parent)
+
+    def take(self) -> "_PathFiles":
+        """The operations for one take of the lease"""
+        return self
+
+    def close(self) -> None:
+        pass
+
+
+_PATH_FILES = _PathFiles()
+
+
+class _DirectoryFiles:
+    """The file operations of a lease relative to an open directory, through a handle of
+    its own (see `StorageDir`): each path below the directory is reached through
+    descriptors opened from it, no symlink is followed, and an entry of the wrong kind
+    (a symlink or a file where a directory is expected) is a `NotADirectoryError`."""
+
+    def __init__(self, directory: StorageDir, own: bool = False):
+        self.directory = directory.dup() if own else directory
+        self.base = Path(directory.path)
+        self.own = own
+
+    def take(self) -> "_DirectoryFiles":
+        """The operations for one take of the lease, through a handle of its own"""
+        return _DirectoryFiles(self.directory, own=True)
+
+    def close(self) -> None:
+        if self.own:
+            self.directory.close()
+
+    @contextlib.contextmanager
+    def _open(self, path: Path) -> ty.Iterator[tuple[StorageDir, str]]:
+        """The open parent of ``path`` and its last component"""
+        *parents, name = path.relative_to(self.base).parts
+        try:
+            with contextlib.ExitStack() as stack:
+                here = self.directory
+                for part in parents:
+                    here = stack.enter_context(here.child(part))
+                yield here, name
+        except WrongKindError as err:
+            raise NotADirectoryError(errno.ENOTDIR, str(err), str(path)) from err
+
+    @contextlib.contextmanager
+    def _opened(self, path: Path) -> ty.Iterator[StorageDir]:
+        with self._open(path) as (parent, name), parent.child(name) as here:
+            yield here
+
+    def mkdir(self, path: Path, mode: int | None = None) -> None:
+        with self._open(path) as (parent, name):
+            parent.mkdir(name, mode)
+
+    def rmdir(self, path: Path) -> None:
+        with self._open(path) as (parent, name):
+            parent.rmdir(name)
+
+    def unlink(self, path: Path) -> None:
+        with self._open(path) as (parent, name):
+            parent.unlink(name)
+
+    def rename(self, source: Path, target: Path) -> None:
+        with self._open(source) as (src, old), self._open(target) as (dst, new):
+            src.rename(old, dst, new)
+
+    def listdir(self, path: Path) -> list[str]:
+        with self._opened(path) as here:
+            return here.names()
+
+    def lstat(self, path: Path) -> os.stat_result:
+        with self._open(path) as (parent, name):
+            return parent.lstat(name)
+
+    def rmtree(self, path: Path) -> None:
+        with contextlib.suppress(OSError), self._open(path) as (parent, name):
+            if stat.S_ISDIR(parent.lstat(name).st_mode):
+                parent.remove_tree(name)
+            else:
+                parent.unlink(name)
+
+    def read_text(self, path: Path) -> str:
+        with self._open(path) as (parent, name), parent.open_read(name) as f:
+            return f.read().decode()
+
+    def write_json(self, path: Path, record: dict) -> None:
+        with self._open(path) as (parent, name):
+            with atomic_write(name, "w", directory=parent) as f:
+                json.dump(record, f)
+
+    def make_parent(self, lockfile: Path) -> None:
+        pass  # the open directory is the parent
+
+    def require_storage(self, lockfile: Path) -> None:
+        require_lease_storage(self.directory)
+
+    def now(self, lockfile: Path) -> float:
+        return storage_now(self.directory)
+
+
+_LeaseFiles = ty.Union[_PathFiles, "_DirectoryFiles"]
+"""The file operations a lease makes: on paths, or relative to an open directory"""
+
+
 class _Heartbeat(threading.Thread):
     """Renews a lease by making ``beat-<n+1>`` and removing ``beat-<n>`` in the holder's
     token directory, which moves the directory's mtime on the storage. A beat that
@@ -426,10 +588,20 @@ class _Heartbeat(threading.Thread):
     def __init__(self, lease: "DirectoryLease", token_dir: Path):
         super().__init__(name=f"pydra-lease-{token_dir.parent.name}", daemon=True)
         self.lease = lease
+        self.files = lease._files
         self.token_dir = token_dir
         self.stopped = threading.Event()
+        # the take's operations, closed by this thread when the release did not wait for it
+        self.close_on_exit: _LeaseFiles | None = None
 
     def run(self):
+        try:
+            self._beat()
+        finally:
+            if self.close_on_exit is not None:
+                self.close_on_exit.close()
+
+    def _beat(self):
         settings = self.lease.settings
         interval = settings.renew_interval
         beat = 0
@@ -439,8 +611,11 @@ class _Heartbeat(threading.Thread):
             if self.stopped.wait(max(0.0, due - time.monotonic())):
                 return
             try:
-                os.mkdir(self.token_dir / f"beat-{beat + 1}")
-            except OSError as err:
+                self.files.mkdir(self.token_dir / f"beat-{beat + 1}")
+            except Exception as err:
+                if not isinstance(err, OSError):
+                    self.lease._lose(f"its heartbeat failed ({err!r})")
+                    return
                 if err.errno == errno.ENOENT or err.errno == _ESTALE:
                     self.lease._lose("its holder directory was removed")
                     return
@@ -455,7 +630,7 @@ class _Heartbeat(threading.Thread):
                 )
                 continue
             try:
-                os.rmdir(self.token_dir / f"beat-{beat}")
+                self.files.rmdir(self.token_dir / f"beat-{beat}")
             except OSError:
                 pass
             beat += 1
@@ -463,7 +638,7 @@ class _Heartbeat(threading.Thread):
 
 
 def _newest_mtime(
-    lockfile: Path, entries: list[str]
+    lockfile: Path, entries: list[str], files: _LeaseFiles = _PATH_FILES
 ) -> tuple[float | None, OSError | None]:
     """The newest mtime of the lease at ``lockfile``, its entries and theirs (the holder
     record and heartbeats), so a renewal shows even where a directory's own mtime is
@@ -477,17 +652,17 @@ def _newest_mtime(
     for entry in entries:
         paths.append(lockfile / entry)
         try:
-            paths.extend(lockfile / entry / e for e in os.listdir(paths[-1]))
+            paths.extend(lockfile / entry / e for e in files.listdir(paths[-1]))
         except OSError:
             pass
     for path in paths:
         try:
-            mtimes.append(os.lstat(path).st_mtime)
+            mtimes.append(files.lstat(path).st_mtime)
         except OSError as err:
             if err.errno not in (errno.ENOENT, errno.ENOTDIR, _ESTALE):
                 unreadable = err
     try:  # read again after listing, so a takeover renamed meanwhile shows
-        mtimes.append(os.lstat(lockfile).st_mtime)
+        mtimes.append(files.lstat(lockfile).st_mtime)
     except FileNotFoundError:
         return None, unreadable
     except OSError as err:
@@ -553,6 +728,17 @@ class DirectoryLease:
         When, on ``monotonic``, an earlier lease object of the same ``lockfile`` began
         seeing the refusals `LeaseRefused` bounds (its `refusing_since`), so a caller
         that makes a lease per attempt still reaches the bound.
+    directory : StorageDir, optional
+        The open directory ``lockfile`` is directly in, descriptor-backed (POSIX; a
+        path-backed one raises `PlatformUnsupported`). While taken, the lease works
+        through a handle of its own, closed at release, so closing ``directory`` does not
+        affect it. Every operation, the storage
+        probe included, goes through that handle and follows no symlink, and the lease
+        keeps working after the directory's path is renamed. Such a lease is beaten by its
+        own thread. None: ``lockfile`` is a path.
+    mode : int, optional
+        The mode the lease and token directories are made with, whatever the umask;
+        None: the default mode under the umask.
     """
 
     exclusive: ty.ClassVar[bool] = True
@@ -568,6 +754,8 @@ class DirectoryLease:
         default="thread", kw_only=True, validator=attrs.validators.in_(_BEATS)
     )
     refused_since: float | None = attrs.field(default=None, kw_only=True, repr=False)
+    directory: StorageDir | None = attrs.field(default=None, kw_only=True, repr=False)
+    mode: int | None = attrs.field(default=None, kw_only=True)
     broke: list[dict] = attrs.field(factory=list, init=False, repr=False)
     lost: str | None = attrs.field(default=None, init=False, repr=False)
     _token: str | None = attrs.field(default=None, init=False, repr=False)
@@ -586,11 +774,38 @@ class DirectoryLease:
     _cap: float | None = attrs.field(default=None, init=False, repr=False)
     _delay: float = attrs.field(default=POLL_MIN, init=False, repr=False)
     _waiting: bool = attrs.field(default=False, init=False, repr=False)
+    _files: _LeaseFiles = attrs.field(default=_PATH_FILES, init=False, repr=False)
+    _idle: _LeaseFiles = attrs.field(default=_PATH_FILES, init=False, repr=False)
+
+    def __attrs_post_init__(self) -> None:
+        if self.directory is None:
+            return
+        if not isinstance(self.directory, StorageDir):
+            raise TypeError(
+                f"directory must be a pydra StorageDir, not {type(self.directory).__name__}"
+            )
+        if not self.directory.descriptor_backed:
+            raise PlatformUnsupported(
+                errno.ENOTSUP,
+                "a lease under an open directory needs descriptor-relative file "
+                f"operations, which this platform ({sys.platform}) lacks; use a path lease",
+                self.directory.path,
+            )
+        if self.lockfile.parent != Path(self.directory.path):
+            raise ValueError(
+                f"the lease {self.lockfile} is not directly in {self.directory.path}"
+            )
+        if self.beat != "thread":
+            raise ValueError(
+                "a lease under an open directory is beaten by its own thread "
+                f"(beat='thread'), not beat={self.beat!r}"
+            )
+        self._files = self._idle = _DirectoryFiles(self.directory)
 
     @classmethod
     def at(
         cls,
-        lockfile: Path,
+        lockfile: "Path | str",
         settings: LeaseSettings,
         *,
         beat: ty.Literal["thread", "external"] = "thread",
@@ -598,13 +813,19 @@ class DirectoryLease:
         monotonic: ty.Callable[[], float] = time.monotonic,
         sleep: ty.Callable[[float], None] = time.sleep,
         refused_since: float | None = None,
+        directory: StorageDir | None = None,
+        mode: int | None = None,
     ) -> "DirectoryLease":
         """A named lease: the lease directory ``lockfile``, guarding no job.
 
         Parameters
         ----------
-        lockfile : Path
-            The lease directory.
+        lockfile : Path or str
+            The lease directory; with ``directory``, its name there (one path component).
+        directory : StorageDir, optional
+            See `DirectoryLease`.
+        mode : int, optional
+            See `DirectoryLease`.
         settings : LeaseSettings
             How the lease beats, ages and waits.
         beat : "thread" or "external"
@@ -614,6 +835,14 @@ class DirectoryLease:
         refused_since : float, optional
             See `DirectoryLease`.
         """
+        if directory is not None:
+            name = os.fspath(lockfile)
+            if Path(name).name != name or name in ("", ".", ".."):
+                raise ValueError(
+                    f"{name!r} is not one path component: a lease under an open "
+                    "directory is named by one"
+                )
+            lockfile = Path(directory.path) / name
         return cls(
             None,
             None,
@@ -624,6 +853,8 @@ class DirectoryLease:
             sleep=sleep,
             beat=beat,
             refused_since=refused_since,
+            directory=directory,
+            mode=mode,
         )
 
     @property
@@ -662,14 +893,14 @@ class DirectoryLease:
             return False
         proof = self.lockfile / self._token / f"proof-{uuid.uuid4().hex}"
         try:
-            os.mkdir(proof)
+            self._files.mkdir(proof)
         except OSError as err:
             if err.errno == errno.ENOENT or err.errno == _ESTALE:
                 self._lose("its holder directory was removed")
                 return False
             return True  # not shown lost; the heartbeat judges a lasting failure
         try:
-            os.rmdir(proof)
+            self._files.rmdir(proof)
         except OSError:
             pass
         return True
@@ -679,11 +910,18 @@ class DirectoryLease:
     def _now(self) -> float:
         if self.clock is not None:
             return self.clock()
-        return storage_now(self.lockfile.parent)
+        return self._files.now(self.lockfile)
 
     def _prepare(self) -> None:
-        self.lockfile.parent.mkdir(parents=True, exist_ok=True)
-        require_lease_storage(self.lockfile.parent)
+        if self._files is self._idle:
+            self._files = self._idle.take()
+        try:
+            self._files.require_storage(self.lockfile)
+        except BaseException:
+            files, self._files = self._files, self._idle
+            if files is not self._idle:
+                files.close()
+            raise
         self.broke, self.lost, self._last_seen = [], None, (None, None)
         self._newest_seen, self._refused = None, None
         self._delay = self.settings.poll_min
@@ -698,11 +936,11 @@ class DirectoryLease:
     def _try_take(self) -> bool:
         """Make the lease directory and record this process in it; whether it is held."""
         try:
-            os.mkdir(self.lockfile)
+            self._files.mkdir(self.lockfile, self.mode)
         except FileExistsError:
             return False
         except FileNotFoundError:
-            self.lockfile.parent.mkdir(parents=True, exist_ok=True)
+            self._files.make_parent(self.lockfile)
             return False
         except PermissionError as err:
             if not _delete_pending(err):
@@ -712,7 +950,7 @@ class DirectoryLease:
         token = uuid.uuid4().hex
         token_dir = self.lockfile / token
         try:
-            os.mkdir(token_dir)
+            self._files.mkdir(token_dir, self.mode)
         except OSError as err:
             # the lease was removed as empty by a process taking it over or
             # releasing; APFS answers EINVAL instead of ENOENT when the rmdir races
@@ -724,20 +962,20 @@ class DirectoryLease:
                 return False
             raise
         try:
-            others = [e for e in os.listdir(self.lockfile) if e != token]
+            others = [e for e in self._files.listdir(self.lockfile) if e != token]
         except FileNotFoundError:
             others = ["gone"]
         if others:
             # the directory was removed and made again by another taker between our
             # two mkdirs: whoever sees another entry withdraws
-            shutil.rmtree(token_dir, ignore_errors=True)
+            self._files.rmtree(token_dir)
             try:
-                os.rmdir(self.lockfile)
+                self._files.rmdir(self.lockfile)
             except OSError:
                 pass
             return False
         record = {
-            "started": os.stat(token_dir).st_mtime,
+            "started": self._files.lstat(token_dir).st_mtime,
             "token": token,
             "stale_after": self.settings.stale_after,
         }
@@ -748,8 +986,7 @@ class DirectoryLease:
                 "pid": os.getpid(),
                 **record,
             }
-        with atomic_write(token_dir / HOLDER_FILE, "w") as f:
-            json.dump(record, f)
+        self._files.write_json(token_dir / HOLDER_FILE, record)
         self._token = token
         if self.beat == "thread":
             self._heartbeat = _Heartbeat(self, token_dir)
@@ -763,19 +1000,20 @@ class DirectoryLease:
         ``_record_unreadable`` if a record exists that could not be read."""
         self._record_unreadable = False
         try:
-            entries = os.listdir(self.lockfile)
+            entries = self._files.listdir(self.lockfile)
         except NotADirectoryError:
             return self._read_legacy(), []
         except FileNotFoundError:
             return None, []
         record, self._record_unreadable = read_holder_record(
-            entries, lambda entry: (self.lockfile / entry / HOLDER_FILE).read_text()
+            entries,
+            lambda entry: self._files.read_text(self.lockfile / entry / HOLDER_FILE),
         )
         return record, entries
 
     def _read_legacy(self) -> dict | None:
         try:
-            lines = self.lockfile.read_text().splitlines()
+            lines = self._files.read_text(self.lockfile).splitlines()
         except (OSError, UnicodeDecodeError):
             return None
         record = {}
@@ -786,17 +1024,17 @@ class DirectoryLease:
         return record or None
 
     def _newest_mtime(self, entries: list[str]) -> tuple[float | None, OSError | None]:
-        return _newest_mtime(self.lockfile, entries)
+        return _newest_mtime(self.lockfile, entries, self._files)
 
     def _judge(self) -> bool:
         """Take over the lease if it is stale; whether it was removed."""
         try:
-            st = os.lstat(self.lockfile)
+            st = self._files.lstat(self.lockfile)
         except FileNotFoundError:
             return True
         except PermissionError as err:
             return self._held_pending(err)
-        if not os.path.isdir(self.lockfile) or os.path.islink(self.lockfile):
+        if not stat.S_ISDIR(st.st_mode):  # a file, or a symlink, which is not followed
             return self._judge_legacy(st)
         try:
             holder, entries = self._read_holder()
@@ -834,8 +1072,9 @@ class DirectoryLease:
         elif entries:
             claimed = sorted(entries)[0]  # a takeover that died before it finished
         else:
+            # a taker that died between its two mkdirs
             try:
-                os.rmdir(self.lockfile)  # a taker that died between its two mkdirs
+                self._files.rmdir(self.lockfile)
             except PermissionError as err:
                 self._refused = err
                 return False
@@ -845,11 +1084,11 @@ class DirectoryLease:
             return True
         gone = self.lockfile / f"gone-{uuid.uuid4().hex}"
         try:
-            had_contents = bool(os.listdir(self.lockfile / claimed))
+            had_contents = bool(self._files.listdir(self.lockfile / claimed))
         except OSError:
             had_contents = False
         try:
-            os.rename(self.lockfile / claimed, gone)
+            self._files.rename(self.lockfile / claimed, gone)
         except OSError as err:
             if err.errno in (errno.ENOENT, errno.EINVAL, _ESTALE):
                 return False  # another process took it over first
@@ -888,9 +1127,9 @@ class DirectoryLease:
         remove yet (on Windows, while another process had a file in them open), never
         a holder: a holder's directory is its bare token."""
         for entry in entries:
-            shutil.rmtree(self.lockfile / entry, ignore_errors=True)
+            self._files.rmtree(self.lockfile / entry)
         try:
-            os.rmdir(self.lockfile)
+            self._files.rmdir(self.lockfile)
         except FileNotFoundError:
             return True
         except OSError:
@@ -906,7 +1145,7 @@ class DirectoryLease:
         if age <= self.settings.stale_after:
             return False
         try:
-            os.unlink(self.lockfile)  # fails on a directory, so never on a new lease
+            self._files.unlink(self.lockfile)  # fails on a directory: never a new lease
         except FileNotFoundError:
             return True
         except IsADirectoryError:
@@ -950,11 +1189,14 @@ class DirectoryLease:
             example the storage is full).
         """
         try:
-            os.mkdir(gone / marker)
+            self._files.mkdir(gone / marker)
         except OSError as err:
+            # ENOTDIR: what was renamed is not a directory (a symlink under an open
+            # directory), so there is nothing to claim and it is cleared as remains
             lost = err.errno in (
                 errno.ENOENT,
                 errno.EEXIST,
+                errno.ENOTDIR,
                 _ESTALE,
             ) or _delete_pending(err)
             if not lost:
@@ -963,7 +1205,7 @@ class DirectoryLease:
             return False
         if had_contents:
             try:
-                rest = [e for e in os.listdir(gone) if e != marker]
+                rest = [e for e in self._files.listdir(gone) if e != marker]
             except OSError:
                 rest = None  # moved on by a later rename: this mkdir still won
             if rest == []:
@@ -977,33 +1219,38 @@ class DirectoryLease:
         other contents are gone, then every ``gone-`` entry beside it (claimed or
         released remains, or a claim in flight that has lost), then the lease
         directory, if nothing else is in it."""
+        files = self._files
         try:
-            contents = [e for e in os.listdir(claimed) if e != keep_last]
+            contents = [e for e in files.listdir(claimed) if e != keep_last]
         except OSError:
             contents = []
         for entry in contents:
             path = claimed / entry
-            if os.path.isdir(path) and not os.path.islink(path):
-                shutil.rmtree(path, ignore_errors=True)
+            try:
+                is_dir = stat.S_ISDIR(files.lstat(path).st_mode)
+            except OSError:
+                is_dir = False
+            if is_dir:
+                files.rmtree(path)
             else:
                 try:
-                    os.unlink(path)
+                    files.unlink(path)
                 except OSError:
                     pass
         for last in ([claimed / keep_last] if keep_last else []) + [claimed]:
             try:
-                os.rmdir(last)
+                files.rmdir(last)
             except OSError:
                 pass
-        shutil.rmtree(claimed, ignore_errors=True)  # anything made meanwhile
+        files.rmtree(claimed)  # anything made meanwhile
         try:
-            remains = [e for e in os.listdir(self.lockfile) if e.startswith("gone-")]
+            remains = [e for e in files.listdir(self.lockfile) if e.startswith("gone-")]
         except OSError:
             remains = []
         for entry in remains:
-            shutil.rmtree(self.lockfile / entry, ignore_errors=True)
+            files.rmtree(self.lockfile / entry)
         try:
-            os.rmdir(self.lockfile)
+            files.rmdir(self.lockfile)
         except OSError:
             pass
 
@@ -1137,6 +1384,18 @@ class DirectoryLease:
         stale."""
         self._waiting = False
         heartbeat, self._heartbeat = self._heartbeat, None
+        try:
+            yield from self._release_token(heartbeat)
+        finally:
+            files, self._files = self._files, self._idle
+            if files is not self._idle:
+                if heartbeat is not None and heartbeat.is_alive():
+                    heartbeat.close_on_exit = files
+                else:
+                    files.close()
+
+    def _release_token(self, heartbeat: "_Heartbeat | None") -> ty.Iterator[float]:
+        """Stop ``heartbeat`` and release the token, as `_releasing` says."""
         token, self._token = self._token, None
         if heartbeat is not None:
             heartbeat.stopped.set()
@@ -1149,7 +1408,7 @@ class DirectoryLease:
         delay = min(self.settings.poll_min / 5, patience / 4)
         while True:
             try:
-                os.rename(token_dir, gone)
+                self._files.rename(token_dir, gone)
                 break
             except OSError as err:
                 if err.errno in (errno.ENOENT, _ESTALE):

@@ -15,6 +15,9 @@ import uuid
 from pathlib import Path
 import attrs
 
+if ty.TYPE_CHECKING:
+    from pydra.utils.storagedir import StorageDir
+
 PROBE_PREFIX = ".pydra-probe-"
 """The name prefix of the scratch directory `probe_capabilities` makes and removes."""
 
@@ -91,11 +94,23 @@ class StorageCapabilities:
             )
 
 
-def storage_now(directory: os.PathLike) -> float:
-    """The current time on the storage holding ``directory``: the mtime of a file just
-    created in it, which the storage stamps. The file is removed: on Windows it is
-    opened with ``os.O_TEMPORARY`` and goes on its last close."""
-    probe = Path(directory) / f"{CLOCK_PREFIX}{uuid.uuid4().hex}"
+def storage_now(directory: "os.PathLike | StorageDir") -> float:
+    """The current time on the storage holding ``directory`` (a path or an open
+    `StorageDir`): the mtime of a file just created in it, which the storage stamps. The
+    file is removed: on Windows it is opened with ``os.O_TEMPORARY`` and goes on its last
+    close."""
+    from pydra.utils.storagedir import StorageDir
+
+    name = f"{CLOCK_PREFIX}{uuid.uuid4().hex}"
+    if isinstance(directory, StorageDir):
+        with directory.open_new(name, 0o600) as f:
+            stamped = os.fstat(f.fileno()).st_mtime
+        try:
+            directory.unlink(name)
+        except FileNotFoundError:
+            pass
+        return stamped
+    probe = Path(directory) / name
     temporary = getattr(os, "O_TEMPORARY", 0)
     fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL | temporary, 0o600)
     try:
@@ -118,36 +133,46 @@ def _refused(call: ty.Callable[[], object], *errnos: int) -> bool:
     return False
 
 
-def _clock(work: Path) -> tuple[bool, float | None]:
+def _clock(work: "StorageDir") -> tuple[bool, float | None]:
     """Whether a new entry moves its directory's mtime, and the storage clock's offset
     from this host's."""
-    stamped = work / "stamped"
-    os.mkdir(stamped)
-    old = time.time() - _STAMP_AGE
-    os.utime(stamped, (old, old))
-    before = time.time()
-    fd = os.open(stamped / "entry", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        made = os.fstat(fd).st_mtime
-    finally:
-        os.close(fd)
-    after = time.time()
-    moved = os.stat(stamped).st_mtime > old + _STAMP_AGE / 2
+    work.mkdir("stamped")
+    with work.child("stamped") as stamped:
+        old = time.time() - _STAMP_AGE
+        stamped.set_times((old, old))
+        before = time.time()
+        with stamped.open_new("entry", 0o600) as f:
+            made = os.fstat(f.fileno()).st_mtime
+        after = time.time()
+        moved = stamped.fstat().st_mtime > old + _STAMP_AGE / 2
     if not moved:
         return False, None
     return True, made - (before + after) / 2
 
 
-def probe_capabilities(root: os.PathLike) -> StorageCapabilities:
+def _write(directory: "StorageDir", name: str, data: bytes) -> None:
+    with directory.open_new(name, 0o600) as f:
+        f.write(data)
+
+
+def _exists(directory: "StorageDir", name: str) -> bool:
+    try:
+        directory.lstat(name)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def probe_capabilities(root: "os.PathLike | StorageDir") -> StorageCapabilities:
     """Test ``root`` for the primitives a lease needs.
 
     The probes run in a uniquely named scratch directory made under ``root``, which is
-    removed afterwards. A root that does not exist yet is judged by its nearest
-    existing ancestor.
+    removed afterwards. A root path that does not exist yet is judged by its nearest
+    existing ancestor; an open `StorageDir` is probed through its handle.
 
     Parameters
     ----------
-    root : os.PathLike
+    root : os.PathLike or StorageDir
         The directory to test.
 
     Returns
@@ -160,55 +185,91 @@ def probe_capabilities(root: os.PathLike) -> StorageCapabilities:
     OSError
         The root cannot be written.
     """
+    from pydra.utils.storagedir import StorageDir, StorePolicy
+
+    work_name = f"{PROBE_PREFIX}{uuid.uuid4().hex}"
+    if isinstance(root, StorageDir):
+        try:
+            root.mkdir(work_name)
+        except OSError as err:
+            if err.errno in UNSUPPORTED_ERRNOS:
+                return StorageCapabilities(False, False, False, None)
+            raise
+        try:
+            with root.child(work_name) as work:
+                return _probe(work)
+        finally:
+            try:
+                root.remove_tree(work_name)
+            except OSError:
+                pass
     base = Path(root).absolute()
     while not base.exists() and base != base.parent:
         base = base.parent
-    work = base / f"{PROBE_PREFIX}{uuid.uuid4().hex}"
+    work_path = base / work_name
     try:
-        os.mkdir(work)
+        os.mkdir(work_path)  # needs write and search on the base, not read
     except OSError as err:
         if err.errno in UNSUPPORTED_ERRNOS:
             return StorageCapabilities(False, False, False, None)
         raise
     try:
-        os.mkdir(work / "made")
-        atomic_mkdir = _refused(lambda: os.mkdir(work / "made"), errno.EEXIST)
-
-        (work / "a").write_bytes(b"new")
-        (work / "b").write_bytes(b"old")
-        os.replace(work / "a", work / "b")
-        replaced = (work / "b").read_bytes() == b"new" and not (work / "a").exists()
-        os.mkdir(work / "from")
-        os.rename(work / "from", work / "to")
-        moved = (work / "to").is_dir() and not (work / "from").exists()
-        os.mkdir(work / "full")
-        (work / "full" / "x").write_bytes(b"")
-        guarded = _refused(
-            lambda: os.rename(work / "to", work / "full"),
-            errno.ENOTEMPTY,
-            errno.EEXIST,
-        )
-        server_clock, offset = _clock(work)
-        return StorageCapabilities(
-            atomic_mkdir=atomic_mkdir,
-            atomic_rename=replaced and moved and guarded,
-            server_clock=server_clock,
-            clock_offset=offset,
-        )
+        with StorageDir.open_root(work_path, StorePolicy(), trust="trusted") as work:
+            return _probe(work)
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(work_path, ignore_errors=True)
 
 
-_REQUIRED: dict[Path, StorageCapabilities] = {}
+def _probe(work: "StorageDir") -> StorageCapabilities:
+    """The capabilities, probed in the scratch directory ``work``"""
+    work.mkdir("made")
+    atomic_mkdir = _refused(lambda: work.mkdir("made"), errno.EEXIST)
+
+    _write(work, "a", b"new")
+    _write(work, "b", b"old")
+    work.replace("a", "b")
+    with work.open_read("b") as f:
+        replaced = f.read() == b"new" and not _exists(work, "a")
+    work.mkdir("from")
+    work.rename("from", work, "to")
+    moved = _exists(work, "to") and not _exists(work, "from")
+    work.mkdir("full")
+    with work.child("full") as full:
+        _write(full, "x", b"")
+    guarded = _refused(
+        lambda: work.rename("to", work, "full"),
+        errno.ENOTEMPTY,
+        errno.EEXIST,
+    )
+    server_clock, offset = _clock(work)
+    return StorageCapabilities(
+        atomic_mkdir=atomic_mkdir,
+        atomic_rename=replaced and moved and guarded,
+        server_clock=server_clock,
+        clock_offset=offset,
+    )
 
 
-def require_lease_storage(directory: os.PathLike) -> StorageCapabilities:
+_REQUIRED: dict[ty.Any, StorageCapabilities] = {}
+
+
+def require_lease_storage(directory: "os.PathLike | StorageDir") -> StorageCapabilities:
     """Probe ``directory`` once per process and raise `StorageUnsupported` if it cannot
-    carry a lease; return what the probe found."""
-    key = Path(directory).absolute()
+    carry a lease; return what the probe found. A path is probed and remembered by its
+    absolute path; an open `StorageDir` through its handle, remembered by the device and
+    inode of the directory, so a rename of its path changes neither."""
+    from pydra.utils.storagedir import StorageDir
+
+    if isinstance(directory, StorageDir):
+        st = directory.fstat()
+        key: ty.Any = ("directory", st.st_dev, st.st_ino)
+        probed: ty.Any = directory
+        name = directory.path
+    else:
+        key = probed = name = Path(directory).absolute()
     caps = _REQUIRED.get(key)
     if caps is None:
-        caps = probe_capabilities(key)
+        caps = probe_capabilities(probed)
         _REQUIRED[key] = caps
-    caps.require(key)
+    caps.require(name)
     return caps

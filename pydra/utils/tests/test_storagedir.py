@@ -1031,3 +1031,58 @@ def test_names_lists_without_a_stat(root, monkeypatch):
     d.close()
     with pytest.raises(ValueError):
         d.names()
+
+
+def test_mkdir_is_exclusive_and_takes_its_mode(root, tmp_path):
+    """``mkdir`` makes a directory, refuses an existing name (a symlink too) and gives
+    ``mode`` whatever the umask"""
+    root.mkdir("made")
+    assert (tmp_path / "root" / "made").is_dir()
+    with pytest.raises(FileExistsError):
+        root.mkdir("made")
+    if not IS_WINDOWS:
+        (tmp_path / "root" / "link").symlink_to(tmp_path)
+        with pytest.raises(FileExistsError):
+            root.mkdir("link")
+        old = os.umask(0o077)
+        try:
+            root.mkdir("moded", 0o750)
+        finally:
+            os.umask(old)
+        assert stat.S_IMODE((tmp_path / "root" / "moded").stat().st_mode) == 0o750
+    with pytest.raises(ValueError):
+        root.mkdir("a/b")
+
+
+def test_dup_survives_closing_the_original(root, tmp_path):
+    """A dup is a handle of its own"""
+    copy = root.dup()
+    root.close()
+    copy.mkdir("made")
+    assert (tmp_path / "root" / "made").is_dir()
+    copy.close()
+
+
+def test_replace_overwrites_a_file(root, tmp_path):
+    """``replace`` renames a file over another on both backends"""
+    for name, data in (("a", b"new"), ("b", b"old")):
+        with root.open_new(name, 0o600) as f:
+            f.write(data)
+    root.replace("a", "b")
+    assert (tmp_path / "root" / "b").read_bytes() == b"new"
+    assert not (tmp_path / "root" / "a").exists()
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
+def test_remove_tree_never_follows_a_symlink(root, tmp_path):
+    """``remove_tree`` removes a symlink in the tree, not what it points to"""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "kept").write_text("kept")
+    tree = tmp_path / "root" / "tree"
+    (tree / "sub").mkdir(parents=True)
+    (tree / "sub" / "file").write_text("x")
+    (tree / "link").symlink_to(outside, target_is_directory=True)
+    root.remove_tree("tree")
+    assert not tree.exists()
+    assert (outside / "kept").read_text() == "kept"
