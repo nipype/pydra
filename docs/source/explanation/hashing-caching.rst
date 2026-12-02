@@ -121,6 +121,10 @@ checksum can never equal a code-hashed one's, because the code part is tagged
 ``version:`` instead of ``ast@1:``. ``checksum=`` (``__checksum__``) remains the way to
 replace the whole checksum.
 
+The ``walk`` field of a versioned task whose walk reached no library code (``task.refs``
+is empty) records no ``PYDRA_USER_PACKAGES`` overrides, as they decide nothing it hashes:
+such a task has one checksum whatever the variable holds.
+
 Wherever a versioned task is hashed, it is hashed by its version: as a node class a
 workflow's constructor reaches, and as a task passed as an input (as a split task is to
 the workflow that runs its elements). Editing a versioned node therefore leaves the
