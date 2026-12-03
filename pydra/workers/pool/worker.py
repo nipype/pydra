@@ -423,6 +423,13 @@ def _charged_bytes(footprints) -> tuple[int | None, int | None]:
     return total(f.host for f in known), total(f.device for f in known)
 
 
+def _larger(a: int | None, b: int | None) -> int | None:
+    """The larger of ``a`` and ``b``, either when the other is unknown."""
+    if a is None or b is None:
+        return b if a is None else a
+    return max(a, b)
+
+
 def _less(grant: int | None, baseline: int | None) -> int | None:
     """``grant`` less ``baseline`` (at least 0); ``grant`` when ``baseline`` is unknown."""
     if grant is None or baseline is None:
@@ -1363,7 +1370,7 @@ class Worker:
                 for a, b in zip(after, before)
             )
             self._load_bytes[residency_key(keys)] = tuple(  # type: ignore[assignment]
-                g if c is None else c for c, g in zip(_charged_bytes(charged), gained)
+                _larger(c, g) for c, g in zip(_charged_bytes(charged), gained)
             )
         return took, loaded
 
