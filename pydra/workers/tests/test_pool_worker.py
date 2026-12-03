@@ -1784,6 +1784,25 @@ def test_worker_charges_measured_state_to_its_class_budget(pool, tasks, measured
     assert [worker._load_bytes[k] for k in keys] == [(6, None), (6, None)]
 
 
+def test_worker_records_the_gain_when_it_exceeds_the_charge(pool, tasks, measured):
+    """A load that grows the worker by more than its provider measures (libraries it imports,
+    allocator overhead) records the gain."""
+    from pydra.engine import resident
+    from pydra.workers.pool.worker import residency_key
+
+    _providers(pool, tasks)
+    job = pool.job(tasks.UseRecorder(model="m1", x=1), "grows")
+    pool.put([job])
+
+    def grown():  # each loaded model grows the worker by 100 bytes, above its measured 6
+        return (4 + 100 * _recorder_loads(tasks),) * 2
+
+    worker, code = _run(pool, _class(mem=14), memory=grown)
+    assert code == 0 and pool.kinds() == ["done"]
+    key = residency_key([resident.spec_key(job.task, "model", "recorder")])
+    assert worker._load_bytes[key] == (100, None)
+
+
 def test_worker_loads_a_residency_over_its_budget_once(pool, tasks, measured):
     """A model larger than the budget alone stays resident across its residency's tickets."""
     _providers(pool, tasks)
