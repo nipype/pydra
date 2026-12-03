@@ -207,6 +207,17 @@ def test_submitter_resident_budget_refused_out_of_process(worker, tmp_path):
         )
 
 
+def test_submitter_resident_budget_accepted_in_process(tmp_path):
+    from pydra.engine.executor import InlineExecutor
+    from pydra.workers.debug import DebugWorker
+
+    for worker in ("debug", InlineExecutor(DebugWorker())):
+        with Submitter(
+            cache_root=tmp_path, worker=worker, resident_budget=Footprint(host=1)
+        ) as sub:
+            assert sub.resident_set().host_budget == 1
+
+
 def test_submitter_resident_budget_is_a_footprint(tmp_path):
     with pytest.raises(TypeError, match="Footprint"):
         Submitter(cache_root=tmp_path, resident_budget=1)

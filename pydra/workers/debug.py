@@ -14,6 +14,11 @@ logger = logging.getLogger("pydra.worker")
 class DebugWorker(base.Worker):
     """A worker to execute linearly."""
 
+    @property
+    def in_process(self) -> bool:
+        """The debug worker runs each job in the submitter's process."""
+        return True
+
     def run(
         self,
         job: "Job[base.TaskType]",
