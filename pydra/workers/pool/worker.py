@@ -48,7 +48,7 @@ from pydra.workers.pool.codec import JobCodec, PrivatePickle, read_payload
 from pydra.workers.pool import bisect as engine
 from pydra.workers.pool import faults as _faults
 from pydra.workers.pool.bisect import Abandon
-from pydra.workers.pool.fit import probe_batch
+from pydra.workers.pool.fit import _grants, probe_batch
 from pydra.workers.pool.faults import (
     Classifier,
     FaultBudgets,
@@ -709,6 +709,7 @@ class Worker:
             from pydra.engine import resident
 
             resident.set_process_device(self._device())
+            resident.set_process_budget(resident.Footprint(**_grants(self.cls)))
             self.pool.write_worker_record(
                 self.token,
                 "ready.json",
@@ -813,6 +814,7 @@ class Worker:
                 self._drop(session)
             resident.close_process_set()
             resident.set_process_device(None)
+            resident.set_process_budget(None)
         finally:
             if self._worker_lease is not None:
                 self._beater_release(self._worker_lease.token_dir)
