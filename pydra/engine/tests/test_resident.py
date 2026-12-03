@@ -441,3 +441,51 @@ def test_failing_close_on_release_does_not_fail_release():
     rs.get(_key("y"), lambda: "y", **kw)  # over budget while both are busy
     rs.release(_key("x"))  # x is evicted and its close raises: logged, not raised
     assert rs.keys() == [_key("y")]
+
+
+def test_unkeyed_provided_recorded_in_the_clear():
+    """A task with an unkeyed provider records ``task.provided`` as the mapping of its
+    provided fields to their keyed providers' names, an unkeyed one as ""; a task whose
+    providers are all keyed records the digest as before"""
+    unkeyed = _embed_task(ty.Annotated[dict, ProvidedBy("toy", keyed=False)])
+    record = task_record(unkeyed(x=1, model={"id": "m"}))
+    assert record["task"]["provided"] == {"model": ""}
+
+    def mixed(x: int, model: dict, other: dict) -> int:
+        return x
+
+    both = python.define(
+        mixed,
+        inputs={
+            "model": python.arg(provided="toy", provider_keyed=False),
+            "other": python.arg(provided="toy"),
+        },
+    )
+    record = task_record(both(x=1, model={"id": "m"}, other={"id": "o"}))
+    assert record["task"]["provided"] == {"model": "", "other": "toy"}
+    keyed = task_record(_embed_task(Provided[dict, "toy"])(x=1, model={"id": "m"}))
+    assert keyed["task"]["provided"].startswith("py@1:")
+
+
+def test_an_empty_provider_name_is_refused():
+    """A provider is named: an empty name is refused when the field is declared, in each
+    spelling"""
+    from pydra.engine.resident import EmptyProviderName
+
+    with pytest.raises(EmptyProviderName):
+        ProvidedBy("")
+    with pytest.raises(EmptyProviderName):
+        ProvidedBy("", keyed=False)
+    with pytest.raises(EmptyProviderName):
+        Provided[dict, ""]
+    with pytest.raises(EmptyProviderName):
+        python.arg(provided="")
+    with pytest.raises(TypeError):
+        Provided[dict, 1]
+
+
+@pytest.mark.parametrize("name", ["toy", "other", "x"])
+def test_a_keyed_provider_never_records_the_clear_form(name):
+    """Whatever its name, a task whose providers are all keyed records the digest"""
+    record = task_record(_embed_task(Provided[dict, name])(x=1, model={"id": "m"}))
+    assert record["task"]["provided"].startswith("py@1:")

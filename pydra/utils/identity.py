@@ -140,13 +140,8 @@ def field_digests(
         else type_digest(task.Outputs, cache)
     )
     # which fields are provided, and by whom, is part of the task's interface (RFC 0005
-    # section 3.1); an unkeyed provider is recorded as "". Keyed only when a field is
-    # provided, so other records are as they were
-    if provided := {
-        f.name: f.provided if f.provider_keyed else ""
-        for f in fields.values()
-        if getattr(f, "provided", None) is not None
-    }:
+    # section 3.1); keyed only when a field is provided, so other records are as they were
+    if provided := provided_mapping(task):
         digests[PROVIDED_KEY] = f"py@1:{hash_function(provided, cache=cache)}"
     # the batched callable's code (RFC 0005 section 4.4); keyed only when one is declared
     if (batched := getattr(type(task), "_batched", None)) is not None:
@@ -158,6 +153,18 @@ def field_digests(
             k: ",".join(sorted(v)) for k, v in sorted(cache.declared.items())
         }
     return digests
+
+
+def provided_mapping(task: "Task") -> dict[str, str]:
+    """The provided fields of ``task`` by name, each to its provider's name, or to ""
+    for a provider declared unkeyed (RFC 0005 section 3.1)"""
+    return {
+        f.name: f.provided if f.provider_keyed else "" for f in _provided_fields(task)
+    }
+
+
+def _provided_fields(task: "Task") -> list[ty.Any]:
+    return [f for f in get_fields(task) if getattr(f, "provided", None) is not None]
 
 
 def template_spec(field: ty.Any, cache: Cache) -> dict[str, ty.Any]:
@@ -243,7 +250,11 @@ def task_record(task: "Task") -> Record:
         "values": library_values(task),
     }
     if PROVIDED_KEY in digests:
-        code["provided"] = digests.pop(PROVIDED_KEY)
+        provided = digests.pop(PROVIDED_KEY)
+        # in the clear once a provider is declared unkeyed; the digest of keyed ones as
+        # before
+        unkeyed = any(not f.provider_keyed for f in _provided_fields(task))
+        code["provided"] = provided_mapping(task) if unkeyed else provided
     if BATCHED_KEY in digests:
         code["batched"] = digests.pop(BATCHED_KEY)
     if _executor_is_code(task) and task._executor_name in digests:
