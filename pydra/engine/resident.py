@@ -27,6 +27,7 @@ if ty.TYPE_CHECKING:
 __all__ = [
     "Device",
     "Footprint",
+    "EmptyProviderName",
     "Provided",
     "ProvidedBy",
     "Provider",
@@ -65,12 +66,29 @@ class Footprint:
     device: int | None = None
 
 
+class EmptyProviderName(ValueError):
+    """A field names its provider with an empty string; a provider has a name."""
+
+
+def check_provider_name(name: ty.Any) -> None:
+    """Raise `EmptyProviderName` for an empty provider name, `TypeError` for one that is
+    not a string"""
+    if not isinstance(name, str):
+        raise TypeError(f"The provider name must be a string, not {name!r}")
+    if not name:
+        raise EmptyProviderName(
+            "A provided field names its provider: the provider name is empty"
+        )
+
+
 @attrs.frozen
 class ProvidedBy:
     """The ``Annotated`` marker that names the provider of a field's value. With
     ``keyed=False`` the provider's name is left out of the task's identity record."""
 
-    name: str
+    name: str = attrs.field(
+        validator=lambda _self, _attr, name: check_provider_name(name)
+    )
     keyed: bool = hash_if_set_field(True)
 
 
@@ -82,8 +100,6 @@ class Provided:
             type_, name = item
         except (TypeError, ValueError):
             raise TypeError("Provided[...] takes a type and a provider name") from None
-        if not isinstance(name, str):
-            raise TypeError(f"The provider name must be a string, not {name!r}")
         return ty.Annotated[type_, ProvidedBy(name)]
 
 
