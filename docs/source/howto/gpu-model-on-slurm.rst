@@ -43,10 +43,10 @@ that spec, which a worker keeps between jobs.
             torch.cuda.empty_cache()
 
         def footprint(self, spec):
-            return None  # declared bytes, when known
+            return None  # declared bytes, when known: the estimate before the load
 
         def measure(self, model):
-            return None  # bytes held now, when known
+            return None  # bytes held after the load, charged to the budget
 
         def version(self):
             return "1"  # the loader's code: change it when loading changes
