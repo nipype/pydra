@@ -109,6 +109,7 @@ _BY_VALUE_FILENAME = "<dynamic-code>"
 
 CODE_HASH_TIERS = ("function", "module", "user")
 CODE_HASH_ENV_VAR = "PYDRA_CODE_HASH"
+CODE_HASH_DEFAULT = "user"
 USER_PACKAGES_ENV_VAR = "PYDRA_USER_PACKAGES"
 # Packages that are library code wherever they are installed, unless named in
 # ``PYDRA_USER_PACKAGES``
@@ -1224,7 +1225,7 @@ def check_code_hash(code_hash: str) -> str:
 def code_hash_default() -> str:
     """The `code_hash` tier of tasks that do not set one, read on each call: the
     ``PYDRA_CODE_HASH`` environment variable if set, otherwise ``"user"``"""
-    return check_code_hash(os.environ.get(CODE_HASH_ENV_VAR, "user"))
+    return check_code_hash(os.environ.get(CODE_HASH_ENV_VAR, CODE_HASH_DEFAULT))
 
 
 @functools.cache

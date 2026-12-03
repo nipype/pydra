@@ -377,6 +377,68 @@ def test_versioned_task_record_ignores_user_packages(monkeypatch):
     assert versioned(a=1)._checksum == record_checksum(unset)
 
 
+@pytest.mark.parametrize("tier", ["function", "module", "user"])
+def test_versioned_task_record_ignores_code_hash_tier(monkeypatch, tier):
+    """A task with a declared version whose walk recorded no reference records the
+    default tier in ``walk``, so ``PYDRA_CODE_HASH`` and ``code_hash=`` do not change its
+    checksum"""
+    monkeypatch.delenv("PYDRA_CODE_HASH", raising=False)
+    default = task_record(python.define(_add, version="1")(a=1))
+    assert default["walk"]["code_hash"] == "user"
+    assert task_record(python.define(_add, version="1", code_hash=tier)(a=1)) == default
+    monkeypatch.setenv("PYDRA_CODE_HASH", tier)
+    assert task_record(python.define(_add, version="1")(a=1)) == default
+
+
+def test_code_hash_tier_kept_where_the_walk_reached_something(monkeypatch):
+    """An unversioned task, and a versioned one whose walk recorded a reference, keep
+    the tier in ``walk``"""
+    monkeypatch.setenv("PYDRA_CODE_HASH", "module")
+    assert task_record(python.define(_add)(a=1))["walk"]["code_hash"] == "module"
+    versioned = task_record(python.define(_add_numpy, version="1")(a=1))
+    assert versioned["task"]["refs"]
+    assert versioned["walk"]["code_hash"] == "module"
+
+
+TIER_HELPERS = "def helper(a):\n    return a + 1\n"
+TIER_TASKS = (
+    "import math\n"
+    "from tier_helpers import helper as other\n\n\n"
+    "def local(a):\n    return a * 2\n\n\n"
+    "def same(a: int) -> int:\n    return local(a)\n\n\n"
+    "def across(a: int) -> int:\n    return other(a)\n\n\n"
+    "def stdlib(a: int) -> float:\n    return math.sqrt(a)\n"
+)
+
+
+@pytest.mark.parametrize("name", ["same", "across", "stdlib"])
+def test_tier_moves_task_code_of_a_versioned_task_calling_user_code(
+    tmp_path, monkeypatch, name
+):
+    """A versioned task whose code references a global other than a builtin (user code in
+    its module or another, a standard-library module) records the default tier in
+    ``walk``, but its ``task.code`` carries the tier, so its checksum differs between
+    tiers"""
+    import importlib
+    import sys
+
+    (tmp_path / "tier_helpers.py").write_text(TIER_HELPERS)
+    (tmp_path / "tier_tasks.py").write_text(TIER_TASKS)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    for module in ("tier_helpers", "tier_tasks"):
+        monkeypatch.delitem(sys.modules, module, raising=False)
+    fn = getattr(importlib.import_module("tier_tasks"), name)
+    monkeypatch.delenv("PYDRA_CODE_HASH", raising=False)
+    records = {
+        tier: task_record(python.define(fn, version="1", code_hash=tier)(a=1))
+        for tier in ("function", "module", "user")
+    }
+    assert {r["walk"]["code_hash"] for r in records.values()} == {"user"}
+    assert all(r["task"]["refs"] == [] for r in records.values())
+    assert len({r["task"]["code"] for r in records.values()}) == 3
+    assert len({record_checksum(r) for r in records.values()}) == 3
+
+
 def test_unversioned_task_record_keeps_user_packages(monkeypatch):
     """A task without a declared version, and a versioned one whose walk recorded a
     reference, keep the overrides in ``walk``"""

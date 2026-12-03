@@ -122,8 +122,13 @@ checksum can never equal a code-hashed one's, because the code part is tagged
 replace the whole checksum.
 
 The ``walk`` field of a versioned task whose walk reached no library code (``task.refs``
-is empty) records no ``PYDRA_USER_PACKAGES`` overrides, as they decide nothing it hashes:
-such a task has one checksum whatever the variable holds.
+is empty) records no ``PYDRA_USER_PACKAGES`` overrides and the default ``"user"`` tier,
+whatever ``PYDRA_USER_PACKAGES``, ``PYDRA_CODE_HASH`` or ``code_hash=`` hold. Only
+``walk`` loses them: ``task.code`` carries the tier whenever the task's code references any
+global other than a builtin (a user helper, a module constant, a standard-library module
+such as ``math``), so such a task has a checksum per tier. Only a versioned task whose code
+references nothing but its arguments and builtins has one checksum under every setting;
+set ``code_hash=`` on a task that must not depend on the variable.
 
 Wherever a versioned task is hashed, it is hashed by its version: as a node class a
 workflow's constructor reaches, and as a task passed as an input (as a split task is to

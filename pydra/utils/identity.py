@@ -29,6 +29,7 @@ import typing as ty
 from pydra.utils.digest import digest, jcs
 from pydra.utils.general import add_exc_note
 from pydra.utils.hash import (
+    CODE_HASH_DEFAULT,
     LIBRARY_PACKAGES,
     USER_PACKAGES_ENV_VAR,
     Cache,
@@ -231,8 +232,8 @@ def library_values(task: "Task") -> list[str]:
 
 def task_record(task: "Task") -> Record:
     """The identity record of ``task`` without the fields of the job that runs it. The
-    ``walk`` of a task with a declared version whose walk recorded no reference has no
-    packages."""
+    ``walk`` of a task with a declared version whose walk recorded no reference has the
+    default tier and no packages."""
     if hasattr(task, "__checksum__"):
         return {"scheme": IDENTITY_SCHEME, "supplied": task._supplied_checksum()}
     digests = dict(task._compute_hashes()[1])
@@ -259,8 +260,9 @@ def task_record(task: "Task") -> Record:
         code["version"] = task._version
     walk = walk_classification(task._code_hash)
     if task._version is not None and not code["refs"]:
-        # the package overrides shape only what a walk reaches, and this one reached nothing
-        walk.update(user_packages=[], library_packages=[])
+        # no library reference: the overrides decide nothing here, and task.code carries
+        # the tier whenever the code references a global other than a builtin
+        walk.update(code_hash=CODE_HASH_DEFAULT, user_packages=[], library_packages=[])
     return {
         "scheme": IDENTITY_SCHEME,
         "kind": task._task_type(),
