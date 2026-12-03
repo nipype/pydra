@@ -576,3 +576,153 @@ def test_a_keyed_provider_never_records_the_clear_form(name):
     """Whatever its name, a task whose providers are all keyed records the digest"""
     record = task_record(_embed_task(Provided[dict, name])(x=1, model={"id": "m"}))
     assert record["task"]["provided"].startswith("py@1:")
+
+
+def _sized(events, sizes):
+    """A loader, close and measure that record their calls in ``events``; ``sizes`` maps a
+    name to the measured `Footprint`"""
+
+    def loader(n):
+        return lambda: events.append(f"load {n}") or n
+
+    def close(n):
+        events.append(f"close {n}")
+
+    def measure(n):
+        events.append(f"measure {n}")
+        return sizes.get(n)
+
+    return loader, close, measure
+
+
+def test_measured_footprint_is_charged_after_the_load():
+    events = []
+    loader, close, measure = _sized(
+        events, {"a": Footprint(host=6), "b": Footprint(host=6)}
+    )
+    rs = ResidentSet(host_budget=10)
+    for n in "ab":
+        rs.get(_key(n), loader(n), close=close, measure=measure)
+        rs.release(_key(n))
+    assert events == ["load a", "measure a", "load b", "measure b", "close a"]
+    assert rs.keys() == [_key("b")]
+
+
+def test_measured_footprint_never_evicts_the_entry_just_loaded():
+    events = []
+    loader, close, measure = _sized(
+        events, {"a": Footprint(host=6), "b": Footprint(host=6)}
+    )
+    rs = ResidentSet(host_budget=5)
+    rs.get(_key("a"), loader("a"), close=close, measure=measure)
+    rs.release(_key("a"))
+    assert rs.keys() == [_key("a")]  # over budget alone, and still resident
+    rs.get(_key("b"), loader("b"), close=close, measure=measure)
+    rs.release(_key("b"))
+    # the set is over budget before b loads, so a goes first
+    assert events == ["load a", "measure a", "close a", "load b", "measure b"]
+    assert rs.keys() == [_key("b")]
+
+
+def test_declared_footprint_is_only_the_admission_estimate():
+    events = []
+    sizes = {n: Footprint(host=6) for n in "abc"}
+    loader, close, measure = _sized(events, sizes)
+    rs = ResidentSet(host_budget=10)
+    rs.get(
+        _key("a"),
+        loader("a"),
+        close=close,
+        measure=measure,
+        footprint=Footprint(host=1),
+    )
+    rs.release(_key("a"))
+    # a is charged its measured 6, not the declared 1: b's load evicts it after the fact
+    rs.get(
+        _key("b"),
+        loader("b"),
+        close=close,
+        measure=measure,
+        footprint=Footprint(host=1),
+    )
+    rs.release(_key("b"))
+    assert events[-3:] == ["load b", "measure b", "close a"]
+    # a declared 10 evicts b before c loads
+    rs.get(
+        _key("c"),
+        loader("c"),
+        close=close,
+        measure=measure,
+        footprint=Footprint(host=10),
+    )
+    assert events[-3:] == ["close b", "load c", "measure c"]
+
+
+def test_unmeasured_field_falls_back_to_the_declared_one():
+    events = []
+    sizes = {n: Footprint(host=1, device=None) for n in "ab"}
+    loader, close, measure = _sized(events, sizes)
+    rs = ResidentSet(device_budget=10)
+    for n in "ab":
+        rs.get(
+            _key(n),
+            loader(n),
+            close=close,
+            measure=measure,
+            footprint=Footprint(device=6),
+        )
+        rs.release(_key(n))
+    assert events == [
+        "load a",
+        "measure a",
+        "close a",
+        "load b",
+        "measure b",
+    ]  # b's declared device bytes make room before its load
+
+
+def test_failing_measure_keeps_the_state_under_its_declared_footprint(caplog):
+    def measure(obj):
+        raise RuntimeError("cannot read")
+
+    rs = ResidentSet(host_budget=1)
+    closed = []
+    obj = rs.get(
+        _key("a"),
+        lambda: "a",
+        close=closed.append,
+        measure=measure,
+        footprint=Footprint(host=1),
+    )
+    assert obj == "a" and rs.keys() == [_key("a")]
+    assert "cannot read" in caplog.text
+    rs.release(_key("a"))
+    rs.get(_key("b"), lambda: "b", close=closed.append, footprint=Footprint(host=1))
+    assert closed == ["a"]
+
+
+class MeasuredProvider(ToyProvider):
+    name = "measured"
+
+    def footprint(self, spec):
+        return None
+
+    def measure(self, obj):
+        return Footprint(host=obj.spec["bytes"])
+
+
+@python.define
+def EmbedMeasured(x: int, model: Provided[dict, "measured"]) -> int:
+    return x
+
+
+def test_bound_charges_the_providers_measure(tmp_path):
+    with Submitter(
+        cache_root=tmp_path,
+        providers=[MeasuredProvider()],
+        resident_budget=Footprint(host=10),
+    ) as sub:
+        sub(EmbedMeasured(x=1, model={"id": "m1", "bytes": 6}))
+        sub(EmbedMeasured(x=2, model={"id": "m2", "bytes": 6}))
+        assert CLOSES == ["m1"]
+    assert LOADS == ["m1", "m2"]

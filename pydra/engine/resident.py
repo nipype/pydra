@@ -120,10 +120,12 @@ class Provider(ty.Protocol):
         stops the process group and waits for its members and device memory"""
 
     def footprint(self, spec: ty.Any) -> Footprint | None:
-        """The declared bytes ``spec`` will hold, host and device"""
+        """The declared bytes ``spec`` will hold, host and device: the estimate a load is
+        admitted by"""
 
     def measure(self, obj: object) -> Footprint | None:
-        """The bytes the loaded state holds now"""
+        """The bytes the loaded state holds now, charged to the resident budget after the
+        load"""
 
     def version(self) -> str:
         """The loader's code, which binds calibration"""
@@ -176,9 +178,9 @@ class _Entry:
 class ResidentSet:
     """Loaded state in LRU order under a host and a device byte budget
 
-    State in use (taken with :meth:`get` and not yet :meth:`release`-d) is never
-    evicted; eviction calls the entry's ``close``. A budget that busy entries alone
-    exceed is exceeded.
+    State in use (taken with :meth:`get` and not yet :meth:`release`-d) and the most
+    recently used entry are never evicted; eviction calls the entry's ``close``. A
+    budget that those entries alone exceed is exceeded.
 
     Parameters
     ----------
@@ -237,18 +239,26 @@ class ResidentSet:
         least recent first, until the set fits"""
         with self._lock:
             self.host_budget, self.device_budget = budget.host, budget.device
-            doomed = self._take_evictable(Footprint())
+            doomed = self._trim()
         self._close_all(doomed)
 
-    def _take_evictable(self, extra: Footprint) -> list[_Entry]:
-        """Remove idle entries, least recent first, until ``extra`` fits; the caller
-        holds the lock and closes what is returned after releasing it"""
+    def _trim(self) -> list[_Entry]:
+        """`_take_evictable` until the set fits, sparing the most recently used entry"""
+        spare = next(reversed(self._entries), None)
+        return self._take_evictable(Footprint(), spare=spare)
+
+    def _take_evictable(
+        self, extra: Footprint, spare: ResidentKey | None = None
+    ) -> list[_Entry]:
+        """Remove idle entries other than ``spare``, least recent first, until ``extra``
+        fits; the caller holds the lock and closes what is returned after releasing it
+        """
         taken = []
         for key in list(self._entries):
             if not self._over(extra):
                 break
             entry = self._entries[key]
-            if entry.busy:
+            if entry.busy or key == spare:
                 continue
             del self._entries[key]
             taken.append(entry)
@@ -275,13 +285,16 @@ class ResidentSet:
         *,
         close: ty.Callable[[ty.Any], None] | None = None,
         footprint: Footprint | None = None,
+        measure: ty.Callable[[ty.Any], Footprint | None] | None = None,
     ) -> ty.Any:
         """The object held under ``key``, loaded by ``loader()`` on a miss, marked busy
         until :meth:`release`. Idle entries are evicted, least recent first, and closed
-        (outside the lock, their errors logged) to make room for ``footprint`` before a
-        load"""
+        (outside the lock, their errors logged): before a load to make room for the
+        declared ``footprint``, and after it until the set fits the entry's footprint,
+        ``measure(obj)`` with each unknown figure taken from ``footprint``"""
         footprint = footprint or Footprint()
-        while True:
+        entry = None
+        while entry is None:
             with self._lock:
                 entry = self._entries.get(key)
                 if entry is not None:
@@ -290,11 +303,13 @@ class ResidentSet:
                     return entry.obj
                 doomed = self._take_evictable(footprint)
                 if not doomed:
-                    entry = _Entry(loader(), close, footprint)
+                    obj = loader()
+                    entry = _Entry(obj, close, _measured(measure, obj, footprint))
                     self._entries[key] = entry
                     entry.busy += 1
-                    return entry.obj
+                    doomed = self._take_evictable(Footprint())  # spares the busy entry
             self._close_all(doomed)
+        return entry.obj
 
     def release(self, key: ResidentKey) -> None:
         """End one use of ``key``; the entry becomes evictable when none remain"""
@@ -303,7 +318,7 @@ class ResidentSet:
             if entry is None or not entry.busy:
                 return
             entry.busy -= 1
-            doomed = self._take_evictable(Footprint())
+            doomed = self._trim()
         self._close_all(doomed)
 
     @contextmanager
@@ -322,6 +337,28 @@ class ResidentSet:
             entries, self._entries = list(self._entries.values()), OrderedDict()
         if errors := self._close_all(entries):
             raise ExceptionGroup("closing resident state failed", errors)
+
+
+def _measured(
+    measure: ty.Callable[[ty.Any], Footprint | None] | None,
+    obj: ty.Any,
+    declared: Footprint,
+) -> Footprint:
+    """``measure(obj)``, each unknown figure taken from ``declared``; ``declared`` when
+    there is no ``measure`` or it raises (logged)"""
+    if measure is None:
+        return declared
+    try:
+        measured = measure(obj)
+    except Exception as exc:
+        logger.error("Measuring resident state failed: %r", exc)
+        return declared
+    if measured is None:
+        return declared
+    return Footprint(
+        host=declared.host if measured.host is None else measured.host,
+        device=declared.device if measured.device is None else measured.device,
+    )
 
 
 _PROCESS_SET: ResidentSet | None = None
@@ -519,6 +556,7 @@ def bound(job: "Job") -> ty.Iterator[dict[str, ty.Any]]:
                     lambda p=provider, s=spec, d=device: p.load(s, d),
                     close=provider.close,
                     footprint=provider.footprint(spec),
+                    measure=provider.measure,
                 )
             )
         yield values
