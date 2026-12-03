@@ -409,6 +409,13 @@ def warm_shell_job(job: "Job") -> bool:
     return isinstance(job.task, ShellTask) and job.environment.warm_requested
 
 
+def _less(grant: int | None, baseline: int | None) -> int | None:
+    """``grant`` less ``baseline`` (at least 0); ``grant`` when ``baseline`` is unknown."""
+    if grant is None or baseline is None:
+        return grant
+    return max(0, grant - baseline)
+
+
 class Worker:
     """A pool worker of one class; `run` is the loop of RFC 0005 section 4.3.
 
@@ -709,7 +716,7 @@ class Worker:
             from pydra.engine import resident
 
             resident.set_process_device(self._device())
-            resident.set_process_budget(resident.Footprint(**_grants(self.cls)))
+            resident.set_process_budget(self._resident_budget())
             self.pool.write_worker_record(
                 self.token,
                 "ready.json",
@@ -803,6 +810,17 @@ class Worker:
         if self.cls.device == "cuda":
             return Device("cuda", 0)
         return Device()
+
+    def _resident_budget(self):
+        """The resident set's budget: the class's grant (`fit._grants`) less the worker's
+        baseline host and device bytes, each where it has been read."""
+        from pydra.engine.resident import Footprint
+
+        grant = Footprint(**_grants(self.cls))
+        return Footprint(
+            host=_less(grant.host, self._baseline_bytes),
+            device=_less(grant.device, self._device_baseline),
+        )
 
     def _shutdown(self) -> None:
         for claim in list(self._held.values()):
@@ -1043,6 +1061,9 @@ class Worker:
         if self.cls.device == "cuda" and not self._device_read:
             self._device_baseline = self.device_memory()
             self._device_read = True
+            from pydra.engine import resident
+
+            resident.set_process_budget(self._resident_budget())
         try:
             for claim in held:
                 if self.stop.is_set() or self.recycle is not None:
