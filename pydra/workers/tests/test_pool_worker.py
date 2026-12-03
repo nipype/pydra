@@ -1726,6 +1726,28 @@ def test_worker_budget_survives_a_reload(pool, tasks, load_budgets, tmp_path):
     assert load_budgets == [(1 << 30, None), (1 << 30, None)]
 
 
+def test_worker_charges_measured_state_to_its_class_budget(pool, tasks, monkeypatch):
+    """A worker charges each loaded model the bytes its provider measures, and evicts the least
+    recent idle one to stay inside its class's budget; the model just loaded stays."""
+    from pydra.engine import resident
+    from pydra.engine.resident import Footprint
+
+    closed = []  # (model, whether closed by an eviction rather than the exit)
+
+    def close(self, obj):
+        closed.append((obj, resident.existing_process_set() is not None))
+
+    monkeypatch.setattr(tasks.Recorder, "measure", lambda self, obj: Footprint(host=6))
+    monkeypatch.setattr(tasks.Recorder, "close", close)
+    _providers(pool, tasks)
+    for model in ("m1", "m2"):
+        pool.put([pool.job(tasks.UseRecorder(model=model, x=1), model)])
+    _, code = _run(pool, _class(mem=10))
+    assert code == 0 and pool.kinds() == ["done", "done"]
+    assert [load for load, _ in tasks.LOADS] == ["recorder", "recorder"]
+    assert closed == [("m1", True), ("m2", False)]
+
+
 def test_bound_loads_on_the_process_device(tmp_path, tasks):
     """``resident.bound`` (a job's own binding) loads on the process device the worker set, the
     device `Worker._load` uses, so either may load the state."""

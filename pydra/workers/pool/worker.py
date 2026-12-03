@@ -1333,6 +1333,7 @@ class Worker:
                 lambda p=provider, s=spec: p.load(s, resident.process_device()),
                 close=provider.close,
                 footprint=provider.footprint(spec),
+                measure=provider.measure,
             )
             rs.release(key)
         took = time.monotonic() - began
