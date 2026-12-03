@@ -223,6 +223,17 @@ class RunIncomplete(WorkflowError):
         )
 
 
+def check_in_process_budget(workers: "ty.Iterable[Worker]") -> None:
+    """Raise `ValueError` when a worker other than ``debug`` would ignore
+    ``Submitter(resident_budget=...)``"""
+    others = sorted({w.plugin_name() for w in workers} - {"debug"})
+    if others:
+        raise ValueError(
+            f"resident_budget budgets the submitter's own process, which only the 'debug' "
+            f"worker runs in, not {others}; leave it unset for these workers"
+        )
+
+
 class Submitter:
     """Send a job to the execution backend.
 
@@ -340,7 +351,8 @@ class Submitter:
         later calls of the submitter; under ``cf`` each process holds its own
     resident_budget : Footprint, optional
         The host and device bytes the submitter's own resident set may hold; ``None``
-        (default) is unbounded
+        (default) is unbounded. Only the ``debug`` worker runs in the submitter's process;
+        a pool worker takes its budget from its class
     **kwargs : dict
         Keyword arguments to pass on to the worker initialisation
 
@@ -527,6 +539,8 @@ class Submitter:
             for name, spec in workers.items():
                 extra[name] = self._make_worker(spec, {})
                 made.append(extra[name])
+            if resident_budget is not None:
+                check_in_process_budget(made)
         except BaseException:
             for each in made:
                 each.close()
