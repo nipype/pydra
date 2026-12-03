@@ -70,6 +70,11 @@ class Worker(metaclass=abc.ABCMeta):
         """Return whether the worker is asynchronous."""
         return inspect.iscoroutinefunction(self.run)
 
+    @property
+    def in_process(self) -> bool:
+        """Whether the worker runs its jobs in the submitter's process."""
+        return False
+
     @classmethod
     def available_plugins(cls) -> ty.Dict[str, ty.Type["Worker"]]:
         """Return all installed worker types"""
@@ -121,6 +126,11 @@ class ExecutorWorker(Worker):
     executor: ty.Any = None
     owned: bool = False
     _plugin_name: ty.ClassVar[str] = "executor"
+
+    @property
+    def in_process(self) -> bool:
+        """Whether the executor runs each job in the caller's thread (its ``inline``)."""
+        return bool(getattr(self.executor, "inline", False))
 
     def __getstate__(self) -> dict[str, ty.Any]:
         """The executor stays in the submitting process."""
