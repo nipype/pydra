@@ -13,6 +13,7 @@ from pydra.engine import resident
 from pydra.engine.resident import (
     Device,
     Footprint,
+    MeasureFailed,
     Provided,
     ProvidedBy,
     provided_fields,
@@ -517,17 +518,24 @@ def test_unregistered_provider_in_workflow_is_wiring_error(tmp_path):
             sub(Wf(x=1))
 
 
-def test_failing_close_on_release_does_not_fail_release():
+def test_release_never_evicts():
     rs = ResidentSet(host_budget=1)
+    closed = []
 
     def bad(o):
+        closed.append(o)
         raise RuntimeError("nope")
 
     kw = dict(footprint=Footprint(host=1), close=bad)
     rs.get(_key("x"), lambda: "x", **kw)
     rs.get(_key("y"), lambda: "y", **kw)  # over budget while both are busy
-    rs.release(_key("x"))  # x is evicted and its close raises: logged, not raised
-    assert rs.keys() == [_key("y")]
+    rs.release(_key("x"))
+    rs.release(_key("y"))
+    assert closed == [] and rs.keys() == [_key("x"), _key("y")]
+    rs.get(
+        _key("z"), lambda: "z", **kw
+    )  # the next miss evicts; a failing close is logged
+    assert closed == ["x", "y"] and rs.keys() == [_key("z")]
 
 
 def test_unkeyed_provided_recorded_in_the_clear():
@@ -681,24 +689,22 @@ def test_unmeasured_field_falls_back_to_the_declared_one():
     ]  # b's declared device bytes make room before its load
 
 
-def test_failing_measure_keeps_the_state_under_its_declared_footprint(caplog):
-    def measure(obj):
-        raise RuntimeError("cannot read")
+def _raises(obj):
+    raise RuntimeError("cannot read")
 
-    rs = ResidentSet(host_budget=1)
+
+@pytest.mark.parametrize(
+    "measure,named",
+    [(_raises, "cannot read"), (lambda obj: 6, "returned 6")],
+    ids=["raises", "not-a-footprint"],
+)
+def test_failed_measure_closes_the_state_and_raises(measure, named):
+    rs = ResidentSet(host_budget=10)
     closed = []
-    obj = rs.get(
-        _key("a"),
-        lambda: "a",
-        close=closed.append,
-        measure=measure,
-        footprint=Footprint(host=1),
-    )
-    assert obj == "a" and rs.keys() == [_key("a")]
-    assert "cannot read" in caplog.text
-    rs.release(_key("a"))
-    rs.get(_key("b"), lambda: "b", close=closed.append, footprint=Footprint(host=1))
+    with pytest.raises(MeasureFailed, match=named):
+        rs.get(_key("a"), lambda: "a", close=closed.append, measure=measure)
     assert closed == ["a"]
+    assert rs.keys() == []
 
 
 class MeasuredProvider(ToyProvider):

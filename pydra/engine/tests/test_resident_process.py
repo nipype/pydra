@@ -414,7 +414,25 @@ def test_stopped_provider_device_memory_free_before_next_load(tmp_path, monkeypa
     provider.close(handle)
     # nothing holds device memory once close returns
     assert procgroup.gpu_memory_by_pid() == {}
-    assert provider.measure(handle).device in (0, None)
+    assert provider.measure(handle) is None
+
+
+@pytest.mark.parametrize("rows", [None, {}])
+def test_measure_without_a_row_is_unknown(rows, monkeypatch):
+    """No ``nvidia-smi``, or no row for the group's pids (another pid namespace): unknown,
+    never a charged 0"""
+    from types import SimpleNamespace
+    from pydra.engine import procgroup
+
+    class Server(procgroup.ProcessProvider):
+        name = "server"
+
+        def argv(self, spec, device):
+            return []
+
+    monkeypatch.setattr(procgroup, "gpu_memory_by_pid", lambda pids: rows)
+    handle = SimpleNamespace(pid=1, group=SimpleNamespace(members=lambda: [1]))
+    assert Server().measure(handle) is None
 
 
 def test_no_nvidia_smi_means_no_gpu_accounting(tmp_path, monkeypatch):
