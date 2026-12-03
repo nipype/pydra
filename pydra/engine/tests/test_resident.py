@@ -195,6 +195,18 @@ def test_submitter_resident_budget_evicts_least_recent(tmp_path):
     assert LOADS == ["m1", "m2"]
 
 
+@pytest.mark.parametrize("worker", ["cf", "debug+cf"])
+def test_submitter_resident_budget_refused_out_of_process(worker, tmp_path):
+    workers = {"other": "cf"} if worker == "debug+cf" else None
+    with pytest.raises(ValueError, match="'cf'"):
+        Submitter(
+            cache_root=tmp_path,
+            worker=worker.split("+")[0],
+            workers=workers,
+            resident_budget=Footprint(host=1),
+        )
+
+
 def test_submitter_resident_budget_is_a_footprint(tmp_path):
     with pytest.raises(TypeError, match="Footprint"):
         Submitter(cache_root=tmp_path, resident_budget=1)
