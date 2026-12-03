@@ -501,12 +501,13 @@ class ProcessProvider:
         return None
 
     def measure(self, obj: object) -> Footprint | None:
-        """Device bytes held by the group's processes, by pid (``None`` without
-        ``nvidia-smi``)"""
+        """Device bytes held by the group's processes, by pid; ``None`` without
+        ``nvidia-smi`` or when it lists none of them (pids of another namespace, as in a
+        container, where 0 would be false)"""
         handle = ty.cast(ProcessHandle, obj)
         pids = handle.group.members() or [handle.pid]
         held = gpu_memory_by_pid(pids)
-        if held is None:
+        if not held:
             return None
         return Footprint(device=sum(held.values()))
 

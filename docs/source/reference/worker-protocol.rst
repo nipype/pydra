@@ -185,8 +185,9 @@ The worker
    ``split``; a job whose attempt expired is looked up in the store first.
 3. **Load** the ticket's residency through the process's resident set, on the granted device; the
    set's budget is the class's ``mem`` and its share of a device (``gpu_mem`` over
-   ``workers_per_device``), each less the worker's baseline bytes once read. A failure there is
-   a fault of the residency, never of a job. A load out of memory moves the jobs up the ladder
+   ``workers_per_device``), each less the worker's baseline bytes once read, and charged with the
+   bytes each provider measures right after its load. A failure there is a fault of the residency,
+   never of a job. A load out of memory moves the jobs up the ladder
    (``phase: "load"``, uncharged) and is recorded as an ``UnfitRecord``.
 4. **Run** each job under the attempt of its newest generation, with the claim as its
    de-duplication lease, proved before the result is published to the store.
