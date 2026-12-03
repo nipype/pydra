@@ -39,8 +39,10 @@ __all__ = [
     "close_process_set",
     "existing_process_set",
     "find_provider",
+    "process_budget",
     "process_device",
     "process_set",
+    "set_process_budget",
     "set_process_device",
     "spec_key",
 ]
@@ -230,6 +232,14 @@ class ResidentSet:
             and device + (extra.device or 0) > self.device_budget
         )
 
+    def set_budget(self, budget: Footprint) -> None:
+        """Set the host and device budgets (``None`` unbounded) and evict idle entries,
+        least recent first, until the set fits"""
+        with self._lock:
+            self.host_budget, self.device_budget = budget.host, budget.device
+            doomed = self._take_evictable(Footprint())
+        self._close_all(doomed)
+
     def _take_evictable(self, extra: Footprint) -> list[_Entry]:
         """Remove idle entries, least recent first, until ``extra`` fits; the caller
         holds the lock and closes what is returned after releasing it"""
@@ -316,6 +326,31 @@ class ResidentSet:
 
 _PROCESS_SET: ResidentSet | None = None
 _PROCESS_DEVICE: Device = Device()
+_PROCESS_BUDGET: Footprint = Footprint()
+
+
+def check_budget(budget: ty.Any) -> Footprint:
+    """``budget``, or an unbounded `Footprint` for ``None``; `TypeError` for anything else"""
+    if budget is None:
+        return Footprint()
+    if not isinstance(budget, Footprint):
+        raise TypeError(f"A resident budget is a Footprint or None, not {budget!r}")
+    return budget
+
+
+def set_process_budget(budget: Footprint | None) -> None:
+    """Set the host and device bytes this process's set may hold (a pool worker sets its
+    class's grant), now and for each set :func:`process_set` creates after
+    :func:`close_process_set`; ``None`` is unbounded"""
+    global _PROCESS_BUDGET
+    _PROCESS_BUDGET = check_budget(budget)
+    if _PROCESS_SET is not None:
+        _PROCESS_SET.set_budget(_PROCESS_BUDGET)
+
+
+def process_budget() -> Footprint:
+    """The budget of this process's set (see :func:`set_process_budget`)"""
+    return _PROCESS_BUDGET
 
 
 def set_process_device(device: Device | None) -> None:
@@ -345,7 +380,7 @@ def process_set() -> ResidentSet:
     """The set of this process, for workers that have no ``Submitter`` of their own"""
     global _PROCESS_SET
     if _PROCESS_SET is None:
-        _PROCESS_SET = ResidentSet()
+        _PROCESS_SET = ResidentSet(_PROCESS_BUDGET.host, _PROCESS_BUDGET.device)
         # a pool worker leaves through multiprocessing's exit function, which skips
         # atexit handlers, so register with both
         atexit.register(_close_process_set)
