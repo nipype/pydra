@@ -46,7 +46,7 @@ that spec, which a worker keeps between jobs.
             return None  # declared bytes, when known: the estimate before the load
 
         def measure(self, model):
-            return None  # bytes held after the load, charged to the budget
+            return None  # bytes held right after the load, charged to the budget
 
         def version(self):
             return "1"  # the loader's code: change it when loading changes

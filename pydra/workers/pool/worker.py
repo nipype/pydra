@@ -409,6 +409,20 @@ def warm_shell_job(job: "Job") -> bool:
     return isinstance(job.task, ShellTask) and job.environment.warm_requested
 
 
+def _charged_bytes(footprints) -> tuple[int | None, int | None]:
+    """The host and device bytes a resident set charged ``footprints``; each ``None`` when
+    a footprint is missing or leaves that figure unknown."""
+
+    def total(figures):
+        figures = list(figures)
+        return None if None in figures else sum(figures)
+
+    known = [f for f in footprints if f is not None]
+    if len(known) < len(footprints):
+        return None, None
+    return total(f.host for f in known), total(f.device for f in known)
+
+
 def _less(grant: int | None, baseline: int | None) -> int | None:
     """``grant`` less ``baseline`` (at least 0); ``grant`` when ``baseline`` is unknown."""
     if grant is None or baseline is None:
@@ -1323,27 +1337,33 @@ class Worker:
         fresh = any(k not in rs for k in keys)
         before = self._held_bytes() if fresh else None
         began, loaded = time.monotonic(), False
-        for field, name in fields:
-            provider = resident.find_provider(job, name)
-            spec = getattr(job.task, field)
-            key = resident.spec_key(job.task, field, name)
-            loaded = loaded or key not in rs
-            rs.get(
-                key,
-                lambda p=provider, s=spec: p.load(s, resident.process_device()),
-                close=provider.close,
-                footprint=provider.footprint(spec),
-                measure=provider.measure,
-            )
-            rs.release(key)
+        with contextlib.ExitStack() as stack:  # every field in use until all are loaded
+            for field, name in fields:
+                provider = resident.find_provider(job, name)
+                spec = getattr(job.task, field)
+                key = resident.spec_key(job.task, field, name)
+                loaded = loaded or key not in rs
+                stack.enter_context(
+                    rs.use(
+                        key,
+                        lambda p=provider, s=spec: p.load(s, resident.process_device()),
+                        close=provider.close,
+                        footprint=provider.footprint(spec),
+                        measure=provider.measure,
+                    )
+                )
+            charged = [rs.footprint(k) for k in keys]
         took = time.monotonic() - began
         if loaded:
             self._load_s[residency_key(keys)] = took
         if before is not None:
             after = self._held_bytes()
-            self._load_bytes[residency_key(keys)] = tuple(  # type: ignore[assignment]
+            gained = (
                 None if a is None or b is None else max(0, a - b)
                 for a, b in zip(after, before)
+            )
+            self._load_bytes[residency_key(keys)] = tuple(  # type: ignore[assignment]
+                g if c is None else c for c, g in zip(_charged_bytes(charged), gained)
             )
         return took, loaded
 

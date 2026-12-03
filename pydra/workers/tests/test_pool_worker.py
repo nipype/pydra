@@ -173,6 +173,13 @@ def UseRecorder(model: Provided[str, "recorder"], x: int) -> int:
 
 
 @python.define
+def UseTwoRecorders(
+    a: Provided[str, "recorder"], b: Provided[str, "recorder"], x: int
+) -> int:
+    return x
+
+
+@python.define
 def OomOnce(model: Provided[str, "recorder"], marker: str) -> str:
     if not os.path.exists(marker):
         Path(marker).touch()
@@ -1726,26 +1733,78 @@ def test_worker_budget_survives_a_reload(pool, tasks, load_budgets, tmp_path):
     assert load_budgets == [(1 << 30, None), (1 << 30, None)]
 
 
-def test_worker_charges_measured_state_to_its_class_budget(pool, tasks, monkeypatch):
-    """A worker charges each loaded model the bytes its provider measures, and evicts the least
-    recent idle one to stay inside its class's budget; the model just loaded stays."""
+@pytest.fixture
+def measured(tasks, monkeypatch) -> list:
+    """``Recorder`` measures each model at 6 host bytes, or at ``int(model)`` for a numeric
+    one; returns its closes as (model, whether by an eviction rather than the worker's exit).
+    """
     from pydra.engine import resident
     from pydra.engine.resident import Footprint
 
-    closed = []  # (model, whether closed by an eviction rather than the exit)
+    closed = []
 
     def close(self, obj):
         closed.append((obj, resident.existing_process_set() is not None))
 
-    monkeypatch.setattr(tasks.Recorder, "measure", lambda self, obj: Footprint(host=6))
+    def measure(self, obj):
+        return Footprint(host=int(obj) if obj.isdigit() else 6)
+
+    monkeypatch.setattr(tasks.Recorder, "measure", measure)
     monkeypatch.setattr(tasks.Recorder, "close", close)
+    return closed
+
+
+# a host baseline of 4 bytes under mem=14 leaves a resident budget of 10
+BASELINE = dict(memory=lambda: (4, 4))
+
+
+def _recorder_loads(tasks) -> int:
+    return sum(load == "recorder" for load, _ in tasks.LOADS)
+
+
+def test_worker_charges_measured_state_to_its_class_budget(pool, tasks, measured):
+    """A worker charges each loaded model the bytes its provider measures, evicts the least
+    recent idle one when the next load would overrun its budget, and records each residency's
+    bytes as those charged."""
+    from pydra.workers.pool.worker import residency_key
+
     _providers(pool, tasks)
-    for model in ("m1", "m2"):
-        pool.put([pool.job(tasks.UseRecorder(model=model, x=1), model)])
-    _, code = _run(pool, _class(mem=10))
+    jobs = [pool.job(tasks.UseRecorder(model=m, x=1), m) for m in ("m1", "m2")]
+    for job in jobs:
+        pool.put([job])
+    worker, code = _run(pool, _class(mem=14), **BASELINE)
     assert code == 0 and pool.kinds() == ["done", "done"]
-    assert [load for load, _ in tasks.LOADS] == ["recorder", "recorder"]
-    assert closed == [("m1", True), ("m2", False)]
+    assert _recorder_loads(tasks) == 2
+    assert measured == [("m1", True), ("m2", False)]
+    from pydra.engine import resident
+
+    keys = [
+        residency_key([resident.spec_key(j.task, "model", "recorder")]) for j in jobs
+    ]
+    assert [worker._load_bytes[k] for k in keys] == [(6, None), (6, None)]
+
+
+def test_worker_loads_a_residency_over_its_budget_once(pool, tasks, measured):
+    """A model larger than the budget alone stays resident across its residency's tickets."""
+    _providers(pool, tasks)
+    for x in range(3):
+        pool.put([pool.job(tasks.UseRecorder(model="12", x=x), f"big-{x}")])
+    _, code = _run(pool, _class(mem=14, quantum_jobs=3), **BASELINE)
+    assert code == 0 and pool.kinds() == ["done"] * 3
+    assert _recorder_loads(tasks) == 1
+    assert measured == [("12", False)]
+
+
+def test_worker_loads_a_two_model_residency_over_its_budget_once(pool, tasks, measured):
+    """Two models whose sum exceeds the budget, needed by one job: each loads once over three
+    tickets, the first never evicted by the second's load."""
+    _providers(pool, tasks)
+    for x in range(3):
+        pool.put([pool.job(tasks.UseTwoRecorders(a="m1", b="m2", x=x), f"two-{x}")])
+    _, code = _run(pool, _class(mem=14, quantum_jobs=3), **BASELINE)
+    assert code == 0 and pool.kinds() == ["done"] * 3
+    assert _recorder_loads(tasks) == 2
+    assert sorted(measured) == [("m1", False), ("m2", False)]
 
 
 def test_bound_loads_on_the_process_device(tmp_path, tasks):
