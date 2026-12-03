@@ -9,6 +9,7 @@ import cloudpickle as cp
 import pytest
 from pydra.compose import python
 from pydra.engine.submitter import Submitter
+from pydra.engine import resident
 from pydra.engine.resident import (
     Device,
     Footprint,
@@ -178,6 +179,92 @@ def test_debug_loads_once_across_two_calls(tmp_path):
         assert sub._resident_set is not None
     assert LOADS == ["m1"]
     assert r1.outputs.out[1] == r2.outputs.out[1]
+
+
+def test_submitter_resident_budget_evicts_least_recent(tmp_path):
+    with Submitter(
+        cache_root=tmp_path,
+        providers=[ToyProvider()],
+        resident_budget=Footprint(host=1),
+    ) as sub:
+        sub(Embed(x=1, model={"id": "m1"}))
+        sub(Embed(x=2, model={"id": "m2"}))
+        assert sub.resident_set().host_budget == 1
+        assert sub.resident_set().device_budget is None
+        assert CLOSES == ["m1"]
+    assert LOADS == ["m1", "m2"]
+
+
+@pytest.mark.parametrize("worker", ["cf", "debug+cf"])
+def test_submitter_resident_budget_refused_out_of_process(worker, tmp_path):
+    workers = {"other": "cf"} if worker == "debug+cf" else None
+    with pytest.raises(ValueError, match="'cf'"):
+        Submitter(
+            cache_root=tmp_path,
+            worker=worker.split("+")[0],
+            workers=workers,
+            resident_budget=Footprint(host=1),
+        )
+
+
+def test_submitter_resident_budget_accepted_in_process(tmp_path):
+    from pydra.engine.executor import InlineExecutor
+    from pydra.workers.debug import DebugWorker
+
+    for worker in ("debug", InlineExecutor(DebugWorker())):
+        with Submitter(
+            cache_root=tmp_path, worker=worker, resident_budget=Footprint(host=1)
+        ) as sub:
+            assert sub.resident_set().host_budget == 1
+
+
+def test_submitter_resident_budget_is_a_footprint(tmp_path):
+    with pytest.raises(TypeError, match="Footprint"):
+        Submitter(cache_root=tmp_path, resident_budget=1)
+
+
+@pytest.fixture
+def process_budget():
+    """Restore the process's resident budget and close its set after a test."""
+    yield
+    resident.set_process_budget(None)
+    resident.close_process_set()
+
+
+def test_process_budget_survives_close(process_budget):
+    resident.close_process_set()
+    resident.set_process_budget(Footprint(host=2, device=3))
+    assert resident.process_budget() == Footprint(host=2, device=3)
+    first = resident.process_set()
+    assert (first.host_budget, first.device_budget) == (2, 3)
+    resident.close_process_set()
+    second = resident.process_set()
+    assert second is not first
+    assert (second.host_budget, second.device_budget) == (2, 3)
+    resident.set_process_budget(None)
+    resident.close_process_set()
+    assert resident.process_budget() == Footprint()
+    third = resident.process_set()
+    assert (third.host_budget, third.device_budget) == (None, None)
+
+
+def test_process_budget_applies_to_the_open_set(process_budget):
+    resident.close_process_set()
+    rs = resident.process_set()
+    closed = []
+    for n in "abc":
+        rs.get(_key(n), lambda n=n: n, close=closed.append, footprint=Footprint(host=1))
+    rs.release(_key("a"))
+    rs.release(_key("c"))
+    resident.set_process_budget(Footprint(host=2))
+    assert rs.host_budget == 2
+    assert closed == ["a"]  # the least recent idle entry; b is busy
+    assert rs.keys() == [_key("b"), _key("c")]
+
+
+def test_process_budget_is_a_footprint(process_budget):
+    with pytest.raises(TypeError, match="Footprint"):
+        resident.set_process_budget(10)
 
 
 def test_unregistered_provider_is_wiring_error(tmp_path):

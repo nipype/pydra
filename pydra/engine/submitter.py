@@ -155,7 +155,7 @@ def check_identity_marker(root: Path) -> None:
 
 if ty.TYPE_CHECKING:
     from pydra.engine.result import Result
-    from pydra.engine.resident import Provider, ResidentSet
+    from pydra.engine.resident import Footprint, Provider, ResidentSet
     from pydra.engine.hooks import TaskHooks
     from pydra.environments.base import Environment
 
@@ -220,6 +220,17 @@ class RunIncomplete(WorkflowError):
         return (
             type(self),
             (self.args[0], self.errors, self.entries, self.not_run),
+        )
+
+
+def check_in_process_budget(workers: "ty.Iterable[Worker]") -> None:
+    """Raise `ValueError` when a worker that runs jobs outside the submitter's process
+    (``Worker.in_process`` False) would ignore ``Submitter(resident_budget=...)``"""
+    others = sorted({w.plugin_name() for w in workers if not w.in_process})
+    if others:
+        raise ValueError(
+            f"resident_budget budgets the submitter's own process, which the {others} "
+            f"worker(s) run no jobs in; leave it unset for them"
         )
 
 
@@ -338,6 +349,10 @@ class Submitter:
         :mod:`pydra.engine.resident`), besides those registered under the
         ``pydra.providers`` entry point group. Under ``debug`` loaded state is reused by
         later calls of the submitter; under ``cf`` each process holds its own
+    resident_budget : Footprint, optional
+        The host and device bytes the submitter's own resident set may hold; ``None``
+        (default) is unbounded. Refused for a worker that runs jobs in other processes
+        (``Worker.in_process`` False); a pool worker takes its budget from its class
     **kwargs : dict
         Keyword arguments to pass on to the worker initialisation
 
@@ -396,6 +411,7 @@ class Submitter:
         chdir: bool = True,
         resolve_images: ty.Literal["best-effort", "require"] = "best-effort",
         providers: "ty.Iterable[Provider] | None" = None,
+        resident_budget: "Footprint | None" = None,
         **kwargs,
     ):
 
@@ -433,6 +449,9 @@ class Submitter:
         self._resolved_refs: dict = {}  # environment references, resolved once per run
         self.chdir = chdir
         self.providers = tuple(providers) if providers is not None else ()
+        from pydra.engine.resident import check_budget
+
+        self.resident_budget = check_budget(resident_budget)
         self._resident_set = None
         self.telemetry = telemetry
         if telemetry:
@@ -520,6 +539,8 @@ class Submitter:
             for name, spec in workers.items():
                 extra[name] = self._make_worker(spec, {})
                 made.append(extra[name])
+            if resident_budget is not None:
+                check_in_process_budget(made)
         except BaseException:
             for each in made:
                 each.close()
@@ -811,7 +832,9 @@ class Submitter:
         if self._resident_set is None:
             from pydra.engine.resident import ResidentSet
 
-            self._resident_set = ResidentSet()
+            self._resident_set = ResidentSet(
+                self.resident_budget.host, self.resident_budget.device
+            )
         return self._resident_set
 
     def __getstate__(self):

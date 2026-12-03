@@ -173,6 +173,14 @@ def UseRecorder(model: Provided[str, "recorder"], x: int) -> int:
 
 
 @python.define
+def OomOnce(model: Provided[str, "recorder"], marker: str) -> str:
+    if not os.path.exists(marker):
+        Path(marker).touch()
+        raise MemoryError("CUDA out of memory")
+    return marker
+
+
+@python.define
 def FailOnce(marker: str) -> str:
     if not os.path.exists(marker):
         Path(marker).touch()
@@ -1656,6 +1664,66 @@ def _age_tree(path: Path) -> None:
             os.utime(p, (old, old), follow_symlinks=False)
         except (FileNotFoundError, NotImplementedError):
             os.utime(p, (old, old))
+
+
+@pytest.fixture
+def load_budgets(tasks, monkeypatch) -> list:
+    """The (host, device) budgets of the process's resident set at each load of ``Recorder``."""
+    from pydra.engine import resident
+
+    budgets = []
+    load = tasks.Recorder.load
+
+    def recording(self, spec, device):
+        rs = resident.existing_process_set()
+        budgets.append((rs.host_budget, rs.device_budget))
+        return load(self, spec, device)
+
+    monkeypatch.setattr(tasks.Recorder, "load", recording)
+    return budgets
+
+
+def test_worker_budgets_its_resident_set_from_its_class(pool, tasks, load_budgets):
+    """A worker's resident set is budgeted by its class less its baselines: the host memory and the
+    share of a device; the process budget is unbounded again after the worker exits."""
+    from pydra.engine import resident
+    from pydra.engine.resident import Footprint
+
+    _providers(pool, tasks)
+    pool.put([pool.job(tasks.UseRecorder(model="m", x=1), "budgeted")], queue="gpu")
+    _, code = _run(
+        pool,
+        _class(
+            "gpu", device="cuda", gpus=1, gpu_mem="16G", workers_per_device=2, mem="8G"
+        ),
+        hardware=_gpu_hardware(16 << 30),
+        memory=lambda: (2 << 30, 2 << 30),
+        device_memory=lambda: 1 << 30,
+    )
+    assert code == 0 and pool.kinds("gpu") == ["done"]
+    assert load_budgets == [(6 << 30, 7 << 30)]
+    assert resident.process_budget() == Footprint()
+
+
+def test_cpu_worker_budgets_only_the_host(pool, tasks, load_budgets):
+    _providers(pool, tasks)
+    pool.put([pool.job(tasks.UseRecorder(model="m", x=1), "host-only")])
+    _, code = _run(pool, _class(mem="2G"), memory=lambda: (None, None))
+    assert code == 0 and pool.kinds() == ["done"]
+    assert load_budgets == [(2 << 30, None)]  # the whole mem: the baseline is unknown
+
+
+def test_worker_budget_survives_a_reload(pool, tasks, load_budgets, tmp_path):
+    """After a resource fault the worker closes its resident set; the set the next load makes has
+    the same budget."""
+    _providers(pool, tasks)
+    marker = str(tmp_path / "oom-once")
+    pool.put([pool.job(tasks.OomOnce(model="m", marker=marker), "oom")])
+    pool.put([pool.job(tasks.UseRecorder(model="m", x=1), "after")])
+    _, code = _run(pool, _class(mem="2G"), memory=lambda: (1 << 30, 1 << 30))
+    assert code == 0, pool.kinds()
+    assert [load for load, _ in tasks.LOADS] == ["recorder", "recorder"]  # reloaded
+    assert load_budgets == [(1 << 30, None), (1 << 30, None)]
 
 
 def test_bound_loads_on_the_process_device(tmp_path, tasks):
