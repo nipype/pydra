@@ -1658,6 +1658,51 @@ def _age_tree(path: Path) -> None:
             os.utime(p, (old, old))
 
 
+@pytest.fixture
+def load_budgets(tasks, monkeypatch) -> list:
+    """The (host, device) budgets of the process's resident set at each load of ``Recorder``."""
+    from pydra.engine import resident
+
+    budgets = []
+    load = tasks.Recorder.load
+
+    def recording(self, spec, device):
+        rs = resident.existing_process_set()
+        budgets.append((rs.host_budget, rs.device_budget))
+        return load(self, spec, device)
+
+    monkeypatch.setattr(tasks.Recorder, "load", recording)
+    return budgets
+
+
+def test_worker_budgets_its_resident_set_from_its_class(pool, tasks, load_budgets):
+    """A worker's resident set is budgeted by its class: the host memory and the share of a device;
+    the process budget is unbounded again after the worker exits."""
+    from pydra.engine import resident
+    from pydra.engine.resident import Footprint
+
+    _providers(pool, tasks)
+    pool.put([pool.job(tasks.UseRecorder(model="m", x=1), "budgeted")], queue="gpu")
+    _, code = _run(
+        pool,
+        _class(
+            "gpu", device="cuda", gpus=1, gpu_mem="16G", workers_per_device=2, mem="8G"
+        ),
+        hardware=_gpu_hardware(16 << 30),
+    )
+    assert code == 0 and pool.kinds("gpu") == ["done"]
+    assert load_budgets == [(8 << 30, 8 << 30)]
+    assert resident.process_budget() == Footprint()
+
+
+def test_cpu_worker_budgets_only_the_host(pool, tasks, load_budgets):
+    _providers(pool, tasks)
+    pool.put([pool.job(tasks.UseRecorder(model="m", x=1), "host-only")])
+    _, code = _run(pool, _class(mem="2G"))
+    assert code == 0 and pool.kinds() == ["done"]
+    assert load_budgets == [(2 << 30, None)]
+
+
 def test_bound_loads_on_the_process_device(tmp_path, tasks):
     """``resident.bound`` (a job's own binding) loads on the process device the worker set, the
     device `Worker._load` uses, so either may load the state."""
