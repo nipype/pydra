@@ -191,6 +191,24 @@ def test_worker_class_load(tmp_path):
         )
 
 
+def test_worker_class_env():
+    """A class's ``env`` is a mapping of strings, kept by its record; a substrate owns
+    ``CUDA_VISIBLE_DEVICES``."""
+    from pydra.workers.pool.worker import class_from_record, class_record
+
+    [cls] = WorkerClass.load(
+        {"gpu": {"device": "cuda", "env": {"PYTORCH_CUDA_ALLOC_CONF": "a:b"}}}
+    )
+    assert cls.env == {"PYTORCH_CUDA_ALLOC_CONF": "a:b"}
+    assert WorkerClass(name="c", device="cpu").env == {}
+    record = class_record(cls)
+    assert record["env"] == {"PYTORCH_CUDA_ALLOC_CONF": "a:b"}
+    assert class_from_record(record).env == cls.env
+    for bad in ({"N": 1}, {"": "x"}, {"A=B": "x"}, {"CUDA_VISIBLE_DEVICES": "0"}):
+        with pytest.raises(ValueError):
+            WorkerClass(name="c", device="cpu", env=bad)
+
+
 def test_workers_per_device_divides_device_memory(make_job):
     shared = WorkerClass(
         name="s", device="cuda", gpus=1, gpu_mem=80 * G, workers_per_device=4

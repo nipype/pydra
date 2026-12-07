@@ -267,6 +267,23 @@ def test_class_to_sbatch_args(tmp_path, fake_slurm):
     assert [h.cpus for h in handles] == [8, 8]
 
 
+def test_class_env_prefixes_each_worker_command(tmp_path, fake_slurm):
+    """A class's ``env`` is set over the job's environment in front of every worker command."""
+    sub = _substrate(tmp_path, python="/opt/env/bin/python")
+    env = {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True", "B": "two words"}
+    one = sub.start(_cls("one", env=env), 1)
+    sub.start(_cls("two", env=env, device="cuda", gpus=1, workers_per_device=2), 2)
+    first, shared = _submitted(fake_slurm)
+    prefix = "env PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True 'B=two words' "
+    assert first[-1].startswith(
+        prefix + "/opt/env/bin/python -m pydra.workers.pool.worker"
+    )
+    assert first[-1].endswith(f"--token {one[0].token}")
+    assert shared[-1].count(prefix + "/opt/env/bin/python") == 2
+    sub.start(_cls("plain"), 1)
+    assert _submitted(fake_slurm)[-1][-1].startswith("/opt/env/bin/python ")
+
+
 def test_untyped_and_cpu_classes(tmp_path, fake_slurm):
     """A cuda class with no type asks for ``gpu:<n>`` (at least one); a cpu class for no GPU and
     leaves unset sizes to the site's defaults."""
