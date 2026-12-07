@@ -17,6 +17,7 @@ __all__ = [
     "EntryNotTrusted",
     "KeyMismatch",
     "UnencodableOutput",
+    "UnknownOutput",
 ]
 
 
@@ -42,6 +43,10 @@ class EntryNotTrusted(StoreUnavailable):
 class KeyMismatch(ValueError):
     """A publish was given a key record that the store's identity refuses for its checksum,
     so every read of the entry would refuse it too. Nothing is written."""
+
+
+class UnknownOutput(LookupError):
+    """A read named an output the entry or its task does not hold. The entry is left in place."""
 
 
 class UnencodableOutput(TypeError):
