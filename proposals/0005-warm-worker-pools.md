@@ -279,6 +279,7 @@ class WorkerClass:
     workers_per_device: int = 1            # co-tenancy; the fit divides device memory by it
     mounts: tuple[Path, ...] = ()          # roots every warm environment of the class binds
     substrate_args: Mapping[str, str] = {} # partition, account, constraint: the substrate's own
+    env: Mapping[str, str] = {}            # set over each started worker's environment; not secrets
     quantum_jobs: int = 64                 # most jobs one claim gathers (§4.2); unmeasured
     quantum_s: float = 300.0               # most seconds a worker stays on one queue; unmeasured
 ```
@@ -347,8 +348,8 @@ class FitRequest:
   declared need exceeds the grant is refused by that worker: under the claim lease it writes each
   unsettled job `withdrawn` with reason `refused` and the memory it read (§5.5), and releases the claim
   unrun. The coordinator's follower sees the refusal and re-places those jobs from the next class up
-  under fresh attempts, uncharged; later placements on that class use the memory read in any ready mark
-  of the class instead of `"unknown"` (§6).
+  under fresh attempts, uncharged. The coordinator does not adopt the memory a ready mark records:
+  later placements on that class still judge it `"unknown"` (amendment of 2026-12-07).
 - **`DeclaredFit`** (the default) judges from declared figures: `gpu_mem` (or the providers'
   `footprint`) against the class's per-device memory over `workers_per_device`, `mem` against host
   memory, `time` against `time`. No figure gives `"unknown"`. `batch` returns 1.
@@ -1564,6 +1565,35 @@ process on a thread with a bounded queue; a worker-side re-check is a follow-up.
   outside the runner?
 - `timeout_grace` (60 s) is unmeasured, and so is the cost of one exclusive generation create per job per
   placement; W6's `bench_pool_overhead` measures the latter.
+
+## Amendment (2026-12-07): worker environment, host memory and the device clamp (section 3.1)
+
+**`WorkerClass.env`.** A mapping of names to strings, set over the environment each worker a
+substrate starts inherits. The local substrate starts the worker with the coordinator's environment
+and the class's `env` over it. The Slurm substrate puts `env K=V ...` in front of each worker
+command of a job, so it applies over the job's environment whatever the site's `--export`. A class
+may not set `CUDA_VISIBLE_DEVICES`, which the substrate owns. `env` is for settings, not secrets:
+it is stored in the class record under the pool root, logged with a broken class, and on Slurm
+visible in the job's command and accounting.
+
+**The host memory fill.** A worker fills a class's `mem`, when it is None, with its share of its
+allocation: the tightest cgroup memory limit over its cgroup and its ancestors (a Slurm job's or a
+container's), within the host's physical memory, divided by the number of workers sharing the
+allocation. The substrate states that number (`--share`): a Slurm substrate passes the job's worker
+count. With no share stated (local and hand-started workers) or no cgroup limit, `mem` stays None.
+The filled value is per worker, as a declared `mem` is, and reaches the worker's resident budget,
+its ready mark and the grant of an `UnfitRecord` it writes.
+
+**The device clamp.** A declared `gpu_mem` above the smallest granted card's memory is clamped to
+that memory for the worker's resident budget only, and the worker logs a warning naming the class,
+the declared figure and the card's. Placement, the worker's re-judgement of the tickets it claims,
+and the calibration's hardware key keep the declared class, so the worker and the coordinator key
+samples alike, and a job that declares the nominal card size still runs on that card. A `gpu_mem`
+of None is still filled from the card, silently.
+
+**Ready marks are records, not inputs.** The coordinator does not adopt the figures a ready mark
+records (`gpu_mem`, `mem`, the hardware read). Placement judges the declared classes; §3.3's
+`gpu_mem=None` class stays `"unknown"`.
 
 ## 13. Changes in revisions
 
