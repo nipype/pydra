@@ -401,10 +401,12 @@ def pool(tmp_path, tasks):
     p.pool.close()
 
 
-def _run(pool: Pool, cls):
+def _run(pool: Pool, cls, **kwargs):
     from pydra.workers.pool.worker import Worker
 
-    worker = Worker(pool.path, cls, settings=_settings(), device_memory=lambda: None)
+    worker = Worker(
+        pool.path, cls, settings=_settings(), device_memory=lambda: None, **kwargs
+    )
     return worker, worker.run()
 
 
@@ -998,6 +1000,22 @@ def test_a_runtime_load_oom_records_unfit_and_the_replan_avoids_the_class(pool, 
     )
     assert got.worker_class == "large" and got.tried[0].verdict == "unfit"
     assert len(pool.calibration.unfit(key)) == 1
+
+
+def test_an_unfit_load_records_the_filled_share_as_its_grant(pool, tasks):
+    """A load out of host memory in one worker of a two-worker allocation records half the
+    allocation as the grant."""
+    from pydra.workers.pool.samples import HardwareClass
+
+    unstated = _class("unstated")
+    pool.classes(unstated)
+    job = pool.job(tasks.UseSized(model="m", x=1), "j")
+    key = fit_request(job).key
+    pool.put([job], "unstated")
+    tasks.FAIL["load"] = True
+    _run(pool, unstated, hardware=lambda: HardwareClass(cpus=4, mem=8 << 30), share=2)
+    [record] = pool.calibration.unfit(key)
+    assert (record.resource, record.grant) == ("host", 4 << 30)
 
 
 def test_a_load_that_fails_on_every_class_records_each_and_the_replan_is_unplaceable(

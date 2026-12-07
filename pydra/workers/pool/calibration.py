@@ -55,7 +55,9 @@ def _hardware_from(record: dict | None) -> HardwareClass | None:
     if record is None:
         return None
     gpus = tuple(Gpu(**g) for g in record.get("gpus", ()))
-    return HardwareClass(record.get("device", "cpu"), gpus, record.get("cpus"))
+    return HardwareClass(
+        record.get("device", "cpu"), gpus, record.get("cpus"), record.get("mem")
+    )
 
 
 @attrs.frozen
