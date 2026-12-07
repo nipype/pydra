@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import typing as ty
+from pathlib import Path, PurePosixPath
 
 import attrs
 
@@ -19,6 +20,7 @@ __all__ = [
     "CallMeter",
     "Gpu",
     "HardwareClass",
+    "allocated_memory",
     "device_memory",
     "process_rss",
     "host_memory",
@@ -49,11 +51,14 @@ class HardwareClass:
         The visible devices, in ``CUDA_VISIBLE_DEVICES`` order; position is the logical ordinal.
     cpus : int or None
         The CPUs this process may run on.
+    mem : int or None
+        The host bytes this process's allocation holds (`allocated_memory`).
     """
 
     device: str = "cpu"
     gpus: tuple[Gpu, ...] = attrs.field(default=(), converter=tuple)
     cpus: int | None = None
+    mem: int | None = None
 
     @property
     def gpu_mem(self) -> int | None:
@@ -73,6 +78,53 @@ def _cpus() -> int | None:
         except OSError:
             pass
     return os.cpu_count()
+
+
+def _physical_memory() -> int | None:
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _cgroup_limits(proc: Path, mount: Path, physical: int | None) -> list[int]:
+    """The memory limits set on the cgroups ``proc`` names and their ancestors, below
+    ``physical`` bytes (v1 writes no limit as a value near 2**63)."""
+    try:
+        lines = proc.read_text().splitlines()
+    except OSError:
+        return []
+    limits = []
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        _, controllers, path = parts
+        if controllers == "":
+            base, name = mount, "memory.max"
+        elif "memory" in controllers.split(","):
+            base, name = mount / controllers, "memory.limit_in_bytes"
+        else:
+            continue
+        here = PurePosixPath(path)
+        for d in (here, *here.parents):
+            try:
+                text = (base / str(d).lstrip("/") / name).read_text().strip()
+            except OSError:
+                continue
+            if text.isdigit() and (physical is None or int(text) < physical):
+                limits.append(int(text))
+    return limits
+
+
+def allocated_memory(
+    proc: Path = Path("/proc/self/cgroup"), mount: Path = Path("/sys/fs/cgroup")
+) -> int | None:
+    """The host bytes this process's allocation holds: the tightest cgroup memory limit over its
+    cgroup and its ancestors (a Slurm job's or a container's) below the host's physical memory;
+    None when no such limit is set or none can be read."""
+    limits = _cgroup_limits(proc, mount, _physical_memory())
+    return min(limits) if limits else None
 
 
 class _Unmapped(ValueError):
@@ -156,7 +208,8 @@ def _visible(
 
 
 def read_hardware(timeout: float = 20.0) -> HardwareClass:
-    """The devices from ``nvidia-smi`` (none without it) and the CPUs this process may use.
+    """The devices from ``nvidia-smi`` (none without it), and the CPUs and host memory this process
+    may use.
 
     A ``CUDA_VISIBLE_DEVICES`` that cannot be mapped to the devices ``nvidia-smi`` lists is logged
     as a warning and grants no device, never a guessed one.
@@ -196,7 +249,9 @@ def read_hardware(timeout: float = 20.0) -> HardwareClass:
             )
             index = int(row[0]) if row[0].isdigit() else None
             gpus.append(Gpu(row[2], memory, capability, row[1], index))
-    return HardwareClass("cuda" if gpus else "cpu", tuple(gpus), _cpus())
+    return HardwareClass(
+        "cuda" if gpus else "cpu", tuple(gpus), _cpus(), allocated_memory()
+    )
 
 
 def host_memory() -> tuple[int | None, int | None]:
