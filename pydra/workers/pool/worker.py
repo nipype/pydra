@@ -162,8 +162,12 @@ def _gpu_type_matches(gpu_type: str, product: str) -> bool:
     return bool(want) and all(token in have for token in want)
 
 
-def check_hardware(cls: WorkerClass, hardware: HardwareClass) -> WorkerClass:
-    """The class with ``gpu_mem`` filled from ``hardware`` when it is None.
+def check_hardware(
+    cls: WorkerClass, hardware: HardwareClass, share: int | None = None
+) -> WorkerClass:
+    """The class with ``gpu_mem`` filled from ``hardware`` when it is None, and ``mem`` filled
+    when it is None with the allocation's memory over ``share``, the workers its substrate says
+    share the allocation (None: not filled).
 
     Raises
     ------
@@ -171,6 +175,8 @@ def check_hardware(cls: WorkerClass, hardware: HardwareClass) -> WorkerClass:
         Fewer devices than ``gpus`` (or none on a CUDA class), or a device whose product is not the
         class's ``gpu_type``.
     """
+    if cls.mem is None and share is not None and hardware.mem is not None:
+        cls = attrs.evolve(cls, mem=hardware.mem // share)
     wanted = cls.gpus or (1 if cls.device == "cuda" else 0)
     if not wanted:
         return cls
@@ -469,6 +475,9 @@ class Worker:
     token : str, optional
         The worker's token (32 hex digits), named by the substrate that started it so that its
         coordinator finds its ready mark; default a fresh one.
+    share : int, optional
+        The workers sharing this worker's allocation, as its substrate states; an unset ``mem``
+        is filled with the allocation's memory over it (`check_hardware`), and left None without.
     clock : callable
         Seconds on a monotonic clock, which times the ``orphan_after_s`` wait.
     """
@@ -489,8 +498,12 @@ class Worker:
         meter: CallMeter | None = None,
         codec: JobCodec | None = None,
         token: str | None = None,
+        share: int | None = None,
         clock: ty.Callable[[], float] = time.monotonic,
     ):
+        if share is not None and share < 1:
+            raise ValueError(f"share must be positive, not {share!r}")
+        self.share = share
         self.root = Path(root)
         self._token_arg = token
         self._cls_arg = cls
@@ -730,7 +743,7 @@ class Worker:
             hardware = self.hardware()
             self._hardware = hardware
             try:
-                self.cls = check_hardware(cls, hardware)
+                self.cls = check_hardware(cls, hardware, self.share)
             except WrongHardware as err:
                 logger.error("refusing to start: %s", err)
                 return EXIT_HARDWARE
@@ -745,6 +758,7 @@ class Worker:
                 {
                     "class": self.cls.name,
                     "gpu_mem": self.cls.gpu_mem,
+                    "mem": self.cls.mem,
                     "hardware": hardware.to_json(),
                     "host": _host_token(),
                     "started": time.time(),
@@ -2939,6 +2953,11 @@ def main(argv: ty.Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--codec", help="the payload codec as module:qualname; default PrivatePickle"
     )
+    parser.add_argument(
+        "--share",
+        type=int,
+        help="the workers sharing this worker's allocation, named by its substrate",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s"
@@ -2954,6 +2973,7 @@ def main(argv: ty.Sequence[str] | None = None) -> int:
         substrate=args.substrate,
         token=args.token,
         codec=load_codec(args.codec),
+        share=args.share,
     )
 
 

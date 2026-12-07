@@ -446,7 +446,7 @@ class Recording:
 
 def test_local_substrate_sets_class_env_over_inherited(tmp_path, monkeypatch):
     """A local worker's environment is this process's with the class's ``env`` over it, and
-    ``CUDA_VISIBLE_DEVICES`` from its devices."""
+    ``CUDA_VISIBLE_DEVICES`` from its devices; it is given no allocation share."""
     from pydra.workers.pool import substrate as substrate_module
     from pydra.workers.pool.substrate import Attachment, LocalSubstrate
 
@@ -456,6 +456,7 @@ def test_local_substrate_sets_class_env_over_inherited(tmp_path, monkeypatch):
         pid = 1
 
         def __init__(self, argv, env, **kwargs):
+            assert "--share" not in argv
             started.append(env)
 
         def poll(self):

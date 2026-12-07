@@ -260,7 +260,8 @@ def test_class_to_sbatch_args(tmp_path, fake_slurm):
     root = tmp_path / "pool"
     assert first[-1] == (
         f"/opt/env/bin/python -m pydra.workers.pool.worker --root {root} --class gpu "
-        f"--settings {root / 'private' / 'settings.json'} --substrate --token {token}"
+        f"--settings {root / 'private' / 'settings.json'} --substrate --token {token} "
+        "--share 1"
     )
     assert handles[0].token != handles[1].token and second[-1] != first[-1]
     assert [h.worker_class for h in handles] == ["gpu", "gpu"]
@@ -278,8 +279,9 @@ def test_class_env_prefixes_each_worker_command(tmp_path, fake_slurm):
     assert first[-1].startswith(
         prefix + "/opt/env/bin/python -m pydra.workers.pool.worker"
     )
-    assert first[-1].endswith(f"--token {one[0].token}")
+    assert first[-1].endswith(f"--token {one[0].token} --share 1")
     assert shared[-1].count(prefix + "/opt/env/bin/python") == 2
+    assert shared[-1].count("--share 2") == 2
     sub.start(_cls("plain"), 1)
     assert _submitted(fake_slurm)[-1][-1].startswith("/opt/env/bin/python ")
 

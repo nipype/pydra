@@ -748,6 +748,49 @@ def test_ready_mark_fills_gpu_mem(pool):
     assert ready["hardware"]["gpus"][0]["product"] == "NVIDIA H100 80GB HBM3"
 
 
+def test_ready_mark_fills_mem_with_the_allocation_share(pool):
+    """A class with ``mem=None`` takes its share of the allocation, divided among the workers its
+    substrate says share it; with no share stated it stays None; a declared ``mem`` is kept.
+    """
+    from pydra.workers.pool.samples import HardwareClass
+
+    hardware = lambda: HardwareClass(cpus=4, mem=8 << 30)  # noqa: E731
+    worker, code = _run(pool, _class("cpu"), hardware=hardware, share=2)
+    assert code == 0 and worker.cls.mem == 4 << 30
+    ready = pool.pool.worker_record(worker.token, "ready.json")
+    assert ready["mem"] == 4 << 30 and ready["hardware"]["mem"] == 8 << 30
+    unstated, code = _run(pool, _class("cpu"), hardware=hardware)
+    assert code == 0 and unstated.cls.mem is None
+    declared, code = _run(pool, _class("cpu", mem="2G"), hardware=hardware, share=2)
+    assert code == 0 and declared.cls.mem == 2 << 30
+
+
+def test_check_hardware_fills_mem_on_every_device():
+    """``mem`` is filled on a CUDA class as on a CPU class, only with a share, and stays None
+    when unread."""
+    from pydra.workers.pool.samples import Gpu, HardwareClass
+    from pydra.workers.pool.worker import check_hardware
+
+    gpu = WorkerClass(name="g", device="cuda", gpus=1)
+    hardware = HardwareClass("cuda", (Gpu("H100", 80 << 30),), 4, mem=64 << 30)
+    assert check_hardware(gpu, hardware, share=1).mem == 64 << 30
+    assert check_hardware(gpu, hardware, share=4).mem == 16 << 30
+    assert check_hardware(gpu, hardware).mem is None
+    cpu = WorkerClass(name="c", device="cpu")
+    assert check_hardware(cpu, HardwareClass(cpus=4), share=1).mem is None
+
+
+def test_main_passes_the_share(monkeypatch):
+    from pydra.workers.pool import worker as worker_module
+
+    seen = {}
+    monkeypatch.setattr(worker_module, "run_worker", lambda *a, **kw: seen.update(kw))
+    worker_module.main(["--root", "r", "--class", "c", "--share", "2"])
+    assert seen["share"] == 2
+    worker_module.main(["--root", "r", "--class", "c"])
+    assert seen["share"] is None
+
+
 def test_wrong_hardware_rejudgement_withdraws_refused(pool, tasks):
     """On a ``gpu_mem=None`` class, a ticket declaring more device memory than the worker reads is
     withdrawn (reason ``refused``, the memory read) and nothing runs."""
@@ -1914,6 +1957,61 @@ def _read(tmp_path, monkeypatch, indices, visible):
     gpus = _hw(tmp_path, monkeypatch, indices, visible)
     assert all(g.uuid == f"GPU-{g.index}-aaaa" for g in gpus)
     return [g.index for g in gpus]
+
+
+def _cgroup(tmp_path, lines: str, files: dict) -> tuple:
+    tmp_path.mkdir()
+    proc = tmp_path / "cgroup"
+    proc.write_text(lines)
+    mount = tmp_path / "fs"
+    for rel, text in files.items():
+        (mount / rel).parent.mkdir(parents=True, exist_ok=True)
+        (mount / rel).write_text(text)
+    return proc, mount
+
+
+def test_allocated_memory_is_the_tightest_cgroup_limit(tmp_path, monkeypatch):
+    """The tightest limit over the process's cgroup and its ancestors (v2 ``memory.max``, v1
+    ``memory.limit_in_bytes``) below the host's memory; None with no such limit, as v1's
+    unlimited value is."""
+    from pydra.workers.pool import samples
+
+    monkeypatch.setattr(samples, "_physical_memory", lambda: 512 << 30)
+    v2 = _cgroup(
+        tmp_path / "v2",
+        "0::/job_7/step_0\n",
+        {
+            "job_7/step_0/memory.max": "max\n",
+            "job_7/memory.max": str(16 << 30),
+            "memory.max": str(32 << 30),
+        },
+    )
+    assert samples.allocated_memory(*v2) == 16 << 30
+    v1 = _cgroup(
+        tmp_path / "v1",
+        "4:cpu,cpuacct:/slurm/job_7\n7:memory:/slurm/job_7\n",
+        {"memory/slurm/job_7/memory.limit_in_bytes": str(4 << 30)},
+    )
+    assert samples.allocated_memory(*v1) == 4 << 30
+    unlimited = _cgroup(tmp_path / "none", "0::/\n", {})
+    assert samples.allocated_memory(*unlimited) is None
+    assert samples.allocated_memory(tmp_path / "absent", tmp_path) is None
+    v1_unlimited = _cgroup(
+        tmp_path / "v1-unlimited",
+        "7:memory:/slurm/job_8\n",
+        {"memory/slurm/job_8/memory.limit_in_bytes": "9223372036854771712\n"},
+    )
+    assert samples.allocated_memory(*v1_unlimited) is None
+    monkeypatch.setattr(samples, "_physical_memory", lambda: 16 << 30)
+    assert samples.allocated_memory(*v2) is None  # at the host's memory: no limit
+
+
+def test_read_hardware_reads_allocated_memory(tmp_path, monkeypatch):
+    from pydra.workers.pool import samples
+
+    monkeypatch.setattr(samples, "allocated_memory", lambda: 3 << 30)
+    _fake_smi(tmp_path, monkeypatch, [0], None)
+    assert samples.read_hardware().mem == 3 << 30
 
 
 def test_visible_indices_on_an_unconstrained_host(tmp_path, monkeypatch):
