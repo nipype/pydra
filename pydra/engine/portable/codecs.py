@@ -453,6 +453,9 @@ class Decoder:
         Where the entry is, for the paths of file sets.
     allow_pickle : bool
         Whether the root's trust admits pickle members.
+    verify_files : callable
+        ``verify_files(paths)`` verifies the members of a file set before it is read, raising
+        `CorruptEntry` for one that does not match ``members``.
     """
 
     def __init__(
@@ -462,8 +465,10 @@ class Decoder:
         entry_path: str,
         *,
         allow_pickle: bool,
+        verify_files: ty.Callable[[list[str]], None],
     ) -> None:
         self.fetch = fetch
+        self.verify_files = verify_files
         self.members = members
         self.entry_path = entry_path
         self.allow_pickle = allow_pickle
@@ -731,6 +736,7 @@ class Decoder:
                 f"files/{set_hex} is not the file@1 of its tag, keys and digests"
             )
         self.referenced.update(paths)
+        self.verify_files(paths)
         tops = sorted({parts[2] for parts in split})
         self.trees.append((set_hex, tops))
         base = os.path.join(self.entry_path, "files", set_hex)
