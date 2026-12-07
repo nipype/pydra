@@ -28,6 +28,7 @@ from pydra.engine.portable.errors import (
     EntryNotTrusted,
     MisfiledEntry,
     UnencodableOutput,
+    UnknownOutput,
 )
 from pydra.engine.portable.identity import (
     Context,
@@ -158,14 +159,16 @@ class EntryFormat(ty.Protocol):
         trust: Trust,
         *,
         root: StorageDir,
+        outputs: ty.Collection[str] | None = None,
     ) -> StoredEntry:
         """Read and verify an entry (RFC 0003 section 6.2). ``root`` is the root the entry is
         under, which gives its `EntryRef` and the start of the ownership walk; ``entry`` may
-        be at any depth below it (a quarantined copy is).
+        be at any depth below it (a quarantined copy is). ``outputs`` names the outputs to
+        read, and only their members are opened; None reads every output.
 
         Raises
         ------
-        CorruptEntry, MisfiledEntry, EntryFormatUnknown, EntryNotTrusted
+        CorruptEntry, MisfiledEntry, EntryFormatUnknown, EntryNotTrusted, UnknownOutput
         """
         ...
 
@@ -333,15 +336,21 @@ class PydraEntryV1:
         trust: Trust,
         *,
         root: StorageDir,
+        outputs: ty.Collection[str] | None = None,
     ) -> StoredEntry:
         """Read ``entry`` and bind it to its address and to its members (RFC 0003 section 6.2).
 
         ``entry`` is opened once by the caller and every read is made through it. The
         arguments are the address the entry was found at: its checksum and fingerprint must be
         the ones it records, its context must give that fingerprint, and the identity must
-        accept its key record. Every member is opened without following a symlink, must be a
-        regular file and is checked against ``entry.json`` (sizes only under the policy's
-        ``verify_files="size"``); a pickle member is opened only if ``trust`` admits it.
+        accept its key record. The output digest is checked over every output. Each member
+        read is opened without following a symlink, must be a regular file and is checked
+        against ``entry.json`` (sizes only under the policy's ``verify_files="size"``); a
+        pickle member is opened only if ``trust`` admits it.
+
+        ``outputs`` names the outputs to read: only ``entry.json``, ``context.json`` and the
+        members those outputs refer to are opened, and only their file sets walked. None reads
+        every output and refuses a member no output refers to.
 
         Raises
         ------
@@ -356,11 +365,16 @@ class PydraEntryV1:
             A pickle member and a root whose trust does not admit it.
         StoreUnavailable
             Any other ``OSError``.
+        UnknownOutput
+            ``outputs`` names an output the entry, once verified, does not hold; it is left in
+            place.
         """
         if trust not in TRUSTS:
             raise ValueError(f"trust must be one of {TRUSTS}, got {trust!r}")
         try:
-            return self._read(entry, checksum, fingerprint, task, trust, root=root)
+            return self._read(
+                entry, checksum, fingerprint, task, trust, root=root, outputs=outputs
+            )
         except RecursionError:
             raise CorruptEntry("entry.json is nested too deeply") from None
         except StoreUnavailable:
@@ -380,6 +394,7 @@ class PydraEntryV1:
         trust: Trust,
         *,
         root: StorageDir,
+        outputs: ty.Collection[str] | None,
     ) -> StoredEntry:
         names = {e.name: e for e in entry.scandir()}
         foreign = sorted(n for n in names if not _MEMBERS.fullmatch(n))
@@ -420,17 +435,16 @@ class PydraEntryV1:
             raise CorruptEntry(f"{unlisted[0]} is in the entry but not in entry.json")
         if "context.json" not in members:
             raise CorruptEntry("entry.json does not list context.json")
+        digest = output_digest(doc["outputs"])
+        if digest != doc["digest"]:
+            raise CorruptEntry("the outputs do not give the recorded output digest")
         pickles = sorted(n for n in members if n.endswith(".pkl"))
         if pickles:
             _admit_pickles(entry, root, pickles, trust)
         verify = entry.policy.verify_files
-        blobs: dict[str, bytes] = {}
-        for name, rec in members.items():
-            if "/" in name:
-                _verify_file(entry, name, rec, verify)
-            else:
-                blobs[name] = _verify_blob(entry, name, rec, verify)
-        context, _raw = self._context_of(blobs["context.json"])
+        context, _raw = self._context_of(
+            _verify_blob(entry, "context.json", members["context.json"], verify)
+        )
         if self.identity.fingerprint(context) != fingerprint:
             raise MisfiledEntry(
                 "the entry's context does not give the fingerprint it is found at"
@@ -439,27 +453,48 @@ class PydraEntryV1:
             raise MisfiledEntry(
                 "the entry's key record does not digest to its checksum"
             )
+        if outputs is not None:
+            unknown = sorted(set(outputs) - set(doc["outputs"]))
+            if unknown:
+                raise UnknownOutput(
+                    f"the entry holds no output {unknown[0]!r}; it holds "
+                    f"{sorted(doc['outputs'])}"
+                )
+        blobs: dict[str, bytes] = {}
 
         def fetch(name: str) -> bytes:
-            if name not in blobs:
+            if "/" in name or name not in members:
                 raise CorruptEntry(f"{name} is not a member of the entry")
+            if name not in blobs:
+                blobs[name] = _verify_blob(entry, name, members[name], verify)
             return blobs[name]
 
+        def verify_files(paths: list[str]) -> None:
+            for path in paths:
+                _verify_file(entry, path, members[path], verify)
+
         decoder = Decoder(
-            fetch, members, entry.path, allow_pickle=trust in ("private", "trusted")
+            fetch,
+            members,
+            entry.path,
+            allow_pickle=trust in ("private", "trusted"),
+            verify_files=verify_files,
         )
-        outputs = decoder.decode_outputs(doc["outputs"], _declared_types(task))
+        selected = {
+            name: value
+            for name, value in doc["outputs"].items()
+            if outputs is None or name in outputs
+        }
+        decoded = decoder.decode_outputs(selected, _declared_types(task))
         _check_trees(entry, decoder.trees, members)
-        stray = sorted(set(members) - decoder.referenced - {"context.json"})
-        if stray:
-            raise CorruptEntry(
-                f"{stray[0]} is in entry.json but no output refers to it"
-            )
-        digest = output_digest(doc["outputs"])
-        if digest != doc["digest"]:
-            raise CorruptEntry("the outputs do not give the recorded output digest")
+        if outputs is None:
+            stray = sorted(set(members) - decoder.referenced - {"context.json"})
+            if stray:
+                raise CorruptEntry(
+                    f"{stray[0]} is in entry.json but no output refers to it"
+                )
         return StoredEntry(
-            outputs=_declared(task, outputs, entry.path),
+            outputs=_declared(task, decoded, entry.path),
             context=context,
             key=doc.get("key"),
             digest=digest,
@@ -649,8 +684,9 @@ def _walk(parent: StorageDir, name: str, path: str, members: ty.Mapping) -> None
 def _check_trees(
     entry: StorageDir, trees: list[tuple[str, list[str]]], members: ty.Mapping
 ) -> None:
-    """Walk each file set handed out by descriptor and refuse anything that is not a listed
-    regular file or a directory, and anything under ``files/`` no output names."""
+    """Walk each file set handed out by descriptor and refuse anything in it that is not a listed
+    regular file or a directory, and anything under ``files/`` that is not a set ``members``
+    lists."""
     try:
         files = entry.child("files")
     except FileNotFoundError:
@@ -663,8 +699,9 @@ def _check_trees(
         tops: dict[str, set[str]] = {}
         for set_hex, names in trees:
             tops.setdefault(set_hex, set()).update(names)
+        listed = {n.split("/")[1] for n in members if "/" in n}
         for e in files.scandir():
-            if e.name not in tops or not e.is_dir():
+            if e.name not in listed or not e.is_dir():
                 raise CorruptEntry(f"files/{e.name} is not a file set of the entry")
         for set_hex, names in tops.items():
             try:

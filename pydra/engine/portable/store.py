@@ -42,7 +42,7 @@ from pydra.engine.portable.entry import (
     StoredEntry,
     read_capped,
 )
-from pydra.engine.portable.errors import KeyMismatch, UnencodableOutput
+from pydra.engine.portable.errors import KeyMismatch, UnencodableOutput, UnknownOutput
 from pydra.engine.store import ResultStore
 from pydra.engine.portable.identity import (
     Context,
@@ -1791,13 +1791,23 @@ class PortableStore(ResultStore):
 
     # -- read -----------------------------------------------------------------------------------
 
-    def read(self, entry: EntryRef, task: "Task | None") -> Result:
+    def read(
+        self,
+        entry: EntryRef,
+        task: "Task | None",
+        *,
+        outputs: ty.Collection[str] | None = None,
+    ) -> Result:
         """Read and verify the entry at ``entry`` and return its `Result` (RFC 0003 sections
         6.2 and 7.2). The reuse hook is not consulted: this is a job's own result.
 
-        The outputs are built as ``task``'s ``Outputs``; with no task they are a ``dict``.
-        A corrupt or misfiled entry is moved to ``quarantine/`` and `CorruptEntry` raised; an
-        entry this store cannot read (`EntryFormatUnknown`, `EntryNotTrusted`) is left in place.
+        ``entry`` is in this store's root or one of its read-only roots, read under that root's
+        trust. The outputs are built as ``task``'s ``Outputs``; with no task they are a
+        ``dict``. ``outputs`` names the outputs to read, which the result holds alone as a
+        ``dict``: only ``entry.json``, ``context.json`` and those outputs' members are opened, so
+        ``()`` gives the context alone. A corrupt or misfiled entry of this store's root is moved
+        to ``quarantine/`` and `CorruptEntry` raised; one of a read-only root, or one this store
+        cannot read (`EntryFormatUnknown`, `EntryNotTrusted`), is left in place.
 
         Raises
         ------
@@ -1805,23 +1815,35 @@ class PortableStore(ResultStore):
             There is no entry at the address.
         CorruptEntry, EntryFormatUnknown, EntryNotTrusted
             See `EntryFormat.read`.
+        UnknownOutput
+            ``outputs`` names an output the entry or ``task`` does not hold.
         StoreUnavailable
             Any other ``OSError``, or an entry whose outputs are not the task's.
         ValueError
             ``entry`` is in a root this store does not hold.
         """
-        if os.path.abspath(entry.root) != os.path.abspath(self.path):
-            raise ValueError(
-                f"the entry is in the root {entry.root!r}, which this store ({self.path!r}) "
-                "does not hold"
+        trust, readonly = self._kind_of(entry.root)
+        if isinstance(outputs, str):
+            raise TypeError(
+                f"outputs is a collection of names, not the string {outputs!r}"
             )
-        with self._open() as root:
-            try:
-                return self._read(root, entry, task)
-            except OSError as err:
-                if isinstance(err, (StoreUnavailable, FileNotFoundError)):
-                    raise
-                raise StoreUnavailable(err.errno, f"{entry.cdir}: {err}") from err
+        names = None if outputs is None else frozenset(outputs)
+        if names and task is not None:
+            from pydra.utils.general import get_fields
+
+            unknown = sorted(names - {f.name for f in get_fields(task.Outputs)})
+            if unknown:
+                raise UnknownOutput(f"the task declares no output {unknown[0]!r}")
+        try:
+            with self._open_root_for(entry, trust, readonly) as root:
+                stored, where = self._read_entry(
+                    root, entry, task, trust=trust, readonly=readonly, outputs=names
+                )
+        except OSError as err:
+            if isinstance(err, (StoreUnavailable, FileNotFoundError)):
+                raise
+            raise StoreUnavailable(err.errno, f"{entry.cdir}: {err}") from err
+        return self._result_at(stored, where, task, whole=names is None)
 
     def _shard_of(self, entries: StorageDir, cdir: str) -> str:
         rule = self.header.shard
@@ -1869,13 +1891,15 @@ class PortableStore(ResultStore):
         trust: Trust | None = None,
         readonly: bool = False,
         digest: str | None = None,
+        outputs: frozenset[str] | None = None,
     ) -> tuple[StoredEntry, Path]:
         """Open the entry at ``ref`` below ``root`` and read and verify it (RFC 0003 section 6.2).
 
         ``readonly`` is a root this store never writes: a corrupt entry is not moved aside or
         resealed, only raised. ``digest``, if given, is the sha256 of the ``context.json`` that
         was ranked, which must be the bytes read through the descriptor opened here, or
-        `_Changed` is raised, so a verdict applies to the members it reads.
+        `_Changed` is raised, so a verdict applies to the members it reads. ``outputs`` names
+        the outputs to read (`EntryFormat.read`).
         """
         with root.child(self.header.entries) as entries:
             if shard is None:
@@ -1905,6 +1929,7 @@ class PortableStore(ResultStore):
                             task,
                             self.trust if trust is None else trust,
                             root=root,
+                            outputs=outputs,
                         )
                     except CorruptEntry as err:
                         if readonly:
@@ -1931,9 +1956,13 @@ class PortableStore(ResultStore):
         return self._result_at(stored, Path(entry.path), task)
 
     def _result_at(
-        self, stored: StoredEntry, where: Path, task: "Task | None"
+        self, stored: StoredEntry, where: Path, task: "Task | None", whole: bool = True
     ) -> Result:
-        outputs = self._outputs_of(dict(stored.outputs), task, where)
+        """``stored`` as a `Result`; its outputs are ``task``'s ``Outputs`` when ``whole``,
+        otherwise a ``dict`` of the outputs read."""
+        outputs = dict(stored.outputs)
+        if whole:
+            outputs = self._outputs_of(outputs, task, where)
         return Result(
             cache_dir=where,
             outputs=outputs,
