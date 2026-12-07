@@ -140,6 +140,7 @@ def class_record(cls: WorkerClass) -> dict:
     record["mounts"] = [str(m) for m in cls.mounts]
     record["tags"] = sorted(cls.tags)
     record["substrate_args"] = dict(cls.substrate_args)
+    record["env"] = dict(cls.env)
     return record
 
 

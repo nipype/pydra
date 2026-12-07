@@ -342,7 +342,8 @@ class LocalSubstrate:
 
     A ``cuda`` class's worker is given ``max(gpus, 1)`` devices through ``CUDA_VISIBLE_DEVICES``,
     at most ``workers_per_device`` workers per device, so a host with four GPUs runs four one-GPU
-    workers or two two-GPU workers.
+    workers or two two-GPU workers. A worker inherits this process's environment with its class's
+    ``env`` set over it.
 
     Parameters
     ----------
@@ -468,7 +469,7 @@ class LocalSubstrate:
         at = self._attachment
         token = uuid.uuid4().hex
         argv = worker_argv(self.python, at, cls, token)
-        env = dict(os.environ)
+        env = {**os.environ, **cls.env}
         if cls.device == "cuda":
             env["CUDA_VISIBLE_DEVICES"] = ",".join(devices)
         log = _logs(at.root) / f"{token}.log"
@@ -581,7 +582,8 @@ class SlurmSubstrate:
     ``<pool>/private/logs/<token>.log``. A ``--qos`` is passed only as ``substrate_args`` give it; a
     class naming an option the substrate sets itself cannot start. The substrate does not set
     ``CUDA_VISIBLE_DEVICES``. Up to ``workers_per_device`` workers share one job, which asks the
-    class's GPUs once and its CPUs and memory per worker.
+    class's GPUs once and its CPUs and memory per worker. A class's ``env`` is set, by ``env``,
+    in front of each worker command, over the job's environment.
 
     `live` lists this pool's jobs from the process's shared queue listing, including jobs it did not
     record (a late submission, a worker an earlier coordinator started), which count toward the
@@ -783,7 +785,10 @@ class SlurmSubstrate:
                 args += [f"-{key}", str(value)] if value != "" else [f"-{key}"]
             else:
                 args.append(f"--{key}={value}" if value != "" else f"--{key}")
-        commands = [shlex.join(worker_argv(self.python, at, cls, t)) for t in tokens]
+        env = ["env", *(f"{k}={v}" for k, v in cls.env.items())] if cls.env else []
+        commands = [
+            shlex.join([*env, *worker_argv(self.python, at, cls, t)]) for t in tokens
+        ]
         if workers == 1:
             return [*args, "--wrap", commands[0]]
         # the workers run side by side; a signal to the job's shell reaches each of them
