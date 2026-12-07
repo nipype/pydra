@@ -453,7 +453,8 @@ class EntryFormat(Protocol):
               writer: str) -> str: ...                # writes the members; returns the output digest
     def context(self, entry: StorageDir) -> tuple[Context, bytes]: ...   # reads context.json; its bytes
     def read(self, entry: StorageDir, checksum: str, fingerprint: str,
-             task: Task | None, trust: Trust) -> StoredEntry: ...
+             task: Task | None, trust: Trust, *, root: StorageDir,
+             outputs: Collection[str] | None = None) -> StoredEntry: ...
 ```
 
 The store owns the layout, staging, rename, modes, quarantine and collection. The entry format owns
@@ -1250,3 +1251,50 @@ compares by identity.
 `REPLACE` for a candidate outside the job's own address (another fingerprint, a read-only root, a
 `legacy` root) is `REFUSE`: the job's commit lands at its own address, so there is nothing else for
 it to replace.
+
+## Amendment (2026-12-07): reads of named outputs (sections 6.1, 6.2, 7.2)
+
+A reader that needs a few small outputs of an entry, such as a coordinator building references
+from scalars or a worker reading one port of an upstream entry, read every member: `read` verified
+all of them before decoding any output. Reading `entry.json` by path instead would bypass
+verification and the store's ownership of its layout.
+
+**The read takes the outputs to read.** `PortableStore.read(entry, task, *, outputs=None)`, and
+`EntryFormat.read` gains the keyword `outputs` (§6.1). A third-party format must accept it; there
+is no shim. With `outputs` named, the result's outputs are a `dict` of those outputs alone, coerced
+to the task's declared types when a task is given. `outputs=()` gives the context alone. `None` is
+the full read.
+
+**The order of the checks (§6.2).** Through the one descriptor, the reader:
+
+1. checks `entry.json`'s form, its `checksum` and `fingerprint` against the address, and that every
+   name in the directory is listed;
+2. recomputes the output digest over every encoded output in `entry.json` and requires it to equal
+   the recorded one, before any member is opened. The encoded outputs name every member by its
+   sha256, so this binds the members not read as well as those read;
+3. gates pickle members by trust over every pickle the entry lists, as before, whether or not a
+   named output refers to one;
+4. verifies `context.json`, recomputes the fingerprint, and requires `identity.check_key` to accept
+   the key record;
+5. only then, refuses a name the entry does not hold with `UnknownOutput` (a `LookupError`). The
+   entry is intact at this point, so the error is the caller's and the entry is left in place. A
+   name changed in a corrupt `entry.json` fails step 2 and is quarantined as `CorruptEntry`. A name
+   the task does not declare is refused before the entry is opened;
+6. decodes the named outputs (every output with `None`). Each member is opened with `O_NOFOLLOW`,
+   required to be a regular file, and checked against `entry.json` as the decoder fetches it. A file
+   set's members are checked before the set's value is built, so a reader never hands out a path to
+   an unchecked file. Only the named outputs' file sets are walked. A directory under `files/` that
+   `entry.json` lists no member of is refused in either mode;
+7. with `None`, refuses a member no output refers to.
+
+Every member that is read is verified, and a member that is not read is never used. A partial read
+does not detect a corrupt member of an output it does not name, or a stray member. A later full read
+does, and quarantines the entry. The full read takes the same path, so its guarantees are those of
+§6.2. The first defect it reports for an entry with several can differ from before. One defect
+changes class: on a `shared` root, an entry with a pickle and a bad output digest is now
+`CorruptEntry` (quarantined), where it was `EntryNotTrusted` (left in place).
+
+**Read-only roots (§7.2, §7.4).** `read` accepts an entry of one of the store's read-only roots and
+reads it under that root's trust. A corrupt entry there is raised and never quarantined, set aside
+or resealed, as for every other read of a read-only root.
+
