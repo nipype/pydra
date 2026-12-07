@@ -791,6 +791,67 @@ def test_main_passes_the_share(monkeypatch):
     assert seen["share"] is None
 
 
+def test_clamp_gpu_mem_to_the_card():
+    """`clamp_gpu_mem` sets a declared ``gpu_mem`` above the smallest granted card to that card's
+    memory, keeps one within it or over cards of unknown memory; `check_hardware` keeps the
+    declaration."""
+    from pydra.workers.pool.samples import Gpu, HardwareClass
+    from pydra.workers.pool.worker import check_hardware, clamp_gpu_mem
+
+    card = 79_600 << 20
+    cls = WorkerClass(name="g", device="cuda", gpus=2, gpu_mem="80G")
+    two = HardwareClass("cuda", (Gpu("H100", 80 << 30), Gpu("H100", card)), 8)
+    assert clamp_gpu_mem(cls, two).gpu_mem == card
+    assert check_hardware(cls, two).gpu_mem == 80 << 30
+    within = attrs.evolve(cls, gpu_mem=40 << 30)
+    assert clamp_gpu_mem(within, two).gpu_mem == 40 << 30
+    unknown = HardwareClass("cuda", (Gpu("H100", None), Gpu("H100", card)), 8)
+    assert clamp_gpu_mem(cls, unknown).gpu_mem == 80 << 30
+
+
+def test_a_clamp_feeds_only_the_resident_budget(pool, tasks, load_budgets, caplog):
+    """On a card smaller than the class declares, the worker warns, budgets its resident set from
+    the card, still runs a job declaring the class's figure, and keys its samples by the declared
+    class, as the coordinator does."""
+    from pydra.utils.resources import ComputeResources
+    from pydra.workers.pool.calibration import Sample, hardware_key, hardware_of
+
+    _providers(pool, tasks)
+    job = pool.job(
+        tasks.UseRecorder(model="m", x=1),
+        "whole-card",
+        resources=ComputeResources(gpus=1, gpu_mem="80G"),
+    )
+    pool.put([job], queue="gpu")
+    cls = _class("gpu", device="cuda", gpus=1, gpu_mem="80G", mem="8G")
+    card = 79_600 << 20
+    with caplog.at_level("WARNING", logger="pydra.pool"):
+        worker, code = _run(
+            pool,
+            cls,
+            hardware=_gpu_hardware(card),
+            memory=lambda: (None, None),
+            device_memory=lambda: None,
+        )
+    assert code == 0 and pool.kinds("gpu") == ["done"]
+    assert load_budgets == [(8 << 30, card)]
+    assert worker.cls.gpu_mem == 80 << 30
+    [warning] = [r for r in caplog.records if "gpu_mem" in r.getMessage()]
+    assert str(80 << 30) in warning.getMessage() and str(card) in warning.getMessage()
+    [done] = pool.outcomes("gpu")
+    sample = Sample.from_json(done["sample"])
+    assert hardware_key(sample.hardware) == hardware_key(hardware_of(cls))
+
+
+def test_a_fill_from_none_is_silent(pool, caplog):
+    with caplog.at_level("WARNING", logger="pydra.pool"):
+        _, code = _run(
+            pool, _class("gpu", device="cuda", gpus=1), hardware=_gpu_hardware(16 << 30)
+        )
+    assert code == 0
+    assert not [r for r in caplog.records if "gpu_mem" in r.getMessage()]
+
+
 def test_wrong_hardware_rejudgement_withdraws_refused(pool, tasks):
     """On a ``gpu_mem=None`` class, a ticket declaring more device memory than the worker reads is
     withdrawn (reason ``refused``, the memory read) and nothing runs."""
@@ -805,7 +866,9 @@ def test_wrong_hardware_rejudgement_withdraws_refused(pool, tasks):
     ran = []
     tasks.HOOK["echo"] = ran.append
     _, code = _run(
-        pool, _class("gpu", device="cuda", gpus=1), hardware=_gpu_hardware(16 << 30)
+        pool,
+        _class("gpu", device="cuda", gpus=1),
+        hardware=_gpu_hardware(16 << 30),
     )
     assert code == 0 and ran == []
     [outcome] = pool.outcomes("gpu")
