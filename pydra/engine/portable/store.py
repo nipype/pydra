@@ -2877,11 +2877,41 @@ class PortableStore(ResultStore):
 
     def expected_hits(self, jobs: ty.Sequence["Job"]) -> int:
         """How many of ``jobs`` a runner's ``ready()`` may settle from this store, for
-        ``GraphRunner.plan``: those whose own address holds an entry, one ``lstat`` each. The
-        reuse hook is not asked (its ``served`` records a reuse), so a ``VERIFY``, ``REFUSE``
-        or corrupt entry counts, and an entry of another context or a read-only root, which
-        ``find`` may serve, does not."""
-        return sum(self._present(job.checksum, job.context) for job in jobs)
+        ``GraphRunner.plan``: those `verdict` answers ``SERVE`` for."""
+        return sum(self.verdict(job)[0] is Verdict.SERVE for job in jobs)
+
+    def verdict(self, job: "Job") -> tuple[Verdict, Candidate | None]:
+        """What `find` would answer for ``job``, without serving it (RFC 0003 section 7.1): the
+        first candidate, ranked as `find` ranks them, whose verdict is not ``SKIP``, with that
+        verdict (``REPLACE`` of another address is ``REFUSE``, as `find` ends on it);
+        ``(Verdict.SKIP, None)`` when there is none. Only ``context.json`` is read: nothing is
+        served, recorded, quarantined or resealed, and ``legacy`` roots are not read. The
+        caller reads what it needs of the candidate with `read`."""
+        here = EntryRef(
+            self.path, cdir_for(job.checksum), self.identity.fingerprint(job.context)
+        )
+        ranked = self.reuse.rank(job.context, self.stored(job.checksum), job.task)
+        for candidate in ranked:
+            verdict = self._judge(candidate, job.context, job.task, here)
+            if verdict is not Verdict.SKIP:
+                return verdict, candidate
+        return Verdict.SKIP, None
+
+    def _judge(
+        self,
+        candidate: Candidate,
+        context: Context,
+        task: "Task | None",
+        here: EntryRef,
+    ) -> Verdict:
+        """The hook's verdict on ``candidate``, ``REPLACE`` of an address other than ``here``
+        (the job's own) given as ``REFUSE``."""
+        verdict = self.reuse.verdict(candidate, context, task)
+        if not isinstance(verdict, Verdict):
+            raise ValueError(f"a reuse verdict is a Verdict, not {verdict!r}")
+        if verdict is Verdict.REPLACE and not _same_entry(candidate.entry, here):
+            return Verdict.REFUSE
+        return verdict
 
     def present(self, job: "Job") -> bool:
         """Whether this root holds an entry at the job's own address: one ``lstat``, nothing
@@ -3058,20 +3088,18 @@ class PortableStore(ResultStore):
         for candidate in ranked:
             if own is not None and not _same_entry(candidate.entry, own):
                 return Miss()  # only the own address is wanted, and it was not taken
-            verdict = self.reuse.verdict(candidate, context, task)
-            if verdict is Verdict.REPLACE and _same_entry(candidate.entry, here):
+            verdict = self._judge(candidate, context, task, here)
+            if verdict is Verdict.REPLACE:
                 try:
                     return Replace(self._digest_of(checksum, candidate, task))
                 except (_Changed, FileNotFoundError):
                     return _CONTENDED
-            if verdict in (Verdict.REFUSE, Verdict.REPLACE):
+            if verdict is Verdict.REFUSE:
                 return _REFUSED
             if verdict is Verdict.SKIP:
                 continue
             if verdict is Verdict.VERIFY:
                 return Verify(candidate)
-            if verdict is not Verdict.SERVE:
-                raise ValueError(f"a reuse verdict is a Verdict, not {verdict!r}")
             try:
                 read = self._serve(checksum, candidate, task, outputs)
             except (_Changed, FileNotFoundError):
