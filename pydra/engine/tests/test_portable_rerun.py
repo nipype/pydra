@@ -571,3 +571,25 @@ def test_an_unsettled_read_of_a_replaced_entry_never_sleeps(tmp_path, monkeypatc
     got = cloudpickle.loads(cloudpickle.dumps(first_job)).result(settled=True)
     assert sleeps  # a settled read retries before it fails
     assert got.errored and "replaced" in got.failure
+
+
+def test_the_digest_a_rerun_or_replace_evicts_is_read_from_the_context(
+    tmp_path, monkeypatch
+):
+    """`begin_rerun` and a ``REPLACE`` read the occupant's output digest with ``outputs=()``:
+    no output is read."""
+    hook = Scripted({None: Verdict.REPLACE})
+    store, job = _store_and_job(tmp_path, reuse=hook)
+    committed = put(store, job, None, out=5)
+    seen = []
+    real = store._read_entry
+
+    def spy(*args, **kw):
+        seen.append(kw.get("outputs"))
+        return real(*args, **kw)
+
+    monkeypatch.setattr(store, "_read_entry", spy)
+    assert store.find(job).replaces == committed.committed_digest
+    store.begin_rerun(job)
+    assert job.replaces == committed.committed_digest
+    assert seen == [frozenset(), frozenset()]
