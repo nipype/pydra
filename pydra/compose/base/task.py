@@ -312,7 +312,9 @@ class Task(ty.Generic[OutputsType]):
         splitter : str or list[str] or tuple[str] or None
             the fields which to split over. If splitting over multiple fields, lists of
             fields are interpreted as outer-products and tuples inner-products. If None,
-            then the fields to split are taken from the keyword-arg names.
+            then the fields to split are taken from the keyword-arg names. A tuple of
+            upstream states (``"_<node>"``) and one field pairs each element of the field
+            with the upstream elements of the same state key.
         overwrite : bool, optional
             whether to overwrite an existing split on the node, by default False
         container_ndim : dict, optional

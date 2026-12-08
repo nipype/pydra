@@ -850,6 +850,24 @@ def UserNdim(x: list[int]):
     return b.out
 
 
+@python.define
+def RaggedLL(x: int) -> list[list[int]]:
+    return [[x], [x + 1, x + 2]] if x == 1 else [[x, x + 1], [x + 2, x + 3]]
+
+
+@workflow.define
+def RaggedNdim(x: list[int]):
+    a = workflow.add(RaggedLL().split("x", x=x), name="A")
+    b = workflow.add(AnyId().split("x", x=a.out, container_ndim={"x": 2}), name="B")
+    return b.out
+
+
+def test_barrier_ragged_container_ndim_drops_nothing(tmp_path):
+    """A barrier inner split of container dimension 2 over upstream values whose
+    nested lists differ in length runs every item"""
+    assert run_wf(RaggedNdim(x=[1, 2]), "debug", tmp_path) == [1, 2, 3, 2, 3, 4, 5]
+
+
 @workflow.define
 def AmbigComb(x: list[int]):
     a = workflow.add(L().split("x", x=x), name="A")
@@ -862,7 +880,7 @@ def AmbigComb(x: list[int]):
 # the outputs for shapes 2-4
 BARRIER_VALUES = {
     2: [1001, 2002, 3003, 2002, 4004, 6006],
-    3: [1, 2, 3, 4],
+    3: [1, 2, 3, 4, 2, 3, 4, 5],
     4: [[1], [2], [3], [2], [4], [6]],
 }
 
@@ -1679,3 +1697,160 @@ def test_keyed_zip_any_worker(wf, any_worker, tmp_path):
         drain(runner)
         expected = outputs(runner)
     assert run_wf(wf(r=DATA["ragged"]), any_worker, tmp_path / "any") == expected
+
+
+# ----------------------------------------------------------------------------------
+# A scalar splitter pairing upstream states with one inner field
+
+
+@python.define(outputs=["elems", "summary"])
+def Table(r: int) -> tuple[list[int], int]:
+    return [10 * r + i for i in range(r % 10)], 1000 * r
+
+
+InnerSide = _keyed(
+    lambda a, s, **_: Add(d=s.out).split(("_S", "x"), x=a.out), "InnerSide"
+)
+InnerRec = _keyed(
+    lambda a, rec, **_: Add(d=rec.out).split(("_R", "x"), x=a.out), "InnerRec"
+)
+
+
+@pytest.mark.parametrize("data", DATA)
+@pytest.mark.parametrize(
+    "wf, node, side",
+    [(InnerSide, "S", lambda r: 1000 * r), (InnerRec, "R", lambda r: r)],
+    ids=["side", "rec"],
+)
+def test_inner_split_paired_with_record_node(wf, node, side, data, submitter):
+    """``("_S", "x")``: each item reads its own record's value"""
+    rows = DATA[data]
+    runner = runner_for(submitter, wf(r=rows))
+    reads = _drive(runner)
+    assert runner.done and not runner.failed
+    assert runner.exec_graph["Z"].mode == "partial"
+    expected = _elements(rows)
+    assert _z(runner) == {(k, i): v + side(rows[k]) for (k, i), v in expected.items()}
+    assert {k: r["d"] for k, r in reads.items()} == {
+        (k, i): [(node, k)] for k, i in expected
+    }
+
+
+OtherOutput = _keyed(
+    lambda t, **_: Add(d=t.summary).split(("_T", "x"), x=t.elems),
+    "OtherOutput",
+    extra=lambda rec, **_: {"t": workflow.add(Table(r=rec.out), name="T")},
+)
+
+
+@pytest.mark.parametrize("data", DATA)
+def test_inner_split_paired_with_other_output_of_its_source(data, submitter):
+    """``x`` splits ``T.elems``; ``d`` reads its own record's ``T.summary``"""
+    rows = DATA[data]
+    runner = runner_for(submitter, OtherOutput(r=rows))
+    reads = _drive(runner)
+    assert runner.done and not runner.failed
+    expected = _elements(rows)
+    assert _z(runner) == {(k, i): v + 1000 * rows[k] for (k, i), v in expected.items()}
+    assert {k: r["d"] for k, r in reads.items()} == {
+        (k, i): [("T", k)] for k, i in expected
+    }
+
+
+InnerElem = _keyed(
+    lambda a, e, **_: Add(d=e.out).split(("_E", "x"), x=a.out), "InnerElem"
+)
+InnerTwoElems = _keyed(
+    lambda a, b, e, **_: Add3(x=b.out, d=e.out).split(("_B", "_E", "y"), y=a.out),
+    "InnerTwoElems",
+)
+
+
+@pytest.mark.parametrize("data", DATA)
+def test_inner_split_paired_with_element_node(data, submitter):
+    """``("_E", "x")``: each item reads the same item of ``E``"""
+    rows = DATA[data]
+    runner = runner_for(submitter, InnerElem(r=rows))
+    reads = _drive(runner)
+    assert runner.done and not runner.failed
+    expected = _elements(rows)
+    assert _z(runner) == {k: 3 * v for k, v in expected.items()}
+    assert {k: r["d"] for k, r in reads.items()} == {k: [("E", k)] for k in expected}
+
+
+@pytest.mark.parametrize("data", DATA)
+def test_inner_split_paired_with_two_element_nodes(data, submitter):
+    """``("_B", "_E", "y")``: each item reads the same item of both"""
+    rows = DATA[data]
+    runner = runner_for(submitter, InnerTwoElems(r=rows))
+    reads = _drive(runner)
+    assert runner.done and not runner.failed
+    expected = _elements(rows)
+    assert _z(runner) == {k: 4 * v + 1 for k, v in expected.items()}
+    assert reads == {
+        k: {"x": [("B", k)], "d": [("E", k)], "y": [("A", k[0])]} for k in expected
+    }
+
+
+InnerSideComb = _keyed(
+    lambda a, s, **_: Add(d=s.out).split(("_S", "x"), x=a.out).combine("x"),
+    "InnerSideComb",
+)
+
+
+@pytest.mark.parametrize("data", DATA)
+def test_paired_inner_split_then_combine(data, submitter):
+    """Combining the paired field gives one group per record, in item order"""
+    rows = DATA[data]
+    runner = runner_for(submitter, InnerSideComb(r=rows))
+    drain(runner)
+    assert runner.done and not runner.failed
+    assert outputs(runner) == [[v + 1000 * r for v in _items(r)] for r in rows]
+
+
+@python.define
+def Const(r: int) -> list[int]:
+    return [7, 8, 9]
+
+
+PairStatic = _keyed(
+    lambda s, **_: Add(d=s.out).split(("_S", "x"), x=[1, 2]), "PairStatic"
+)
+PairOtherList = _keyed(
+    lambda s, c, **_: Add(d=s.out).split(("_S", "x"), x=c.out),
+    "PairOtherList",
+    extra=lambda **_: {"c": workflow.add(Const(r=0), name="C")},
+)
+PairOtherAxis = _keyed(
+    lambda b2, t, **_: Add(d=b2.out).split(("_B2", "x"), x=t.elems),
+    "PairOtherAxis",
+    extra=lambda rec, a, **_: {
+        "t": workflow.add(Table(r=rec.out), name="T"),
+        "b2": workflow.add(Inc().split("x", x=a.out), name="B2"),
+    },
+)
+
+
+@workflow.define
+def PairTied(r: list[int]):
+    u = workflow.add(Two().split("x", x=r), name="U")
+    w = workflow.add(Add().split(("x", "d"), x=u.a, d=u.b), name="W")
+    z = workflow.add(Add3(d=w.out).split([("_W", "x"), "y"], x=u.a, y=u.b), name="Z")
+    return z.out
+
+
+@pytest.mark.parametrize(
+    "wf",
+    [PairStatic, PairOtherList, PairOtherAxis, PairTied],
+    ids=["static", "list", "axis", "tied"],
+)
+def test_unalignable_pairing_is_a_node_error(wf, submitter):
+    """Pairing upstream states with a static field, or with a split over an output the
+    upstream is not split by, is a ``PydraStateError`` of the node, with no job"""
+    runner = runner_for(submitter, wf(r=DATA["rect"]))
+    drain(runner)
+    assert runner.done and runner.failed
+    z = runner.exec_graph["Z"]
+    assert z.mode == "error" and not z.tasks
+    (entry,) = [e for e in runner.entries if e.job_name == "Z"]
+    assert entry.phase == "resolution" and "PydraStateError" in entry.exception_type
