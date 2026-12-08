@@ -700,10 +700,11 @@ def test_external_driver_forwards_attempt_and_verify(tmp_path):
         assert runner.exec_graph["B"].job(None).result().outputs.out == 3
 
 
-def test_plan_counts_own_entries_without_reading_them(tmp_path, monkeypatch):
-    """`plan()` over a portable store counts the jobs whose own address holds an entry, one
-    existence check each, and asks the reuse hook nothing (a `served` call is a reuse).
-    """
+def test_plan_counts_the_entries_it_would_serve_without_serving_them(
+    tmp_path, monkeypatch
+):
+    """`plan()` over a portable store counts the jobs the reuse hook would serve
+    (`PortableStore.verdict`), without `find` or a `served` call (which is a reuse)."""
     _populate(tmp_path, make(tmp_path))
     hook = Scripted()
     store = make(tmp_path, reuse=hook)
@@ -720,7 +721,32 @@ def test_plan_counts_own_entries_without_reading_them(tmp_path, monkeypatch):
             plan = runner.plan()
             (a,) = [n for n in plan.nodes if n.path == "A"]
             assert a.expected_hits == 1
-    assert hook.log == [] and calls == []
+    assert hook.calls("verdict") and hook.calls("served") == [] and calls == []
+
+
+@pytest.mark.parametrize("lookup_before_dispatch", [False, True])
+def test_plan_counts_a_cross_context_entry_as_ready_settles_it(
+    tmp_path, lookup_before_dispatch
+):
+    """`plan()` counts an entry of another context as a hit exactly when `ready()` settles
+    it: under ``lookup_before_dispatch``, and not without it (the job is dispatched)."""
+    store = make(tmp_path, reuse=Scripted())  # serves any context
+    with Submitter(worker="debug", store=store, cache_root=tmp_path / "pc") as sub:
+        first = GraphRunner(Two(x=1), store, on_error="raise_at_end", submitter=sub)
+        (a,) = first.ready().dispatch
+        context = dict(a.context, licence="other")
+        store.publish(a.checksum, a.record, context, {"out": 2}, a.task, None)
+        assert not store.present(a)
+        runner = GraphRunner(
+            Two(x=1),
+            store,
+            on_error="raise_at_end",
+            submitter=sub,
+            lookup_before_dispatch=lookup_before_dispatch,
+        )
+        (node,) = [n for n in runner.plan().nodes if n.path == "A"]
+        settled = [s.job.name for s in runner.ready().settled]
+    assert node.expected_hits == len(settled) == int(lookup_before_dispatch)
 
 
 def test_cross_context_hit_read_back_by_its_committed(tmp_path):

@@ -800,3 +800,72 @@ def test_read_committed_of_no_outputs_opens_no_output_member(tmp_path, opened):
     opened.clear()
     assert store.read_committed(job, committed).outputs.out == b"xyz"
     assert set(opened) > head
+
+
+# -- the dry verdict ----------------------------------------------------------------------------------
+
+
+def test_verdict_ranks_as_find_and_reads_and_records_nothing(tmp_path, reads):
+    """``verdict(job)`` gives the first candidate whose verdict is not ``SKIP``, ranked as `find`
+    ranks them, with that verdict; ``(SKIP, None)`` when there is none. Only contexts are read
+    and ``served`` is never called."""
+    hook = Scripted()
+    store = make(tmp_path, reuse=hook)
+    job = jobfor(tmp_path, store)
+    assert store.verdict(job) == (Verdict.SKIP, None)
+    put(store, job, "a", out=1)
+    put(store, job, "b", out=2)
+    first, second = licences(store, job)
+    seen = reads(store)
+    for answer in (Verdict.SERVE, Verdict.VERIFY, Verdict.REFUSE):
+        hook.verdicts = {first: Verdict.SKIP, second: answer}
+        hook.log.clear()
+        verdict, candidate = store.verdict(job)
+        assert verdict is answer and candidate.context["licence"] == second
+        assert hook.calls("verdict") == [("verdict", first), ("verdict", second)]
+    hook.verdicts = {first: Verdict.SKIP, second: Verdict.SKIP}
+    assert store.verdict(job) == (Verdict.SKIP, None)
+    assert seen == [] and hook.calls("served") == []
+    assert not store.work_dir(job).exists()
+
+
+def test_verdict_gives_replace_as_find_answers_it(tmp_path):
+    """``REPLACE`` of the job's own address is ``REPLACE``; of another address it ends the lookup,
+    so it is ``REFUSE``."""
+    hook = Scripted({"a": Verdict.REPLACE, None: Verdict.REPLACE})
+    store = make(tmp_path, reuse=hook)
+    job = jobfor(tmp_path, store)
+    put(store, job, "a")
+    verdict, candidate = store.verdict(job)
+    assert verdict is Verdict.REFUSE and candidate.context["licence"] == "a"
+    put(store, job, None)
+    verdict, candidate = store.verdict(job)
+    assert verdict is Verdict.REPLACE and candidate.rank == 0
+
+
+def test_verdict_leaves_a_corrupt_entry_in_place(tmp_path):
+    """A candidate whose members are corrupt is judged on its context and never moved aside."""
+    store = make(tmp_path, reuse=AnyReuse())
+    job = jobfor(tmp_path, store)
+    put(store, job, None)
+    victim = store.entry_path(job.checksum, job.context)
+    os.chmod(victim, 0o755)
+    os.chmod(victim / "entry.json", 0o644)
+    (victim / "entry.json").write_text("{")
+    assert store.verdict(job)[0] is Verdict.SERVE
+    assert victim.is_dir()
+    assert list((Path(store.path) / "quarantine").iterdir()) == []
+
+
+def test_expected_hits_counts_the_jobs_verdict_serves(tmp_path):
+    """`expected_hits` counts the jobs `verdict` answers ``SERVE`` for: an entry of another
+    context counts, one the hook verifies or refuses does not, and ``served`` is never called.
+    """
+    hook = Scripted()
+    store = make(tmp_path, reuse=hook)
+    jobs = [jobfor(tmp_path, store, a=a) for a in (1, 2, 3)]
+    put(store, jobs[0], "elsewhere")
+    put(store, jobs[1], "verified")
+    hook.verdicts = {"verified": Verdict.VERIFY}
+    assert store.expected_hits(jobs) == 1
+    assert hook.calls("served") == []
