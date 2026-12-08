@@ -2501,10 +2501,28 @@ class PortableStore(ResultStore):
             return None
         return None if doc is None else self._committed_of(doc, wd)
 
-    def read_committed(self, job: "Job", committed: Committed) -> Result | None:
+    def read_committed(
+        self,
+        job: "Job",
+        committed: Committed,
+        *,
+        outputs: ty.Collection[str] | None = None,
+    ) -> Result | None:
         """The result the process that ran ``job`` holds as ``committed``: its entry, or the
-        outputs kept in the job's work directory."""
-        return self._read_committed(job, self._maybe_work_dir(job), committed)
+        outputs kept in the job's work directory. ``outputs`` names the outputs of the entry to
+        read, which the result holds alone as a ``dict`` (as `read`); ``()`` reads its context
+        alone. The entry must still be the committed one either way. Kept outputs are read
+        whole.
+
+        Raises
+        ------
+        UnknownOutput
+            ``outputs`` names an output the job's task does not declare.
+        """
+        names = _output_names(outputs, job.task)
+        return self._read_committed(
+            job, self._maybe_work_dir(job), committed, outputs=names
+        )
 
     def _read_committed(
         self,
@@ -2512,6 +2530,7 @@ class PortableStore(ResultStore):
         wd: Path | None,
         committed: Committed,
         settled: bool = False,
+        outputs: frozenset[str] | None = None,
     ) -> Result | None:
         if committed.stored:
             ref = committed.entry
@@ -2526,7 +2545,7 @@ class PortableStore(ResultStore):
                     f"the committed entry {ref.cdir} is not the entry of the job"
                 )
             result = self._read_recorded(
-                job, ref, shard, trust, readonly, committed, settled
+                job, ref, shard, trust, readonly, committed, settled, outputs
             )
             if committed.served and ref.fingerprint != self.identity.fingerprint(
                 job.context
@@ -2554,8 +2573,10 @@ class PortableStore(ResultStore):
         readonly: bool,
         committed: Committed,
         settled: bool = False,
+        outputs: frozenset[str] | None = None,
     ) -> Result:
-        """The entry a record names, which must still be the one that was recorded: its output
+        """The entry a record names (its ``outputs``; None: all), which must still be the one
+        that was recorded: its output
         digest is ``committed.committed_digest``. A rerun replaces an entry at its address, so
         an address alone no longer names its content. A mismatch is raised at once, and when
         ``settled`` retried until the visibility timeout first (a stale lookup on shared
@@ -2564,11 +2585,17 @@ class PortableStore(ResultStore):
         for _ in tries:
             with self._open_root_for(ref, trust, readonly) as root:
                 stored, where = self._read_entry(
-                    root, ref, job.task, shard, trust=trust, readonly=readonly
+                    root,
+                    ref,
+                    job.task,
+                    shard,
+                    trust=trust,
+                    readonly=readonly,
+                    outputs=outputs,
                 )
             expected = committed.committed_digest
             if expected is None or stored.digest == expected:
-                return self._result_at(stored, where, job.task)
+                return self._result_at(stored, where, job.task, whole=outputs is None)
         raise StoreUnavailable(
             errno.ESTALE,
             f"{ref.cdir}/{ref.fingerprint} was replaced since it was recorded "
