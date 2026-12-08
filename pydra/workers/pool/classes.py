@@ -62,7 +62,9 @@ class WorkerClass:
 
     Sizes are bytes; they may be written ``"40G"`` and are converted. ``env`` is set over the
     environment each worker a substrate starts inherits; it is for settings, not secrets, since it
-    is stored in the class record, logged and, on Slurm, visible in the job's accounting.
+    is stored in the class record, logged and, on Slurm, visible in the job's accounting. A worker
+    of a class with ``mem_required`` whose ``mem`` neither the class nor its allocation states
+    refuses to start.
     """
 
     name: str
@@ -72,6 +74,7 @@ class WorkerClass:
     gpu_mem: int | None = attrs.field(default=None, converter=_size)
     cpus: int | None = None
     mem: int | None = attrs.field(default=None, converter=_size)
+    mem_required: bool = False
     time: int | None = None
     max_workers: int = attrs.field(default=1, validator=_positive_int)
     workers_per_device: int = attrs.field(default=1, validator=_positive_int)

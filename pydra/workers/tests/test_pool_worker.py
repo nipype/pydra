@@ -2249,3 +2249,33 @@ def test_a_drain_past_drain_s_marks_the_call_drained(pool, tasks):
     worker.run()
     g, _ = pool.pool.newest(*pool.key(job))
     assert pool.pool.drained(*pool.key(job), g)
+
+
+def test_a_class_requiring_mem_refuses_to_start_without_it(pool):
+    """A class with ``mem_required`` whose ``mem`` neither it nor its allocation's share states
+    refuses to start as on a mismatched grant (exit 4, no ready mark, no claim); with the share
+    stated, or ``mem`` declared, it starts. The flag round-trips through the class record.
+    """
+    from pydra.workers.pool.samples import HardwareClass
+    from pydra.workers.pool.worker import (
+        EXIT_HARDWARE,
+        WrongHardware,
+        check_hardware,
+        class_from_record,
+        class_record,
+    )
+
+    required = _class("cpu", mem_required=True)
+    assert class_from_record(class_record(required)).mem_required
+    hardware = lambda: HardwareClass(cpus=4, mem=8 << 30)  # noqa: E731
+    with pytest.raises(WrongHardware, match="mem"):
+        check_hardware(required, hardware())
+    pool.put([pool.job(_echo(), "e")])
+    worker, code = _run(pool, required, hardware=hardware)
+    assert code == EXIT_HARDWARE
+    assert pool.pool.worker_record(worker.token, "ready.json") is None
+    assert pool.outcomes() == [] and worker.served == []
+    shared, code = _run(pool, required, hardware=hardware, share=2)
+    assert code == 0 and shared.cls.mem == 4 << 30
+    declared = _class("cpu", mem="2G", mem_required=True)
+    assert check_hardware(declared, hardware()).mem == 2 << 30
