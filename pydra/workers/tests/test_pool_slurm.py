@@ -1659,7 +1659,9 @@ def test_a_worker_runs_only_the_jobs_its_time_left_holds(tmp_path, monkeypatch):
     monkeypatch.setattr(worker, "_run_job", run_job)
     for name in ("_lost_claim", "_held_here"):
         monkeypatch.setattr(worker, name, lambda claim: False)
-    monkeypatch.setattr(worker, "_within_crash_budget", lambda claim, entry: True)
+    monkeypatch.setattr(
+        worker, "_within_crash_budget", lambda claim, entry, group: True
+    )
     claim = types.SimpleNamespace(lease=types.SimpleNamespace(prove=lambda: True))
     jobs = [
         (None, types.SimpleNamespace(name=n, resources=ComputeResources(time=100)))
