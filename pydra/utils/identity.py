@@ -143,9 +143,12 @@ def field_digests(
     # section 3.1); keyed only when a field is provided, so other records are as they were
     if provided := provided_mapping(task):
         digests[PROVIDED_KEY] = f"py@1:{hash_function(provided, cache=cache)}"
-    # the batched callable's code (RFC 0005 section 4.4); keyed only when one is declared
+    # the batched callable, as the executor is (RFC 0005 section 4.4); keyed only when one
+    # is declared
     if (batched := getattr(type(task), "_batched", None)) is not None:
-        digests[BATCHED_KEY] = f"py@1:{hash_function(batched, cache=cache)}"
+        digests[BATCHED_KEY] = (
+            f"code@1:{hash_function(task._as_code(batched), cache=cache)}"
+        )
     if collect and not carried:
         task._code_modules = frozenset(cache.modules)
         task._code_refs = sorted(cache.refs)

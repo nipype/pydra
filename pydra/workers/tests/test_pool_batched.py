@@ -1432,3 +1432,41 @@ def test_a_serve_whose_record_fails_is_an_infrastructure_fault(
     ]
     assert not [o for o in outcomes if o and o["outcome"] in ("failed", "moved")]
     _served_with_record(anywhere, jobs[0])
+
+
+def _named(body: str, module: str):
+    """A function ``many`` of ``module`` with ``body``, defined apart from any other."""
+    namespace: dict = {}
+    exec(f"def many(x, where, mode):\n    return {body}", namespace)
+    namespace["many"].__module__ = module
+    return namespace["many"]
+
+
+def test_a_versioned_tasks_batched_callable_is_recorded_by_name_and_version(tasks):
+    """A versioned task records its ``batched=`` callable as ``code@1`` of its qualified name and
+    the declared version, as it records its function: another body under the same name and
+    version keeps the record, another version moves it. An unversioned task records the
+    callable's code."""
+    import json
+
+    from pydra.compose import python
+    from pydra.utils.hash import TaskFunction, hash_function
+    from pydra.utils.identity import task_record
+
+    def Square(x: int, where: str = "", mode: str = "") -> dict:  # noqa: N802
+        return {"x": x}
+
+    one = _named("[{'x': v} for v in x]", tasks.__name__)
+    other = _named("[{'x': -v} for v in x]", tasks.__name__)
+
+    def batched(fn, **kw):
+        record = task_record(python.define(Square, batched=fn, **kw)(x=3))
+        assert "py@1" not in json.dumps(record)
+        return record["task"]["batched"]
+
+    assert batched(one, version="1") == (
+        f"code@1:{hash_function(TaskFunction(one, version='1'))}"
+    )
+    assert batched(one, version="1") == batched(other, version="1")
+    assert batched(one, version="1") != batched(one, version="2")
+    assert batched(one) != batched(other)
