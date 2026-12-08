@@ -1146,49 +1146,41 @@ class State:
         if term.startswith("_"):
             var_ind, new_keys = previous_states_ind[term]
             shape = (len(var_ind),)
+        elif term in self.inner_inputs:
+            shape, var_ind = self._inner_splits(term)
+            new_keys = self.inner_inputs[term].keys_final + [term]
         else:
             container_ndim = self.container_ndim_all.get(term, 1)
             shape = input_shape(self.inputs[term], container_ndim=container_ndim)
             var_ind = range(prod(shape))
             new_keys = [term]
-            # checking if the term is in inner_inputs
-            if term in self.inner_inputs:
-                # TODO: have to be changed if differ length
-                inner_len = [shape[-1]] * prod(shape[:-1])
-                # this come from the previous node
-                outer_ind = self.inner_inputs[term].ind_l
-                var_ind_out = itertools.chain.from_iterable(
-                    itertools.repeat(x, n) for x, n in zip(outer_ind, inner_len)
-                )
-                var_ind = op["."](var_ind_out, var_ind)
-                new_keys = self.inner_inputs[term].keys_final + new_keys
 
         return shape, var_ind, new_keys
 
     def _single_op_splits(self, op_single):
         """splits function if splitter is a singleton"""
+        if op_single in self.inner_inputs:
+            _, val = self._inner_splits(op_single)
+            return val, self.inner_inputs[op_single].keys_final + [op_single]
         shape = input_shape(
             self.inputs[op_single],
             container_ndim=self.container_ndim_all.get(op_single, 1),
         )
-        val_ind = range(prod(shape))
-        if op_single in self.inner_inputs:
-            # TODO: have to be changed if differ length
-            inner_len = [shape[-1]] * prod(shape[:-1])
+        return op["*"](range(prod(shape))), [op_single]
 
-            # this come from the previous node
-            outer_ind = self.inner_inputs[op_single].ind_l
-            op_out = itertools.chain.from_iterable(
-                itertools.repeat(x, n) for x, n in zip(outer_ind, inner_len)
-            )
-            res = op["."](op_out, val_ind)
-            val = res
-            keys = self.inner_inputs[op_single].keys_final + [op_single]
-            return val, keys
-        else:
-            val = op["*"](val_ind)
-            keys = [op_single]
-            return val, keys
+    def _inner_splits(self, term):
+        """The shape and the ``(upstream index, item index)`` pairs of an inner input,
+        counting the items of each upstream element, so that elements of different
+        lengths are all split; the shape is the item count of each upstream element"""
+        ndim = self.container_ndim_all.get(term, 1)
+        counts = [
+            len(list(flatten([value], max_depth=ndim))) for value in self.inputs[term]
+        ]
+        outer = itertools.chain.from_iterable(
+            itertools.repeat(x, n)
+            for x, n in zip(self.inner_inputs[term].ind_l, counts)
+        )
+        return (tuple(counts),), op["."](outer, range(sum(counts)))
 
     def _get_element(self, value: ty.Any, field_name: str, ind: int) -> ty.Any:
         """
