@@ -174,6 +174,7 @@ def test_a_job_carried_as_json_keeps_its_checksum(filled):
         job.state_key,
     )
     assert carried.workflow_path == job.workflow_path
+    assert carried.workflow_elements == job.workflow_elements
     assert carried.resources == job.resources and carried.rerun == job.rerun
     assert carried.submitter._worker_copy and carried.store is sub.store
     assert Job(task=job.task, submitter=sub, name=job.name).checksum != job.checksum
@@ -253,3 +254,24 @@ def test_a_container_job_carried_runs_the_image_its_record_names(tmp_path, monke
             for moved in (worker_job(job.task, fields, sub.store), job.on(other)):
                 assert moved.environment == env and moved.checksum == job.checksum
                 assert moved.resolved.run == f"busybox@{named}"
+
+
+def test_a_nested_job_carries_its_element_path(tmp_path):
+    """A nested leaf's `workflow_elements` survive JSON as tuples, and `Job.on` keeps them."""
+    from pydra.engine.submitter import Submitter
+    from pydra.engine.tests.test_runner_reporting import TwoDeep, runner_for
+    from pydra.workers.pool.codec import job_fields, worker_job
+
+    with Submitter(worker="debug", cache_root=tmp_path / "cache") as sub:
+        runner = runner_for(sub, TwoDeep(xs=[5, 7]))
+        leaves = []
+        while not leaves:
+            leaves = [j for j in runner.ready().dispatch if j.name == "n"]
+        leaf = min(leaves, key=lambda j: j.workflow_path)
+        assert leaf.workflow_elements == (("mid", None), ("m", 0))
+        fields = json.loads(json.dumps(job_fields(leaf)))
+        assert worker_job(leaf.task, fields, sub.store).workflow_elements == (
+            ("mid", None),
+            ("m", 0),
+        )
+        assert leaf.on(sub).workflow_elements == leaf.workflow_elements
