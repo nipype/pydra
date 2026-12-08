@@ -27,6 +27,7 @@ from pydra.compose import workflow, base
 if ty.TYPE_CHECKING:
     from pydra.engine.job import Job
     from pydra.engine.portable.store import Committed
+    from pydra.workers.pool.faults import FaultRecord
 
 
 _SKELETONS = ("_make_skeleton_class", "_make_skeleton_enum")
@@ -151,6 +152,8 @@ class Result(ty.Generic[OutputsType]):
     failure: str | None = None
     """Why an errored result has no recorded error: a job reported complete whose result
     could not be found or read, naming its work directory."""
+    fault: "FaultRecord | None" = None
+    """The fault a worker pool classified an errored result's error as, None elsewhere."""
 
     CLOUD_PICKLE_ATTRS = ("outputs", "task")
 
@@ -171,6 +174,7 @@ class Result(ty.Generic[OutputsType]):
         state.setdefault("committed", None)
         state.setdefault("stored", True)
         state.setdefault("failure", None)
+        state.setdefault("fault", None)
         for attr in self.CLOUD_PICKLE_ATTRS:
             if state[attr] is not None:
                 state[attr] = _loads(state[attr])
