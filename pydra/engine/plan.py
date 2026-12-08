@@ -10,7 +10,7 @@ import attrs
 from pydra.utils.general import is_workflow
 
 if ty.TYPE_CHECKING:
-    from pydra.engine.job import Job
+    from pydra.engine.job import ElementPath, Job
     from pydra.engine.runner import GraphRunner, NodeExecution, _Frame
     from pydra.utils.resources import ComputeResources
 
@@ -58,6 +58,9 @@ class PlanNode:
         For a ``looping`` entry, the rounds of the loop that are done
     max_rounds : int, optional
         For a ``looping`` entry, the loop's ``max_rounds``, None if it has none
+    element_path : ElementPath
+        The workflow jobs that hold the node, outermost first; for a ``looping``,
+        ``waiting`` or ``deferred`` workflow job's own entry, that job last
     """
 
     path: str
@@ -73,6 +76,7 @@ class PlanNode:
     known_elements: int | None = None
     rounds: int | None = None
     max_rounds: int | None = None
+    element_path: "ElementPath" = ()
 
 
 @attrs.frozen
@@ -116,7 +120,7 @@ def _view(node: "NodeExecution", graph) -> "NodeExecution | None":
 
     twin = copy.copy(node.node)
     twin._state = copy.deepcopy(node.node._state)
-    view = NodeExecution(twin, node.submitter, node.workflow, node.path)
+    view = NodeExecution(twin, node.submitter, node.workflow, node.path, node.elements)
     view.graph = node.graph
     if view._inherit_absent():  # absent as a whole, as the runner would make it
         return view
@@ -233,6 +237,7 @@ def _looping(frame: "_Frame") -> PlanNode:
         state="looping",
         rounds=loop.rounds - (0 if loop.last.done else 1),
         max_rounds=loop.spec.max_rounds,
+        element_path=frame.elements,
     )
 
 
@@ -246,6 +251,7 @@ def _leasing(frame: "_Frame") -> PlanNode:
         expected_hits=0,
         state="waiting" if frame.retry_at is not None else "deferred",
         provisional=True,
+        element_path=frame.elements,
     )
 
 
@@ -268,6 +274,7 @@ def _node(
             expected_hits=0,
             state="absent",
             known_elements=0,
+            element_path=node.elements,
         )
     jobs, unformed = _elements(view, node) if view is not None else ([], 0)
     # elements completing absent or gated off are counted, and never routed, placed or
@@ -323,4 +330,5 @@ def _node(
         placement=placement,
         provisional=provisional,
         known_elements=known,
+        element_path=node.elements,
     )

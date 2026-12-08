@@ -71,6 +71,11 @@ if ty.TYPE_CHECKING:
 TaskType = ty.TypeVar("TaskType", bound=Task)
 
 
+ElementPath = tuple[tuple[str, "int | tuple | None"], ...]
+"""The workflow jobs that hold a job or node, outermost first, each as ``(name, element)``: its
+``state_key`` on a partial node, else its ``state_index`` (None without a split)."""
+
+
 class Job(ty.Generic[TaskType]):
     """
     A base structure for the nodes in the processing graph.
@@ -112,6 +117,8 @@ class Job(ty.Generic[TaskType]):
     # The names of the nested workflows that hold the job, outermost first, with the
     # element's index where one is split; set by the graph runner
     workflow_path: tuple[str, ...] = ()
+    # The same workflow jobs as ``(name, state index or key)``, None for an unsplit one
+    workflow_elements: "ElementPath" = ()
     # The id of this attempt at the job (see the attribute's docstring below)
     attempt: str | None = None
     # Whether the audit of a workflow job was started by the runner, so that it is
@@ -351,8 +358,9 @@ class Job(ty.Generic[TaskType]):
         resources: ComputeResources | None = None,
     ) -> "Job":
         """This job under ``submitter`` and its store: the same record, checksum, absence
-        triples, element and workflow path, carried and not rebuilt; its context is the new
-        store's. ``task`` (default this job's) may differ from this job's in unkeyed fields only.
+        triples, element and workflow path (`workflow_path`, `workflow_elements`), carried
+        and not rebuilt; its context is the new store's. ``task`` (default this job's) may
+        differ from this job's in unkeyed fields only.
 
         Raises
         ------
@@ -370,6 +378,7 @@ class Job(ty.Generic[TaskType]):
             state_index=self.state_index,
             state_key=self.state_key,
             workflow_path=self.workflow_path,
+            workflow_elements=self.workflow_elements,
             resources=self.resources if resources is None else resources,
             rerun=self.rerun,
         )
@@ -398,6 +407,7 @@ class Job(ty.Generic[TaskType]):
         state_index: int | None = None,
         state_key: tuple | None = None,
         workflow_path: tuple[str, ...] = (),
+        workflow_elements: ElementPath = (),
         resources: ComputeResources | None = None,
         rerun: bool = False,
     ) -> "Job":
@@ -417,6 +427,7 @@ class Job(ty.Generic[TaskType]):
         job._unsuffixed_checksum = record_checksum(record)
         job._checksum = checksum
         job.workflow_path = tuple(workflow_path)
+        job.workflow_elements = workflow_elements
         job.rerun = rerun
         return job
 
