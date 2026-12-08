@@ -54,6 +54,7 @@ from pydra.workers.pool.codec import (
     encode_payload,
     store_payload,
 )
+from pydra.workers.pool.store_description import StoreDescription, StoreNotDescribable
 from pydra.workers.pool import faults as _faults
 from pydra.workers.pool.faults import Classifier, FaultBudgets
 from pydra.workers.pool.fit import MeasuredFit
@@ -433,6 +434,9 @@ class WarmPool:
         Another coordinator stayed live for ``settings.coordinator_wait`` seconds.
     PoolFactsWouldSplitSlots
         The store's identity would key the ``pool`` section of the execute context.
+    StoreNotDescribable
+        ``codec`` is not `PrivatePickle`, whose jobs carry their store, and the store has no
+        plain-JSON description (`~pydra.workers.pool.store_description.describe_store`).
 
     Notes
     -----
@@ -477,9 +481,17 @@ class WarmPool:
             raise ValueError(
                 "settings.by_reference is written by the pool: pass by_reference=True to WarmPool"
             )
+        if settings.store is not None:
+            raise ValueError("settings.store is written by the pool")
         settings = attrs.evolve(settings, by_reference=by_reference)
         self.by_reference = by_reference
         pool_facts_recorded(store)  # before the pool is touched
+        try:
+            described = encode_payload(StoreDescription(), store)
+        except StoreNotDescribable:
+            if not isinstance(codec, PrivatePickle):
+                raise
+            described = None
         self.batches = True
         classify_ref = (
             None if classify is _faults.classify else _classifier_reference(classify)
@@ -588,6 +600,10 @@ class WarmPool:
                 self.pool.put_class(cls.name, class_record(cls))
             private = self.root / "private"
             private.mkdir(mode=0o700, exist_ok=True)
+            if described is not None:
+                payload = store_payload(StoreDescription(), *described, private)
+                settings = attrs.evolve(settings, store=payload)
+            self.settings = settings
             self.settings_path = private / f"settings-{uuid.uuid4().hex}.json"
             fd = os.open(
                 self.settings_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600

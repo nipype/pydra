@@ -68,6 +68,11 @@ class PoolSettings:
     by_reference : bool
         The pool reports done jobs by reference, so a worker serves a stored result reading its
         context alone; written by `WarmPool` from its ``by_reference``.
+    store : dict, optional
+        The payload (`~pydra.workers.pool.codec.write_payload`, ``StoreDescription``) of the
+        plain-JSON description of the store the pool's jobs publish to, which a worker rebuilds
+        and attaches each decoded job to; written by `WarmPool`. None: each job keeps the store
+        it carries.
     """
 
     lease: LeaseSettings = attrs.field(factory=LeaseSettings)
@@ -90,6 +95,7 @@ class PoolSettings:
     probe_samples: int = attrs.field(default=3, validator=_positive)
     probe_gain: float = attrs.field(default=0.05, validator=_fraction)
     by_reference: bool = False
+    store: dict | None = None
 
     def to_json(self) -> dict:
         record = attrs.asdict(self, recurse=False)
