@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import enum
 import functools
 import hashlib
 import importlib
@@ -398,6 +399,16 @@ class PoolSession(WarmSession):
             since_load=since,
             load_s=None if self.start_s is None else round(self.start_s, 6),
         )
+
+
+class Served(enum.Enum):
+    """What `Worker._serve_stored` made of a job: ``MISS``, the store holds no result for it;
+    ``SERVED``, it settled ``done`` (served); ``UNRECORDED``, the store holds one but its commit
+    record could not be written, so the job was requeued as an infrastructure fault."""
+
+    MISS = "miss"
+    SERVED = "served"
+    UNRECORDED = "unrecorded"
 
 
 class WarmStartFailed(Exception):
@@ -1144,9 +1155,9 @@ class Worker:
 
     def _run_ticket(self, claim: Claim, group: dict) -> None:
         if claim.took_over:
-            if not self._take_over(claim):
+            if not self._take_over(claim, group):
                 return
-        elif not self._expired_pass(claim):
+        elif not self._expired_pass(claim, group):
             return
         entries = claim.open_jobs()
         jobs: list[tuple[TicketJob, "Job"]] = []
@@ -1209,7 +1220,9 @@ class Worker:
             if not claim.lease.prove():
                 self._abandon(claim, "its proof failed")
                 return
-            if not self._within_crash_budget(claim, entry):
+            if not self._within_crash_budget(claim, entry, group):
+                if group.get("stop"):
+                    return
                 continue
             if self._held_here(claim):
                 return
@@ -1299,7 +1312,13 @@ class Worker:
                     return
                 size = self._batch_size(claim, members)
                 call, members = members[:size], members[size:]
-                call = [(e, j) for e, j in call if self._within_crash_budget(claim, e)]
+                call = [
+                    (e, j)
+                    for e, j in call
+                    if self._within_crash_budget(claim, e, group)
+                ]
+                if group.get("stop"):
+                    return
                 if not call:
                     continue
                 if not all(self._fits(j) for _, j in call):
@@ -1768,27 +1787,57 @@ class Worker:
                 )
         return True
 
-    def _stored(self, entry: TicketJob) -> bool:
-        """Whether the store holds a committed result for the job (RFC 0005 section 5.5: a taker
-        looks the job up first)."""
-        job = None
-        with contextlib.suppress(Exception):
-            job = read_payload(self.codec, entry.payload, None)
+    def _serve_stored(
+        self,
+        claim: Claim,
+        entry: TicketJob,
+        attempt: ty.Callable[[], str | None],
+        group: dict,
+        job: "Job | None" = None,
+    ) -> Served:
+        """Settle ``entry`` ``done`` (served) if the store holds a result for its job (RFC 0005
+        section 5.5: a taker looks the job up first): the job (``job``, else its payload) is looked
+        up with ``outputs=()``, and the entry served is recorded as its commit (`record_served`)
+        under the attempt ``attempt()`` gives (None: nothing is written). ``MISS``, with no attempt
+        taken, when the store holds no result or cannot be read; ``UNRECORDED`` when the record
+        cannot be written, the job then given to `_infrastructure` (``group`` is stopped).
+        """
+        if job is None:
+            with contextlib.suppress(Exception):
+                job = read_payload(self.codec, entry.payload, None)
         if job is None or job.store is None or not job.store.finds:
-            return False
+            return Served.MISS
         try:
-            found = job.store.find(job)
+            result = job.accept_found(job.store.find(job, outputs=()))
         except Exception:
-            return False
-        return found.result is not None
+            return Served.MISS
+        if result is None:
+            return Served.MISS
+        settle = attempt()
+        if settle is None:
+            return Served.SERVED
+        job.attempt, job._work_dir_memo = settle, None
+        try:
+            job.store.record_served(job, result)
+        except Exception as exc:
+            fault = FaultRecord("infrastructure", type(exc).__name__, str(exc), "call")
+            self._infrastructure(claim, [entry], fault, group)
+            return Served.UNRECORDED
+        claim.outcome(entry, settle, "done", served=True)
+        return Served.SERVED
 
-    def _within_crash_budget(self, claim: Claim, entry: TicketJob) -> bool:
+    def _within_crash_budget(self, claim: Claim, entry: TicketJob, group: dict) -> bool:
         crashes = self.pool.charges(*entry.key)["crashes"]
         if crashes < self.faults.crashes_charged:
             return True
         current = claim.current(entry)
-        if current is not None and self._stored(entry):
-            claim.outcome(entry, current[1]["attempt"], "done", served=True)
+        if (
+            current is not None
+            and self._serve_stored(
+                claim, entry, lambda: _current_attempt(claim, entry), group
+            )
+            is not Served.MISS
+        ):
             return False
         if current is not None:
             claim.outcome(
@@ -1951,7 +2000,7 @@ class Worker:
         """
         tries = 0
         used: set = set()  # jobs whose decoded object a call already ran
-        pending = self._unserved(claim, members)
+        pending = self._unserved(claim, members, group)
         while pending:
             tries += 1
             jobs = {e.key: j for e, j in pending}
@@ -2070,31 +2119,25 @@ class Worker:
             pending = retry
 
     def _unserved(
-        self, claim: Claim, members: list[tuple[TicketJob, "Job"]]
+        self, claim: Claim, members: list[tuple[TicketJob, "Job"]], group: dict
     ) -> list[tuple[TicketJob, "Job"]]:
         """``members`` less each job the store already holds a result for (find before run, RFC
         0005 section 5.5), which settles ``done`` (served) under its current attempt and is left
-        out of the batched call; a job to be rerun is always run."""
+        out of the batched call; a job to be rerun is always run. Empty once a serve's record
+        failed (``group`` is stopped)."""
         left = []
         for entry, job in members:
-            if not job.rerun and self._found(job):
-                current = claim.current(entry)
-                if current is not None:
-                    claim.outcome(entry, current[1]["attempt"], "done", served=True)
+            if job.rerun:
+                left.append((entry, job))
                 continue
-            left.append((entry, job))
+            served = self._serve_stored(
+                claim, entry, lambda e=entry: _current_attempt(claim, e), group, job
+            )
+            if served is Served.UNRECORDED:
+                return []
+            if served is Served.MISS:
+                left.append((entry, job))
         return left
-
-    @staticmethod
-    def _found(job: "Job") -> bool:
-        """Whether the job's store serves a result for it that is not errored."""
-        if job.store is None or not job.store.finds:
-            return False
-        try:
-            result = job.store.find(job).result
-        except Exception:
-            return False
-        return result is not None and not result.errored
 
     def _invoke_batch(
         self,
@@ -2118,6 +2161,7 @@ class Worker:
             job._work_dir_memo = None
             job.chdir = False
             job.claim = claim.lease
+            job.served_outputs = () if self.settings.by_reference else None
             job.batched_element = None
             self._add_providers(job)
             job.pool_facts = self.pool_facts(
@@ -2217,6 +2261,7 @@ class Worker:
         job._work_dir_memo = None
         job.chdir = False
         job.claim = claim.lease
+        job.served_outputs = () if self.settings.by_reference else None
         self._add_providers(job)
         job.pool_facts = self.pool_facts(claim, entry, job, attempt, group)
         listed = [
@@ -2767,9 +2812,10 @@ class Worker:
                 return ladder[i:]
         return []
 
-    def _take_over(self, claim: Claim) -> bool:
+    def _take_over(self, claim: Claim, group: dict) -> bool:
         """Place the jobs of a ticket taken over from a lost holder again, under fresh attempts (RFC
-        0005 section 5.5); return whether this worker runs it (False: split and released).
+        0005 section 5.5); return whether this worker runs it (False: split and released, or
+        ``group`` stopped by a serve whose record failed).
         """
         open_entries: list[TicketJob] = []
         charged: dict[tuple[str, str], bool] = {}
@@ -2807,13 +2853,18 @@ class Worker:
             open_entries.append(entry)
         # a job the store holds settles done, uncharged, before anything is split or run again
         for entry in list(open_entries):
-            if self._stored(entry):
-                attempt = claim.takeover(entry, charged=False)
-                claim.outcome(entry, attempt, "done", served=True)
+            served = self._serve_stored(
+                claim, entry, lambda e=entry: claim.takeover(e, charged=False), group
+            )
+            if served is Served.UNRECORDED:
+                return False
+            if served is Served.SERVED:
                 open_entries.remove(entry)
                 if entry in in_call:
                     in_call.remove(entry)
-        expired = self._expired_left(claim, expired)
+        expired = self._expired_left(claim, expired, group)
+        if group.get("stop"):
+            return False
         if len(expired) >= 2:
             # a batched call that passed its deadline is bisected, uncharged: only a lone job of
             # it is typed a timeout and moved up the ladder
@@ -2821,7 +2872,9 @@ class Worker:
             self._split_expired(claim, expired, rest, charged)
             return False
         for entry in expired:
-            self._expired_job(claim, entry)
+            self._expired_job(claim, entry, group)
+        if group.get("stop"):
+            return False
         if len(open_entries) >= 2:
             rest = [e for e in open_entries if e not in in_call]
             if in_call and rest:
@@ -2836,19 +2889,24 @@ class Worker:
             claim.takeover(entry, charged=charged.get(entry.key, False))
         return True
 
-    def _expired_left(self, claim: Claim, expired: list[TicketJob]) -> list[TicketJob]:
+    def _expired_left(
+        self, claim: Claim, expired: list[TicketJob], group: dict
+    ) -> list[TicketJob]:
         """The jobs of ``expired`` the store holds no result for; each one it holds (its call
         published it before the deadline was acted on) settles done under a fresh, uncharged
         ``takeover`` attempt. A lone expired job is left for `_expired_job`, which looks it up.
+        Empty once a serve's record failed (``group`` is stopped).
         """
         if len(expired) < 2:
             return expired
         left = []
         for entry in expired:
-            if self._stored(entry):
-                attempt = claim.takeover(entry, charged=False)
-                claim.outcome(entry, attempt, "done", served=True)
-            else:
+            served = self._serve_stored(
+                claim, entry, lambda e=entry: claim.takeover(e, charged=False), group
+            )
+            if served is Served.UNRECORDED:
+                return []
+            if served is Served.MISS:
                 left.append(entry)
         return left
 
@@ -2881,7 +2939,7 @@ class Worker:
         claim.move([p for p in parts if p], claim.queue, cause="split", charged=charged)
         self._release(claim)
 
-    def _expired_pass(self, claim: Claim) -> bool:
+    def _expired_pass(self, claim: Claim, group: dict) -> bool:
         """Type the jobs whose current attempt in this ticket expired (a claim released after its
         deadline passed, rather than left to go stale): two or more are split in halves, uncharged,
         apart from the ticket's open jobs, and the claim released (False); a lone one is typed a
@@ -2896,14 +2954,16 @@ class Worker:
             )
             if found is not None and found.get("outcome") == "expired":
                 expired.append(entry)
-        expired = self._expired_left(claim, expired)
+        expired = self._expired_left(claim, expired, group)
+        if group.get("stop"):
+            return False
         if len(expired) >= 2:
             others = claim.open_jobs()
             self._split_expired(claim, expired, [others] if others else [], {})
             return False
         for entry in expired:
-            self._expired_job(claim, entry)
-        return True
+            self._expired_job(claim, entry, group)
+        return not group.get("stop")
 
     def _preempted(self, entry: TicketJob, g: int) -> bool:
         """Whether attempt ``g`` was cut short by its worker's drain within the job's
@@ -2925,12 +2985,11 @@ class Worker:
         jobs = (record or {}).get("jobs") or []
         return jobs if isinstance(jobs, list) else []
 
-    def _expired_job(self, claim: Claim, entry: TicketJob) -> None:
+    def _expired_job(self, claim: Claim, entry: TicketJob, group: dict) -> None:
         """A job whose attempt passed its deadline: under a fresh, uncharged ``takeover`` attempt,
         settle a result its call published, else type the timeout a resource fault."""
         attempt = claim.takeover(entry, charged=False)
-        if self._stored(entry):
-            claim.outcome(entry, attempt, "done", served=True)
+        if self._serve_stored(claim, entry, lambda: attempt, group) is not Served.MISS:
             return
         fault = FaultRecord(
             "resource",
@@ -2940,6 +2999,12 @@ class Worker:
             reason="timeout",
         )
         self._resource(claim, [entry], fault, "call")
+
+
+def _current_attempt(claim: Claim, entry: TicketJob) -> str | None:
+    """The attempt of ``entry``'s current generation; None when it has none."""
+    current = claim.current(entry)
+    return None if current is None else current[1]["attempt"]
 
 
 def run_worker(

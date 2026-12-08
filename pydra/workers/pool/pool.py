@@ -165,6 +165,11 @@ class PoolJobFailed(RuntimeError):
         return (type(self), (self.args[0], self.fault))
 
 
+class CommitRecordMissing(RuntimeError):
+    """A job a ``by_reference`` pool's worker settled ``done`` has no commit record, so there is no
+    `Committed` to report; it is not read whole instead."""
+
+
 class UnplaceableJob(RuntimeError):
     """A job that fits no worker class of the pool.
 
@@ -417,8 +422,9 @@ class WarmPool:
     by_reference : bool
         Report a job that settled done as the `Committed` naming its entry, read from its
         commit record without reading the entry; a caller reads the result through the store
-        (`Job.result`, ``store.read_committed``). A done job with no commit record (one a worker
-        found already stored) is still reported as its `Result`. Needs a store that records
+        (`Job.result`, ``store.read_committed``). A done job with no commit record is reported
+        `Failed` (`CommitRecordMissing`). Written into ``settings.by_reference`` for the workers,
+        which then serve a stored result reading its context alone. Needs a store that records
         commits (`PortableStore`).
 
     Raises
@@ -467,6 +473,11 @@ class WarmPool:
                 f"by_reference=True needs a store that records commits (a PortableStore), "
                 f"not {type(store).__name__}"
             )
+        if settings.by_reference and not by_reference:
+            raise ValueError(
+                "settings.by_reference is written by the pool: pass by_reference=True to WarmPool"
+            )
+        settings = attrs.evolve(settings, by_reference=by_reference)
         self.by_reference = by_reference
         pool_facts_recorded(store)  # before the pool is touched
         self.batches = True
@@ -1726,17 +1737,15 @@ class WarmPool:
             why = outcome.get("reason") or (outcome.get("fault") or {}).get("message")
             return ("held", NotRun(f"held: {why}", held=True))
         if kind == "done":
-            if self.by_reference and (
-                committed := self._committed(
-                    j.job, attempt, settled=not outcome.get("served")
+            if not self.by_reference:
+                return ("report", self._result(j.job, attempt, settled=True))
+            committed = self._committed(j.job, attempt, settled=True)
+            if committed is None:
+                missing = CommitRecordMissing(
+                    f"{j.job.name} settled done under attempt {attempt} with no commit record"
                 )
-            ):
-                return ("report", committed)
-            # a result a taker found already committed is not in this attempt's work directory
-            result = self._result(j.job, attempt, settled=not outcome.get("served"))
-            if result is None:
-                result = self._result(j.job, attempt, settled=True)
-            return ("report", result)
+                return ("report", Failed(missing))
+            return ("report", committed)
         if kind == "failed":
             fault = outcome.get("fault") or {}
             found = None
