@@ -372,6 +372,30 @@ def _record_of(key: KeyRecord) -> "dict[str, ty.Any] | None":
     return dict(key) if isinstance(key, ty.Mapping) else None
 
 
+def _output_names(
+    outputs: ty.Collection[str] | None, task: "Task | None"
+) -> frozenset[str] | None:
+    """``outputs`` as the names a read takes (None: every output).
+
+    Raises
+    ------
+    TypeError
+        ``outputs`` is a string.
+    UnknownOutput
+        ``task`` declares no output of that name.
+    """
+    if isinstance(outputs, str):
+        raise TypeError(f"outputs is a collection of names, not the string {outputs!r}")
+    names = None if outputs is None else frozenset(outputs)
+    if names and task is not None:
+        from pydra.utils.general import get_fields
+
+        unknown = sorted(names - {f.name for f in get_fields(task.Outputs)})
+        if unknown:
+            raise UnknownOutput(f"the task declares no output {unknown[0]!r}")
+    return names
+
+
 class PortableStore(ResultStore):
     """A result store whose entries any process, host or user can publish and read.
 
@@ -1823,17 +1847,7 @@ class PortableStore(ResultStore):
             ``entry`` is in a root this store does not hold.
         """
         trust, readonly = self._kind_of(entry.root)
-        if isinstance(outputs, str):
-            raise TypeError(
-                f"outputs is a collection of names, not the string {outputs!r}"
-            )
-        names = None if outputs is None else frozenset(outputs)
-        if names and task is not None:
-            from pydra.utils.general import get_fields
-
-            unknown = sorted(names - {f.name for f in get_fields(task.Outputs)})
-            if unknown:
-                raise UnknownOutput(f"the task declares no output {unknown[0]!r}")
+        names = _output_names(outputs, task)
         try:
             with self._open_root_for(entry, trust, readonly) as root:
                 stored, where = self._read_entry(
@@ -2893,7 +2907,7 @@ class PortableStore(ResultStore):
     ) -> str | None:
         """The output digest of the entry a rerun or ``REPLACE`` evicts, or None when it cannot
         be served (then nothing is evicted). Raises what `_serve` raises."""
-        read = self._serve(checksum, candidate, task)
+        read = self._serve(checksum, candidate, task, frozenset())
         if read is not None:
             return read[0].digest
         if self._present(checksum, candidate.context):
@@ -2903,7 +2917,13 @@ class PortableStore(ResultStore):
             )
         return None
 
-    def find(self, job: "Job", *, probe: bool = False) -> Lookup:
+    def find(
+        self,
+        job: "Job",
+        *,
+        probe: bool = False,
+        outputs: ty.Collection[str] | None = None,
+    ) -> Lookup:
         """What ``job`` may reuse (RFC 0003 section 7.1): a `Hit` with the result to serve, a
         `Verify` whose candidate the job runs against (the caller sets ``job.verify``), a
         `Replace` whose job commits over its own address (the caller sets ``job.replace``), or
@@ -2926,10 +2946,19 @@ class PortableStore(ResultStore):
             ``lstat`` (as `read_succeeded`), and otherwise answer `Miss` with nothing read:
             what a runner's ``ready()`` asks of every released job, leaving entries of other
             contexts, read-only roots and ``legacy`` roots to the lookup under the job's lease.
+        outputs : Collection[str], optional
+            The outputs a `Hit` reads and holds alone, as a ``dict`` (as `read`); ``()`` serves
+            the context alone. ``Reuse.served`` is given the entry as read. None reads them all.
+
+        Raises
+        ------
+        UnknownOutput
+            ``outputs`` names an output the job's task does not declare.
         """
+        names = _output_names(outputs, job.task)
         if probe and not self._present(job.checksum, job.context):
             return Miss()
-        return self._find(job.checksum, job.context, job.task, job=job)
+        return self._find(job.checksum, job.context, job.task, job=job, outputs=names)
 
     def lookup(
         self,
@@ -2953,11 +2982,12 @@ class PortableStore(ResultStore):
         task: "Task | None",
         own: EntryRef | None = None,
         job: "Job | None" = None,
+        outputs: frozenset[str] | None = None,
     ) -> Lookup:
         legacy = job is not None and bool(self.legacy)
         for _ in range(_RERANKS):
             ranked = self.reuse.rank(context, self.stored(checksum), task)
-            outcome = self._consider(checksum, ranked, context, task, own)
+            outcome = self._consider(checksum, ranked, context, task, own, outputs)
             if outcome is _CONTENDED:
                 continue
             if outcome is _REFUSED:
@@ -2994,6 +3024,7 @@ class PortableStore(ResultStore):
         context: Context,
         task: "Task | None",
         own: EntryRef | None = None,
+        outputs: frozenset[str] | None = None,
     ) -> "Lookup | object":
         mine = self.identity.fingerprint(context)
         here = EntryRef(self.path, cdir_for(checksum), mine)
@@ -3015,13 +3046,13 @@ class PortableStore(ResultStore):
             if verdict is not Verdict.SERVE:
                 raise ValueError(f"a reuse verdict is a Verdict, not {verdict!r}")
             try:
-                read = self._serve(checksum, candidate, task)
+                read = self._serve(checksum, candidate, task, outputs)
             except (_Changed, FileNotFoundError):
                 return _CONTENDED  # the entry changed after it was ranked: rank again
             if read is None:
                 continue
             stored, where = read
-            result = self._result_at(stored, where, task)
+            result = self._result_at(stored, where, task, whole=outputs is None)
             result.committed = Committed(
                 candidate.entry, False, stored.digest, stored.digest, True, None, True
             )
@@ -3041,11 +3072,16 @@ class PortableStore(ResultStore):
         return Miss()
 
     def _serve(
-        self, checksum: str, candidate: Candidate, task: "Task | None"
+        self,
+        checksum: str,
+        candidate: Candidate,
+        task: "Task | None",
+        outputs: frozenset[str] | None = None,
     ) -> tuple[StoredEntry, Path] | None:
-        """Read the candidate, or None if it cannot be served: corrupt (quarantined unless its
-        root is read-only), of another format, or not readable with its root's trust. Raises
-        `_Changed` when it is no longer the entry that was ranked."""
+        """Read the candidate's ``outputs`` (None: all), or None if it cannot be served: corrupt
+        (quarantined unless its root is read-only), of another format, or not readable with its
+        root's trust. Raises `_Changed` when it is no longer the entry that was ranked.
+        """
         ref = candidate.entry
         trust, readonly = self._kind_of(ref.root)
         shard = shard_for(ref.cdir, checksum, self.header.shard)
@@ -3059,6 +3095,7 @@ class PortableStore(ResultStore):
                     trust=trust,
                     readonly=readonly,
                     digest=candidate.context_digest,
+                    outputs=outputs,
                 )
         except CorruptEntry as err:
             where = "skipped" if readonly else "moved aside"

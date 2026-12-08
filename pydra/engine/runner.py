@@ -1162,16 +1162,20 @@ of reads on shared storage without flooding it; an unmeasured default."""
 
 
 def find_before_dispatch(
-    store: "ResultStore", job: Job, lookup: bool
+    store: "ResultStore",
+    job: Job,
+    lookup: bool,
+    outputs: ty.Collection[str] | None = None,
 ) -> tuple[ty.Any, bool]:
     """What ``store.find`` answers for ``job`` before it is leased, and whether that is the
     complete answer of ``find(job)``: with ``lookup`` it is; otherwise the store is asked
-    ``find(job)`` only if the job's own address may hold an entry (`present`).
+    ``find(job)`` only if the job's own address may hold an entry (`present`). ``outputs``
+    is passed to ``find``.
     ``(None, False)`` when there is nothing at the address or the store cannot be read
     (the job is then looked up under its lease)."""
     try:
         if lookup or store.present(job):
-            return store.find(job), True
+            return store.find(job, outputs=outputs), True
         return None, False
     except Exception as exc:
         logger.debug("Looking up %s before dispatch: %s", job.checksum, exc)
