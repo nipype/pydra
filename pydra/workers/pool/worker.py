@@ -175,11 +175,16 @@ def check_hardware(
     Raises
     ------
     WrongHardware
-        Fewer devices than ``gpus`` (or none on a CUDA class), or a device whose product is not the
-        class's ``gpu_type``.
+        Fewer devices than ``gpus`` (or none on a CUDA class), a device whose product is not the
+        class's ``gpu_type``, or no ``mem`` for a class with ``mem_required``.
     """
     if cls.mem is None and share is not None and hardware.mem is not None:
         cls = attrs.evolve(cls, mem=hardware.mem // share)
+    if cls.mem_required and cls.mem is None:
+        raise WrongHardware(
+            f"class {cls.name!r} requires mem; it declares none and its allocation's share "
+            "is not stated: declare mem or start the worker with its share"
+        )
     wanted = cls.gpus or (1 if cls.device == "cuda" else 0)
     if not wanted:
         return cls
