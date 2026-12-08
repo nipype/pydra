@@ -1144,3 +1144,43 @@ def test_audit_messages_and_runtime_survive_a_stored_publish(tmp_path):
     assert not record.exists() and not record.parent.exists()
     other = Path(store.path) / "audit" / ref.cdir
     assert not other.exists() or not any(other.iterdir())
+
+
+# -- committed reads of named outputs -----------------------------------------------------------------
+
+
+def test_read_committed_of_named_outputs(tmp_path, monkeypatch):
+    """``read_committed(job, committed, outputs=...)`` reads those outputs alone as a dict, ``()``
+    the context alone, still bound to the committed digest; kept outputs are read whole.
+    """
+    from pydra.engine.portable.errors import UnknownOutput
+    from pydra.utils.storagedir import StoreUnavailable
+
+    store, sub = portable_submitter(tmp_path)
+    with sub:
+        job = job_in(sub, _Inc(a=1))
+        job.run()
+        committed = job.committed
+        seen = []
+        real = store._read_entry
+
+        def spy(*args, **kw):
+            seen.append(kw.get("outputs"))
+            return real(*args, **kw)
+
+        monkeypatch.setattr(store, "_read_entry", spy)
+        alone = store.read_committed(job, committed, outputs=())
+        assert alone.outputs == {} and alone.committed == committed and alone.stored
+        named = store.read_committed(job, committed, outputs=["out"])
+        assert named.outputs == {"out": 2}
+        assert seen == [frozenset(), frozenset({"out"})]
+        with pytest.raises(UnknownOutput):
+            store.read_committed(job, committed, outputs=["z"])
+        assert len(seen) == 2
+        store.evict(committed.entry, committed.committed_digest)
+        store.publish(job.checksum, None, dict(job.context), {"out": 9}, job.task, None)
+        with pytest.raises(StoreUnavailable) as raised:
+            store.read_committed(job, committed, outputs=())
+        assert raised.value.errno == errno.ESTALE
+        kept, result = _unencodable_commit(store, sub, tmp_path / "marker")
+        assert store.read_committed(kept, result.committed, outputs=()).outputs.out == 7

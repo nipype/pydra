@@ -486,9 +486,15 @@ class ResultStore(ty.Protocol):
         """Note that ``result``, found in the store, was served to ``job``, for readers in
         other processes; by default nothing is noted"""
 
-    def read_committed(self, job: "Job", committed: ty.Any) -> Result | None:
-        """The result ``job``'s run committed as ``committed``; None by default: the result
-        the run returned is the one to read"""
+    def read_committed(
+        self,
+        job: "Job",
+        committed: ty.Any,
+        *,
+        outputs: ty.Collection[str] | None = None,
+    ) -> Result | None:
+        """The result ``job``'s run committed as ``committed`` (only ``outputs``, if named); None
+        by default: the result the run returned is the one to read"""
         return None
 
     def recorded(
