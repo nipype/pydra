@@ -896,9 +896,9 @@ def test_close_names_the_stopped_elements(tmp_path):
         assert entry.message.startswith("stopped by a: ")
         assert entry.message.count("stopped by") == 1
         assert "\n" not in entry.message  # the failure is named, not repeated
-        # the failure is the one real entry, and the only error
+        # the nested workflow that failed is the one real entry, and the only error
         real = [e for e in runner.entries if e.phase != "stopped"]
-        assert [(e.job_name, e.phase) for e in real] == [("a", "run")]
+        assert [(e.job_name, e.phase) for e in real] == [("a", "nodes")]
         assert len(runner.errors) == 1
 
 
