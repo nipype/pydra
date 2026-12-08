@@ -374,13 +374,32 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
         if t[1:] not in inner_sources and graph.node(t[1:])._classify() == "partial"
     ]
     if not inner and not partial_prevs:
+        if state.aligned:
+            return "error", PydraStateError(
+                f"Node {ex.name!r} pairs upstream states {state.aligned} with a field "
+                "that does not split an upstream output"
+            )
         return "static", None
 
+    def barrier() -> tuple[str, ty.Any]:
+        """A node pairing upstream states with a field is never a barrier, which would
+        drop the pairing"""
+        if state.aligned:
+            return "error", PydraStateError(
+                f"Node {ex.name!r} pairs upstream states {state.aligned} with a field "
+                "in a splitter that cannot be expanded per element"
+            )
+        return "barrier", None
+
     # a keyed zip: the aligned upstream nodes are read at each element's key
+    rpn = remove_inp_from_splitter_rpn(
+        rpn, [f"_{u}" for u in state.aligned if u not in inner_sources]
+    )
     try:
-        rpn, aligned = keyed_zips(ex, rpn, {f"_{u}" for u in inner_sources})
+        rpn, zipped = keyed_zips(ex, rpn, {f"_{u}" for u in inner_sources})
     except PydraStateError as error:
         return "error", error
+    aligned = list(dict.fromkeys(state.aligned + zipped))
     prev_terms = [t for t in prev_terms if t in rpn]
     partial_prevs = [p for p in partial_prevs if f"_{p}" in rpn]
     spec = _Spec()
@@ -392,7 +411,7 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
     # (3) a container dimension set by the user on an inner input
     user_ndim = ex.node._task._container_ndim or {}
     if any(user_ndim.get(name.split(".", 1)[1], 1) > 1 for name in inner):
-        return "barrier", None
+        return barrier()
     # (5) a non-split input read from an inner source, or from a stateful upstream
     # node that the splitter does not reach through a prev-state term
     reduced_terms = set(rpn_terms(spec.rpn))
@@ -407,7 +426,7 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
             and source.state.splitter_rpn_final
             and f"_{source.name}" not in reduced_terms
         ):
-            return "barrier", None
+            return barrier()
     names = set()
     for u in inner_sources:
         names |= {p[-1] for p in source_paths(ex, u)}
@@ -415,7 +434,7 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
         if t[1:] not in inner_sources and names & {
             p[-1] for p in source_paths(ex, t[1:])
         }:
-            return "barrier", None
+            return barrier()
 
     # (1) and (2): ``.`` pairs only the node's own static terms, or the inner inputs of
     # one source
@@ -432,7 +451,7 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
             and len(left) == 1
             and not next(iter(left)).startswith("partial:")
         ):
-            return "barrier", None
+            return barrier()
 
     def term_paths(term):
         if term in inner:
@@ -510,7 +529,7 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
         every = set(spec.elem_paths) | set(candidates)
         for name in combiner:
             if len({p for p in every if p[-1] == name}) != 1:
-                return "barrier", None
+                return barrier()
         spec.group_paths = [p for p in candidates if p[-1] not in combiner]
         removed = {p for p in every if p[-1] in combiner}
         final_units = []
@@ -524,7 +543,7 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
                         f"input {j[-1]!r}: combining the block axis without its "
                         "inner input has no element order"
                     )
-                return "barrier", None
+                return barrier()
             final_units.append((j, srcs))
         spec.units = final_units
         spec.final_paths = spec.group_paths
