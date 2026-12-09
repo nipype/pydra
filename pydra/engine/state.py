@@ -1,9 +1,12 @@
 """Keeping track of mapping and reduce operations over tasks."""
 
 from copy import deepcopy
+from dataclasses import dataclass
+from functools import cached_property
 import itertools
 from math import prod
 import logging
+import numbers
 import typing as ty
 from pydra.utils.typing import StateArray, TypeParser
 from pydra.utils.general import ensure_list, attrs_values
@@ -86,6 +89,7 @@ class State:
         combiner=None,
         container_ndim=None,
         other_states=None,
+        group_by=None,
     ):
         """
         Initialize a state.
@@ -101,9 +105,18 @@ class State:
         other_states :obj:`dict`:
             ``{name of a previous state: (prefious state,
             input from current state needed the connection)}``
+        group_by : :obj:`dict`, optional
+            positions of the elements of combined fields that are grouped rather than
+            removed (see `Task.combine`)
 
         """
         self.name = name
+        group_by = group_by or {}
+        self.group_by = {
+            f: Grouping(f, p)
+            for f, p in zip(add_name_combiner(list(group_by), name), group_by.values())
+        }
+        self.grouped = {f: g.axis for f, g in self.group_by.items()}
         self.aligned = []
         self.other_states = other_states
         self.splitter = splitter
@@ -122,6 +135,44 @@ class State:
             f"State for {self.name} with a splitter: {self.splitter} "
             f"and combiner: {self.combiner}"
         )
+
+    @classmethod
+    def of_task(cls, task, name: str, other_states=None, lead=None) -> "State | None":
+        """The state of ``task`` run as node ``name``, with its splitter, combiner,
+        grouping and container dimensions named in the node; None if it has none of
+        them and no ``other_states``
+
+        Parameters
+        ----------
+        lead : str or tuple, optional
+            upstream-state terms put before a splitter that names none
+        """
+        splitter = add_name_splitter(deepcopy(task._splitter), name)
+        combiner = add_name_combiner(ensure_list(deepcopy(task._combiner)), name)
+        if lead and not _reads_upstream(splitter):
+            splitter = [lead, splitter] if splitter else lead
+        if not (splitter or combiner or other_states):
+            return None
+        return cls(
+            name,
+            splitter=splitter,
+            other_states=other_states,
+            combiner=combiner,
+            container_ndim={
+                f"{name}.{k}": v for k, v in (task._container_ndim or {}).items()
+            },
+            group_by=task._group_by,
+        )
+
+    @property
+    def groupings(self) -> dict[str, "Grouping"]:
+        """Each group axis the state or an upstream state holds, mapped to its
+        grouping"""
+        found = {}
+        for st, _ in self.other_states.values():
+            found.update(st.groupings)
+        found.update({g.axis: g for g in self.group_by.values()})
+        return found
 
     def depth(self, before_combine: bool = False) -> int:
         """Return the number of splits of the state, i.e. the number nested
@@ -144,7 +195,11 @@ class State:
             (
                 s
                 if s in [".", "*"]
-                else (1 if before_combine else int(s not in self.combiner))
+                else (
+                    1
+                    if before_combine
+                    else int(s not in self.combiner or s in self.grouped)
+                )
             )
             for s in self.splitter_rpn
         ]
@@ -182,7 +237,7 @@ class State:
         state_array_depth = self.depth()
 
         # If there is a combination, it will get flattened into a single list
-        if self.depth(before_combine=True) > state_array_depth:
+        if self.combiner:
             type_ = list[type_]
 
         # Nest the uncombined state arrays around the type
@@ -258,13 +313,20 @@ class State:
     @property
     def splitter_rpn_final(self):
         if self.combiner:
-            _splitter_rpn_final = remove_inp_from_splitter_rpn(
-                deepcopy(self.splitter_rpn),
+            return self._combined_rpn(
+                self.splitter_rpn,
                 self.current_combiner_all + self.prev_state_combiner_all,
             )
-            return _splitter_rpn_final
         else:
             return self.splitter_rpn
+
+    def _combined_rpn(self, rpn, combined):
+        """``rpn`` after the combiner: each grouped field replaced by its group axis,
+        every other combined field removed"""
+        rpn = [self.grouped.get(t, t) if t in combined else t for t in rpn]
+        return remove_inp_from_splitter_rpn(
+            rpn, [c for c in combined if c not in self.grouped]
+        )
 
     @property
     def current_splitter(self):
@@ -741,6 +803,7 @@ class State:
             current_splitter_rpn,
             combiner=self.current_combiner,
             inner_inputs=self.inner_inputs,
+            grouped=self.grouped,
         )
         self._current_combiner_all = combiner_all
         if (
@@ -767,7 +830,9 @@ class State:
         self.keys_final = []
         if self.prev_state_combiner:
             _, _, _, self._prev_state_combiner_all = splits_groups(
-                self.prev_state_splitter_rpn, combiner=self.prev_state_combiner
+                self.prev_state_splitter_rpn,
+                combiner=self.prev_state_combiner,
+                grouped=self.grouped,
             )
         for i, prev_nm in enumerate(self.prev_state_splitter_rpn_compact):
             if prev_nm in ["*", "."]:
@@ -803,6 +868,7 @@ class State:
                     st.splitter_rpn_final,
                     combiner=st_combiner,
                     inner_inputs=st.inner_inputs,
+                    grouped=self.grouped,
                 )
                 self.keys_final += keys_f_st  # st.keys_final
                 if not hasattr(st, "group_for_inputs_final"):
@@ -864,6 +930,37 @@ class State:
                         spl, spl.split(".")[0]
                     )
                 )
+        self.group_by_validation()
+        check_scalar_lineage(self)
+
+    def group_by_validation(self):
+        """Refuse a grouped field that is split over an upstream output, or whose tied
+        fields are also combined"""
+        if not self.group_by:
+            return
+        if inner := set(self.group_by) & self._inner_fields():
+            raise inner_grouping_error(self.name, sorted(inner))
+        _, groups, _, _ = splits_groups(self.splitter_rpn)
+        combined = set(self.combiner)
+        for field in self.group_by:
+            tied = [
+                f
+                for f, g in groups.items()
+                if f != field and f in combined and g == groups.get(field)
+            ]
+            if tied:
+                raise PydraStateError(
+                    f"{self.name!r} groups {field!r} and also combines {tied}, which "
+                    "are tied to it: combine only the grouped field"
+                )
+
+    def _inner_fields(self) -> set[str]:
+        """The fields of this state and every upstream state that split an upstream
+        output"""
+        found = set(self.inner_inputs)
+        for st, _ in self.other_states.values():
+            found |= st._inner_fields()
+        return found
 
     def combiner_validation(self):
         """validating if the combiner is correct (after all states are connected)"""
@@ -972,10 +1069,12 @@ class State:
         partial_rpn = splitter2rpn(
             rpn2splitter(partial_rpn_compact), other_states=self.other_states
         )
-        combined_rpn = remove_inp_from_splitter_rpn(
-            deepcopy(partial_rpn),
-            self.current_combiner_all + self.prev_state_combiner_all,
+        combined_rpn = self._combined_rpn(
+            partial_rpn, self.current_combiner_all + self.prev_state_combiner_all
         )
+        for field, grouping in self.group_by.items():
+            if (n := sum(self._split_shape(field)[1])) != len(grouping.positions):
+                raise grouping_length_error(self.name, grouping, n)
         if combined_rpn:
             val_r, key_r = self.splits(
                 combined_rpn,
@@ -997,8 +1096,12 @@ class State:
             self.final_combined_ind_mapping = {
                 i: [] for i in range(len(self.ind_l_final))
             }
+            source = {g.axis: g for g in self.group_by.values()}
             for ii, st in enumerate(self.states_ind):
-                ind_f = tuple([st[k] for k in self.keys_final])
+                ind_f = tuple(
+                    source[k].position(st[source[k].field]) if k in source else st[k]
+                    for k in self.keys_final
+                )
                 self.final_combined_ind_mapping[ind_map[ind_f]].append(ii)
         else:
             self.ind_l_final = values
@@ -1009,9 +1112,12 @@ class State:
 
     def prepare_states_val(self):
         """Evaluate states values having states indices."""
+        axes = {a: list(range(g.count)) for a, g in self.groupings.items()}
         self.states_val = list(
             map_splits(
-                self.states_ind, self.inputs, container_ndim=self.container_ndim_all
+                self.states_ind,
+                {**self.inputs, **axes},
+                container_ndim=self.container_ndim_all,
             )
         )
         return self.states_val
@@ -1203,6 +1309,8 @@ class State:
         """The shape of an input's items and the item count of each of its elements.
         The shape is the nested shape when the input is rectangular, else
         ``(item counts,)``, so that elements of different lengths are all split"""
+        if grouping := self.groupings.get(term):
+            return (grouping.count,), [1] * grouping.count
         ndim = self.container_ndim_all.get(term, 1)
         shape = input_shape(self.inputs[term], container_ndim=ndim)
         counts = [
@@ -1549,6 +1657,103 @@ def rpn2splitter(splitter_rpn):
     return rpn2splitter(splitter_modified)
 
 
+@dataclass(frozen=True)
+class Grouping:
+    """The groups of the elements of a split field: ``positions[i]`` is the group of
+    element ``i``; every group ``0..count-1`` has an element"""
+
+    field: str
+    positions: tuple[int, ...]
+
+    def __post_init__(self):
+        positions = tuple(self.positions)
+        if not all(
+            isinstance(p, numbers.Integral) and not isinstance(p, bool)
+            for p in positions
+        ) or set(positions) != set(range(len(set(positions)))):
+            raise PydraStateError(
+                f"positions grouping {self.field!r} must be integers in which every "
+                f"value 0..n-1 occurs, not {list(positions)}"
+            )
+        object.__setattr__(self, "positions", tuple(int(p) for p in positions))
+
+    @cached_property
+    def axis(self) -> str:
+        return group_axis(self.field, self.positions)
+
+    @property
+    def count(self) -> int:
+        return len(set(self.positions))
+
+    def position(self, element: int) -> int:
+        """The group of ``element``"""
+        return self.positions[element]
+
+    def members(self, group: int) -> list[int]:
+        """The elements of ``group``, in element order"""
+        return [i for i, p in enumerate(self.positions) if p == group]
+
+
+def group_axis(field: str, positions: ty.Sequence[int]) -> str:
+    """The name of the axis a combiner grouping ``field`` by ``positions`` puts in its
+    place"""
+    from pydra.utils.hash import hash_function
+
+    return f"{field}@{hash_function(tuple(positions))}"
+
+
+def inner_grouping_error(name: str, fields: list[str]) -> "PydraStateError":
+    return PydraStateError(
+        f"{name!r} groups {fields}, which split an upstream output: its item counts "
+        "differ per element, so positions have no meaning"
+    )
+
+
+def grouping_length_error(name: str, grouping: Grouping, n: int) -> "PydraStateError":
+    return PydraStateError(
+        f"{name!r} groups {grouping.field!r} by {len(grouping.positions)} positions, "
+        f"but it has {n} elements"
+    )
+
+
+def _reads_upstream(splitter: ty.Any) -> bool:
+    """Whether a splitter names an upstream state (a ``_<node>`` term)"""
+    if isinstance(splitter, str):
+        return splitter.startswith("_")
+    return any(_reads_upstream(s) for s in splitter or ())
+
+
+def check_scalar_lineage(state: "State") -> None:
+    """Refuse a scalar splitter whose operands hold different axes of one lineage (a
+    group axis and the field it groups, or two groupings of one field): they have no
+    positional pairing"""
+    groupings = state.groupings
+    if not groupings:
+        return
+
+    def root(axis: str) -> str:
+        while axis in groupings:
+            axis = groupings[axis].field
+        return axis
+
+    def axes(term: str) -> set[str]:
+        if term.startswith("_") and term[1:] in state.other_states:
+            return set(rpn_terms(state.other_states[term[1:]][0].splitter_rpn_final))
+        return {term}
+
+    for left, right in scalar_operands(state.splitter_rpn_compact, lambda t: t):
+        held_l = set().union(*(axes(t) for t in left))
+        held_r = set().union(*(axes(t) for t in right))
+        for a in held_l:
+            for b in held_r:
+                if a != b and root(a) == root(b):
+                    raise PydraStateError(
+                        f"{state.name!r} zips {a!r} with {b!r}, different axes of one "
+                        "lineage (a grouping and its source): they have no positional "
+                        "pairing"
+                    )
+
+
 def add_name_combiner(combiner, name):
     """adding a node's name to each field from the combiner"""
     combiner_changed = []
@@ -1641,7 +1846,7 @@ def input_shape(inp, container_ndim=1):
     return tuple(shape)
 
 
-def splits_groups(splitter_rpn, combiner=None, inner_inputs=None):
+def splits_groups(splitter_rpn, combiner=None, inner_inputs=None, grouped=None):
     """splits inputs to groups (axes) and creates stacks for these groups
     This is used to specify which input can be combined.
     """
@@ -1665,7 +1870,9 @@ def splits_groups(splitter_rpn, combiner=None, inner_inputs=None):
     # when splitter is a single element (no operators)
     if len(splitter_rpn) == 1:
         op_single = splitter_rpn[0]
-        return _single_op_splits_groups(op_single, combiner, inner_inputs, groups)
+        return _single_op_splits_groups(
+            op_single, combiner, inner_inputs, groups, grouped
+        )
 
     # len(splitter_rpn) > 1
     # iterating splitter_rpn
@@ -1769,13 +1976,13 @@ def splits_groups(splitter_rpn, combiner=None, inner_inputs=None):
             groups_final,
             groups_stack_final,
             combiner_all,
-        ) = combine_final_groups(combiner, groups, groups_stack, keys)
+        ) = combine_final_groups(combiner, groups, groups_stack, keys, grouped)
         return keys_final, groups_final, groups_stack_final, combiner_all
     else:
         return keys, groups, groups_stack, []
 
 
-def _single_op_splits_groups(op_single, combiner, inner_inputs, groups):
+def _single_op_splits_groups(op_single, combiner, inner_inputs, groups, grouped=None):
     """splits_groups function if splitter is a singleton"""
     if op_single in inner_inputs:
         # TODO: have to be changed if differ length
@@ -1788,6 +1995,8 @@ def _single_op_splits_groups(op_single, combiner, inner_inputs, groups):
         groups[op_single], groups_stack = 0, [[0]]
     if combiner:
         if combiner == [op_single]:
+            if axis := (grouped or {}).get(op_single):
+                return [axis], {axis: 0}, [[0]], combiner
             return [], {}, [], combiner
         else:
             # TODO: probably not needed, should be already check by st.combiner_validation
@@ -1799,8 +2008,10 @@ def _single_op_splits_groups(op_single, combiner, inner_inputs, groups):
         return keys, groups, groups_stack, []
 
 
-def combine_final_groups(combiner, groups, groups_stack, keys):
-    """Combine the final groups."""
+def combine_final_groups(combiner, groups, groups_stack, keys, grouped=None):
+    """Combine the final groups; each field in ``grouped`` keeps its group, under its
+    group axis"""
+    grouped = {f: a for f, a in (grouped or {}).items() if f in combiner}
     input_for_groups, _ = converter_groups_to_input(groups)
     combiner_all = []
     for comb in combiner:
@@ -1813,6 +2024,8 @@ def combine_final_groups(combiner, groups, groups_stack, keys):
     grs_removed = []
     groups_stack_final = deepcopy(groups_stack)
     for comb in combiner:
+        if comb in grouped:
+            continue
         grs = groups[comb]
         for gr in ensure_list(grs):
             if gr in groups_stack_final[-1]:
@@ -1826,6 +2039,7 @@ def combine_final_groups(combiner, groups, groups_stack, keys):
                     "first".format(comb, groups_stack[-1])
                 )
     groups_final = {inp: gr for (inp, gr) in groups.items() if inp not in combiner_all}
+    groups_final.update({axis: groups[f] for f, axis in grouped.items()})
     gr_final = set()
     for el in groups_final.values():
         gr_final.update(ensure_list(el))
@@ -1842,7 +2056,11 @@ def combine_final_groups(combiner, groups, groups_stack, keys):
     for i, groups_l in enumerate(groups_stack_final):
         groups_stack_final[i] = [map_gr_nr[gr] for gr in groups_l]
 
-    keys_final = [key for key in keys if key not in combiner_all]
+    keys_final = [
+        grouped.get(key, key)
+        for key in keys
+        if key not in combiner_all or key in grouped
+    ]
     # TODO: not sure if I have to calculate and return keys, groups, groups_stack
     return keys_final, groups_final_map, groups_stack_final, combiner_all
 
