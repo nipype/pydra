@@ -144,6 +144,9 @@ class _Spec:
     group_by_block : bool
         Whether the groups of a block are known from the block alone, so that a block
         with no element still has its groups
+    aligned : dict
+        Each upstream node a keyed zip aligns, mapped to the element path holding each
+        of its final-key axes (in the order of ``source_paths``)
     """
 
     def __init__(self):
@@ -158,6 +161,7 @@ class _Spec:
         self.units: list[tuple[tuple, list[tuple]]] = []
         self.prev_fields: dict[str, list[str]] = {}
         self.group_by_block = False
+        self.aligned: dict[str, list[tuple]] = {}
 
 
 # ----------------------------------------------------------------------------------
@@ -172,6 +176,172 @@ def source_paths(ex: "NodeExecution", name: str) -> list[tuple]:
     if not node.state:
         return []
     return [(n,) for n in node.state.keys_final]
+
+
+def _inner_axis(lf: LazyOutField) -> str:
+    """The axis of an inner input: the upstream output it splits"""
+    return f"{lf._node.name}.{lf._field}[]"
+
+
+def axis(ex: "NodeExecution", name: str, path: tuple) -> str:
+    """The axis that a final path of upstream node ``name`` indexes: the upstream output
+    an inner input splits (``"<source>.<field>[]"``), else the split field"""
+    owner = path[-2][1:] if len(path) > 1 else name
+    node = ex.graph.node(owner)
+    if node._classify() == "partial" and path[-1] in node._partial.spec.inner:
+        return _inner_axis(node._partial.spec.inner[path[-1]])
+    return path[-1]
+
+
+def _zipped(rpn: ty.Sequence[str]) -> list[set[str]]:
+    """The terms under each ``.`` of a splitter in RPN"""
+    stack: list[set[str]] = []
+    groups = []
+    for token in rpn:
+        if token in (".", "*"):
+            right, left = stack.pop(), stack.pop()
+            stack.append(left | right)
+            if token == ".":
+                groups.append(stack[-1])
+        else:
+            stack.append({token})
+    return groups
+
+
+def _merged(groups: list[set]) -> list[set]:
+    """The unions of the groups that share a member"""
+    merged: list[set] = []
+    for g in groups:
+        g = set(g)
+        for m in [m for m in merged if m & g]:
+            merged.remove(m)
+            g |= m
+        merged.append(g)
+    return merged
+
+
+def _tied(
+    ex: "NodeExecution", rpn: ty.Sequence[str], upstream: ty.Iterable[str]
+) -> list[set[tuple]]:
+    """The paths of a node that its splitter ``rpn`` zips with ``.``, with those each
+    node in ``upstream`` zips under its prev-state term, one set per tied group"""
+    groups = [
+        {
+            ("_" + t[1:],) + p if t.startswith("_") else (t,)
+            for t in terms
+            for p in (source_paths(ex, t[1:]) if t.startswith("_") else [()])
+        }
+        for terms in _zipped(rpn)
+    ]
+    for u in upstream:
+        groups += [{("_" + u,) + p for p in g} for g in ties(ex, u)]
+    return _merged(groups)
+
+
+def ties(ex: "NodeExecution", name: str) -> list[set[tuple]]:
+    """The final paths of upstream node ``name`` that it zips with ``.``, one set per
+    tied group"""
+    node = ex.graph.node(name)
+    if node._classify() == "partial":
+        spec = node._partial.spec
+        upstream = [t[1:] for t in rpn_terms(spec.rpn) if t.startswith("_")]
+        groups = _tied(node, spec.rpn, upstream + sorted(spec.linked))
+    elif node.state:
+        groups = _tied(node, node.state.splitter_rpn_final, [])
+    else:
+        return []
+    final = set(source_paths(ex, name))
+    return [g & final for g in groups if len(g & final) > 1]
+
+
+def _compound(
+    paths: list[tuple], atom: dict[tuple, str], tied: list[set[tuple]]
+) -> dict[tuple, frozenset[str]] | None:
+    """Each path mapped to its axis: the axes (``atom``) of the paths it is tied with,
+    its own included; None if two paths have one axis"""
+    if len(set(atom[p] for p in paths)) != len(paths):
+        return None
+    group = {p: g for g in tied for p in g}
+    return {p: frozenset(atom[q] for q in group.get(p, {p})) for p in paths}
+
+
+def operand_axes(ex: "NodeExecution", name: str) -> dict[tuple, frozenset[str]] | None:
+    """Each final path of upstream node ``name`` mapped to its axis (see
+    :func:`_compound`)"""
+    paths = source_paths(ex, name)
+    return _compound(paths, {p: axis(ex, name, p) for p in paths}, ties(ex, name))
+
+
+def _carrier(
+    axes: dict[str, dict[tuple, frozenset[str]] | None], candidates: ty.Iterable[str]
+) -> str | None:
+    """The operand among ``candidates`` of a scalar splitter that holds every axis of
+    the others, in an order none of them contradicts; None if there is none"""
+    if any(a is None for a in axes.values()):
+        return None
+    order = {t: list(dict.fromkeys(a.values())) for t, a in axes.items()}
+    carrier = max(candidates, key=lambda t: len(order[t]))
+    held = set(order[carrier])
+    for a in order.values():
+        if not set(a) <= held or (set(a) == held and a != order[carrier]):
+            return None
+    return carrier
+
+
+def keyed_zips(
+    ex: "NodeExecution", rpn: list[str], skip: set[str]
+) -> tuple[list[str], list[str]]:
+    """Replace each scalar splitter whose operands are all upstream-state terms (none in
+    ``skip``) and have a carrier (see :func:`_carrier`) by the carrier; returns the
+    splitter and the upstream nodes of the terms replaced. A static operand never
+    carries a partial one: if only a static operand would carry, raises
+    ``PydraStateError``"""
+    stack: list = []
+    for token in rpn:
+        if token in (".", "*"):
+            right, left = stack.pop(), stack.pop()
+            stack.append((token, left, right))
+        else:
+            stack.append(token)
+    if not stack:
+        return rpn, []
+    aligned: list[str] = []
+
+    def leaves(tree) -> list[str] | None:
+        if isinstance(tree, str):
+            return [tree]
+        if tree[0] != ".":
+            return None
+        left, right = leaves(tree[1]), leaves(tree[2])
+        return None if left is None or right is None else left + right
+
+    def rewrite(tree):
+        if isinstance(tree, str):
+            return tree
+        group = leaves(tree)
+        if group and all(t.startswith("_") and t not in skip for t in group):
+            axes = {t: operand_axes(ex, t[1:]) for t in group}
+            partial = [
+                t for t in group if ex.graph.node(t[1:])._classify() == "partial"
+            ]
+            carrier = _carrier(axes, partial or group)
+            if carrier is None and partial and _carrier(axes, group) is not None:
+                raise PydraStateError(
+                    f"Node {ex.name!r} zips {group}, and no partial operand among "
+                    f"{partial} holds every axis of the others: split the partial "
+                    "operand over the missing axes or zip them separately"
+                )
+            if carrier is not None:
+                aligned.extend(t[1:] for t in group if t != carrier)
+                return carrier
+        return (tree[0], rewrite(tree[1]), rewrite(tree[2]))
+
+    def flat(tree) -> list[str]:
+        if isinstance(tree, str):
+            return [tree]
+        return flat(tree[1]) + flat(tree[2]) + [tree[0]]
+
+    return flat(rewrite(stack[0])), aligned
 
 
 def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
@@ -206,6 +376,13 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
     if not inner and not partial_prevs:
         return "static", None
 
+    # a keyed zip: the aligned upstream nodes are read at each element's key
+    try:
+        rpn, aligned = keyed_zips(ex, rpn, {f"_{u}" for u in inner_sources})
+    except PydraStateError as error:
+        return "error", error
+    prev_terms = [t for t in prev_terms if t in rpn]
+    partial_prevs = [p for p in partial_prevs if f"_{p}" in rpn]
     spec = _Spec()
     spec.inner = inner
     spec.inner_sources = frozenset(inner_sources)
@@ -223,6 +400,8 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
         if not isinstance(value, LazyOutField) or f"{ex.name}.{name}" in inner:
             continue
         source = graph.node(value._node.name)
+        if value._node.name in aligned:
+            continue
         if value._node.name in inner_sources or (
             source.state
             and source.state.splitter_rpn_final
@@ -269,6 +448,34 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
         return [(term,)]
 
     spec.elem_paths = _dedupe(p for t in rpn_terms(spec.rpn) for p in term_paths(t))
+    atom = {}
+    for p in spec.elem_paths:
+        if len(p) == 1 and p[0] in inner:
+            atom[p] = _inner_axis(inner[p[0]])
+        elif len(p) == 1:
+            atom[p] = p[0]
+        else:
+            atom[p] = axis(ex, p[0][1:], p[1:])
+    upstream = [t[1:] for t in rpn_terms(spec.rpn) if t.startswith("_")]
+    own = _compound(
+        spec.elem_paths, atom, _tied(ex, spec.rpn, upstream + sorted(spec.linked))
+    )
+    for u in aligned:
+        theirs = operand_axes(ex, u)
+        found = (
+            [
+                [q for q in own if own[q] == c and atom[q] == axis(ex, u, p)]
+                for p, c in theirs.items()
+            ]
+            if own is not None and theirs is not None
+            else [[]]
+        )
+        if any(len(f) != 1 for f in found):
+            return "error", PydraStateError(
+                f"Node {ex.name!r} pairs its elements with those of {u!r}, which is split "
+                "over an axis the node does not hold exactly once"
+            )
+        spec.aligned[u] = [f[0] for f in found]
     units = []
     for term, value in inner.items():
         u = value._node.name
@@ -330,6 +537,10 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
             spec.prev_fields[t[1:]] = [
                 f for f in state.other_states[t[1:]][1] if f"{ex.name}.{f}" not in inner
             ]
+    for u in aligned:
+        spec.prev_fields[u] = [
+            f for f in state.other_states[u][1] if f"{ex.name}.{f}" not in inner
+        ]
     return "partial", PartialExpansion(ex, spec)
 
 
@@ -426,6 +637,7 @@ class PartialExpansion:
         self.legacy: "bool | Exception | None" = None
         self.legacy_groups: list[tuple] = []
         self._reg_token: tuple | None = None
+        self._aligned_index: dict[str, dict] = {}
 
     @property
     def graph(self):
@@ -819,10 +1031,15 @@ class PartialExpansion:
             ex._tasks[key] = None
             self.block_of[key] = bkey
             self.vals[key] = entry.values
+            terms = dict(entry.terms)
+            for name, paths in spec.aligned.items():
+                terms[name] = self._aligned_key(
+                    name, tuple(entry.fields[p] for p in paths)
+                )
             self.inputs_ind[key] = {
-                f"{ex.name}.{field}": entry.terms[name]
+                f"{ex.name}.{field}": terms[name]
                 for name, fields in spec.prev_fields.items()
-                if name in entry.terms
+                if name in terms
                 for field in fields
             }
             if spec.group_paths is not None:
@@ -834,6 +1051,20 @@ class PartialExpansion:
                 self.final_log.append(key)
             ex.blocked[key] = ex._upstream(key)
         self._set_status(bkey, "expanded")
+
+    def _aligned_key(self, name: str, coords: tuple) -> ty.Any:
+        """The final key of aligned upstream node ``name`` at the given coordinates"""
+        source = self.graph.node(name)
+        if source.is_partial:
+            return coords
+        index = self._aligned_index.get(name)
+        if index is None:
+            keys = source.state.keys_final
+            index = self._aligned_index[name] = {
+                tuple(ind[k] for k in keys): g
+                for g, ind in enumerate(source.state.states_ind_final)
+            }
+        return index[coords]
 
     def inner_reads(self, key: tuple) -> dict[str, ty.Any]:
         """For each inner input of an element, the final key of the upstream element
