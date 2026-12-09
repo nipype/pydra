@@ -2638,3 +2638,122 @@ def test_connect_splitters_exception_3():
             ],
         )
     assert "other states has to be a dictionary" == str(excinfo.value)
+
+
+@pytest.mark.parametrize("splitter", ["b", ["_NA", "b"]])
+def test_state_connect_innerspl_ragged(splitter):
+    """an inner input whose upstream elements have different lengths: every item of
+    every element is a state, none is dropped"""
+    st1 = State(name="NA", splitter="a")
+    st1.prepare_states(inputs={"NA.a": [3, 5]})
+    st2 = State(name="NB", splitter=splitter, other_states={"NA": (st1, "b")})
+    st2.prepare_states(
+        inputs={"NA.a": [3, 5], "NB.b": [[1, 10], [2, 20, 200]]},
+        container_ndim={"NB.b": 2},
+    )
+    assert st2.states_ind == [
+        {"NA.a": 0, "NB.b": 0},
+        {"NA.a": 0, "NB.b": 1},
+        {"NA.a": 1, "NB.b": 2},
+        {"NA.a": 1, "NB.b": 3},
+        {"NA.a": 1, "NB.b": 4},
+    ]
+    assert st2.states_val == [
+        {"NA.a": 3, "NB.b": 1},
+        {"NA.a": 3, "NB.b": 10},
+        {"NA.a": 5, "NB.b": 2},
+        {"NA.a": 5, "NB.b": 20},
+        {"NA.a": 5, "NB.b": 200},
+    ]
+
+
+def test_state_connect_innerspl_ragged_nested():
+    """a ragged inner input of container dimension 2 per upstream element"""
+    st1 = State(name="NA", splitter="a")
+    st1.prepare_states(inputs={"NA.a": [3, 5]})
+    st2 = State(name="NB", splitter="b", other_states={"NA": (st1, "b")})
+    st2.prepare_states(
+        inputs={"NA.a": [3, 5], "NB.b": [[[1], [2, 3]], [[4, 5], [6, 7]]]},
+        container_ndim={"NB.b": 3},
+    )
+    assert [s["NA.a"] for s in st2.states_val] == [3, 3, 3, 5, 5, 5, 5]
+    assert [s["NB.b"] for s in st2.states_val] == [1, 2, 3, 4, 5, 6, 7]
+
+
+def test_state_connect_innerspl_ragged_zip_unequal_raises():
+    """two inner inputs zipped whose items differ in number per upstream element"""
+    st1 = State(name="NA", splitter="a")
+    st1.prepare_states(inputs={"NA.a": [3, 5]})
+    st2 = State(name="NB", splitter=("b", "c"), other_states={"NA": (st1, ["b", "c"])})
+    with pytest.raises(ValueError, match="do not have same shape"):
+        st2.prepare_states(
+            inputs={
+                "NA.a": [3, 5],
+                "NB.b": [[1, 10], [2, 20, 200]],
+                "NB.c": [[1, 10, 100], [2, 20]],
+            },
+            container_ndim={"NB.b": 2, "NB.c": 2},
+        )
+
+
+def _inner_and_own(b, d):
+    st1 = State(name="NA", splitter="a")
+    st1.prepare_states(inputs={"NA.a": [3, 5]})
+    st2 = State(name="NB", splitter=("b", "d"), other_states={"NA": (st1, "b")})
+    st2.prepare_states(
+        inputs={"NA.a": [3, 5], "NB.b": b, "NB.d": d},
+        container_ndim={"NB.b": 2, "NB.d": 2},
+    )
+    return [(s["NA.a"], s["NB.b"], s["NB.d"]) for s in st2.states_val]
+
+
+def test_state_connect_innerspl_zip_own_rectangular():
+    """an inner input zipped with an own field of the same nested shape"""
+    assert _inner_and_own([[1, 10], [2, 20]], [[100, 200], [300, 400]]) == [
+        (3, 1, 100),
+        (3, 10, 200),
+        (5, 2, 300),
+        (5, 20, 400),
+    ]
+
+
+def test_state_connect_innerspl_ragged_zip_own():
+    """a ragged inner input zipped with an own field of the same item counts"""
+    assert _inner_and_own([[1, 10], [2, 20, 200]], [[100, 200], [3, 4, 5]]) == [
+        (3, 1, 100),
+        (3, 10, 200),
+        (5, 2, 3),
+        (5, 20, 4),
+        (5, 200, 5),
+    ]
+
+
+@pytest.mark.parametrize(
+    "b, d",
+    [
+        ([[1, 10], [2, 20, 200]], [[100, 200, 300], [4, 5]]),
+        ([[1, 10], [2, 20, 200]], [[100, 200], [4, 5]]),
+        ([[1, 10], [2, 20]], [[100, 200], [3, 4, 5]]),
+    ],
+)
+def test_state_connect_innerspl_zip_own_unequal_raises(b, d):
+    """an inner input zipped with an own field whose item counts differ"""
+    with pytest.raises(ValueError, match="do not have same shape"):
+        _inner_and_own(b, d)
+
+
+def test_state_own_ragged_split():
+    """an own field whose elements have different lengths: every item is a state"""
+    st = State(name="NB", splitter="d")
+    st.prepare_states(inputs={"NB.d": [[1, 2], [3, 4, 5]]}, container_ndim={"NB.d": 2})
+    assert [s["NB.d"] for s in st.states_val] == [1, 2, 3, 4, 5]
+
+
+def test_state_zip_ragged_equal_total_raises():
+    """two ragged fields with the same total but different counts per element"""
+    st = State(name="NB", splitter=("x", "y"))
+    with pytest.raises(ValueError, match="do not have same shape"):
+        st.prepare_states(
+            inputs={"NB.x": [[1, 2], []], "NB.y": [[], [7, 8]]},
+            container_ndim={"NB.x": 2, "NB.y": 2},
+        )
