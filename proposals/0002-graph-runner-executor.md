@@ -1283,31 +1283,41 @@ submitter's resident set. A worker rebuilds a job it receives as JSON with `work
 
 ## Amendment (2026-12-09, rev. 9): lazy fields inside list, tuple and dict inputs
 
-**Nested reads (§2.3(c), §3.1).** A lazy field inside the list, tuple or dict value of a node input,
-at any depth of lists, tuples and dict values, is a read like a direct lazy input. Before, the graph
-formed edges only from direct `LazyOutField` values and the runner resolved only direct lazy
-fields, so `Join(vs=[b.out, a.out])` could run before `b` and received the lazy field objects.
-- `Node.nested_reads` lists them per input, each with its leaf position in the value's depth-first
-  order. The workflow graph adds an edge from each upstream node.
-- `NodeExecution` waits on each upstream node, reads its whole value, and rebuilds the container
-  with its type and order kept. The task, its value and its checksum equal the literal form.
-- `TypeParser` checks a nested lazy field's type against the type of its position in the
-  container. `upstream(job)` lists the upstream jobs a nested read was resolved from, with index
-  None. `Task._check_resolved` and `workflow_nodes` see nested lazy fields.
+**Entries (§2.3(c), §3.1).** A lazy field inside the list, tuple or dict value of a node input, at
+any depth of lists, tuples and dict values, is a read like a direct lazy input, named in the node's
+state by its entry key `<field>[<leaf position>]` (`Node.entries`). Before, the graph formed edges
+only from direct `LazyOutField` values and the runner resolved only direct lazy fields, so
+`Join(vs=[b.out, a.out])` could run before `b` and received the lazy field objects.
+- The workflow graph adds an edge from each entry's node, and each element waits on the upstream
+  elements its entries read.
+- Element `k` reads each entry at its state index and rebuilds the container with its types and
+  order kept. Its task, value and checksum equal the literal form, `Join(vs=[b[k], a[k]])`.
+- `TypeParser` checks each entry against the type of its position. `upstream(job)` lists an
+  entry's upstream jobs under its field. `Task._check_resolved` and `workflow_nodes` see entries.
 
-**State.** A nested read adds no state to its node. It may read a node with no state or one
-combined over every axis, whose whole value it reads, as a direct input of a node that inherits no
-state from that upstream does. A nested read of a node whose output is still split (split, partly
-combined, or with state inherited from upstream) is refused. The node's own splitter is unaffected:
-each element reads the whole container.
+**State.** Each distinct split node an entry reads adds its upstream state term, as a direct read
+does. The terms join as one scalar group, of every split node the node reads, directly or in a
+value, and never as an outer product: a container's entries have no field names, so no splitter
+could undo one. Elements pair by state key under the keyed zip (§2.2, revision 8), and tied axes
+form one compound axis. An unsplit or fully combined upstream is read whole by every element. The
+explicit `.split(("_b", "_a"))` means the same. The node's own splitter composes with the group as
+it does with direct reads, and a `.combine` over the shared axis works as it does for them. Two
+siblings of one split therefore give one element per record, where two direct reads multiply.
 
 **Refusals.** `LazyContainerError` (a `TypeError`) is raised when the node is added or the input is
 set, for a lazy field inside another list, tuple, deque or mapping type (subclasses such as
-`namedtuple`, `OrderedDict` and `StateArray` included), inside the value of a split field, or
-reading a split node as above. Sets and dict keys cannot hold a lazy field, which is unhashable.
-Objects of other types are not searched.
+`namedtuple`, `OrderedDict` and `StateArray` included) and for one inside the values of a split
+field. Sets and dict keys cannot hold a lazy field, which is unhashable. Objects of other types are
+not searched. A node whose entries read upstream nodes with no carrier (none holds every axis of
+the others) records a `PydraStateError` resolution entry and has no job, as G-23 does. So does a
+static node whose entries read one upstream at a projection of another's elements (one holds fewer
+axes): only a partial node reads at a projection. A node reading two nodes downstream of an inner
+split fails in `State` at construction, for direct reads and entries alike.
 
-**Absent (§2.3(a)).** An `Absent` read into a container follows the field's `absent=` mode:
-`"propagate"` propagates it as a whole-value `Absent`, `"accept"` keeps it, `"fill"` replaces it by
-the fill value and `"drop"` removes it from its container. An accepted, filled or dropped leaf is
-recorded at its leaf position. A gated-off node reads no container.
+**Absent and errors (§2.3(a)).** One path settles every value read under its field's `absent=`
+mode. An entry is an element of the field's value: a wholly absent entry is propagated, accepted,
+filled, or dropped from its container, and the absent elements of a combined entry follow the mode
+element-wise, as a combined direct read's do. An `Absent` or an error stays in its own element: an
+errored upstream element makes only the matching element unrunnable. An accepted, filled or dropped
+element is recorded at its position in the field's value with each combined entry counted as its
+elements. A gated-off node reads no entry.
