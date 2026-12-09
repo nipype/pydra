@@ -1311,8 +1311,7 @@ field. Sets and dict keys cannot hold a lazy field, which is unhashable. Objects
 not searched. A node whose entries read upstream nodes with no carrier (none holds every axis of
 the others) records a `PydraStateError` resolution entry and has no job, as G-23 does. So does a
 static node whose entries read one upstream at a projection of another's elements (one holds fewer
-axes): only a partial node reads at a projection. A node reading two nodes downstream of an inner
-split fails in `State` at construction, for direct reads and entries alike.
+axes): only a partial node reads at a projection.
 
 **Absent and errors (§2.3(a)).** One path settles every value read under its field's `absent=`
 mode. An entry is an element of the field's value: a wholly absent entry is propagated, accepted,
@@ -1321,3 +1320,56 @@ element-wise, as a combined direct read's do. An `Absent` or an error stays in i
 errored upstream element makes only the matching element unrunnable. An accepted, filled or dropped
 element is recorded at its position in the field's value with each combined entry counted as its
 elements. A gated-off node reads no entry.
+
+## Amendment (2026-12-09, rev. 10): a combiner groups a split field
+
+**Fan-out and gather (§2.1).** A combiner removes the axis of a split field, or, with
+`combine(field, by={field: positions})`, replaces it by a coarser axis whose elements are groups:
+`positions[i]` is the group of element `i`, integers in which every value `0..n-1` occurs. The axis
+of the field, with every field tied to it, is replaced at its place in the splitter; other combined
+fields are removed as before. The node's own elements, their order, `state_index`, `state_key` and
+checksums are unchanged: grouping changes only what readers see. A group lists its members in state
+order (ascending state index on a static node, ascending element key on a partial node). The caller
+chooses the group order; pydra sorts nothing and compares no key values. A key of `by` is spelled as
+a combiner name is: an own field, an upstream field (`"rec.row"`), or a group axis, to group groups.
+
+**Axes (§2.2, the amendment of 2026-12-09).** A group axis is a third kind of axis, beside a split
+field and `<source>.<field>[]`. It is named `group_axis(field, positions)`,
+`"<field>@<digest of positions>"`, so two nodes that group one field by equal positions hold the
+same axis, whoever wrote them, and unequal positions give different axes. `State.groupings` maps
+each group axis a node or an upstream state holds to its `Grouping`; an axis's lineage is the chain
+from a group axis to the field it groups, through that map. To every reader a group axis is an
+ordinary split field: it can be read per group, combined, grouped again, or split below.
+
+**Keyed zips (§2.2).** Operands on one grouping hold one axis and pair by key. A scalar splitter
+whose operands hold different axes of one lineage (a group axis and the field it groups, or two
+groupings of one field) has no positional pairing and is refused (`PydraStateError`, a resolution
+entry of the node with no job), on the static and the partial path: when the counts match, as with
+one record per group, a positional zip would pair a group with the wrong record. A node that reads
+its group's value per record (projection through the positions) is not built. A static and a
+partial node that hold equal axes pair whichever is written first: the partial one is the carrier.
+
+**E2 as implemented (§2.2).** A grouped combiner on a partial node keeps the group path (the grouped
+path with the field replaced by its group axis) among its group paths. Every coordinate map of the
+node that fixes a grouped path also fixes its group path, so blocks, failed blocks and absent
+sub-states carry their group. A group closes when its members' sources can produce no more members,
+so its reader runs as soon as that group's records have finished. A failed block that fixes a
+grouped path fails its group, whose reader reports it. Shape (6) is unchanged. `by` on an inner
+field of the node, or on an axis an upstream node splits from an upstream output, and positions
+whose length differs from the axis's element count, are node errors (`PydraStateError`).
+
+**Absent (§2.3(a)).** A grouped group covers its members' elements, and the existing rule applies:
+a group whose every member sub-state gave an `Absent` reads as that `Absent`, a mixed group holds
+its present members, and an absent member element is an item of the group under the reader's
+`absent=` mode. A failed or unrunnable member makes only its group's reader unrunnable.
+
+**`upstream(job)` (§3.1).** A read of a group lists its members in state order.
+
+**Compatibility (§4.1).** Without `by` nothing changes. The task hash includes `_group_by` only
+when it is set, so the checksum of every task and workflow that does not write `by` is unchanged;
+a workflow that writes it has a new checksum, and different positions give different checksums.
+Job checksums do not include it.
+
+**Delivery (§4.3).** G-29, after E2: A, `combine(..., by=)` on the static `State`, the task hash,
+the lineage rule, one `State` constructor for a node and a top-level task, and a node error for
+`by` on a partial node; B, the grouped combiner on a partial node.
