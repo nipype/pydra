@@ -78,7 +78,8 @@ Anything new is opt-in until maintainers decide otherwise.
 - **Two steps:**
   1. Enable the per-index path where the downstream splitter does not re-split an already split
      state.
-  2. The partial-`State` refactor that the FIXME names.
+  2. The partial-`State` refactor that the FIXME names. RFC 0002 §2.2 and its amendment of
+     2026-12-09 record what it does, including pairing elements by state key.
 - **Risk:** high. The tests need the full splitter/combiner matrix (outer, scalar, nested, combine
   after partial failure) and `debug` parity.
 

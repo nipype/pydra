@@ -150,7 +150,9 @@ that is not a failure. This section answers from the code which of these pydra h
   split beside a non-split input from the same source, or from a stateful upstream not reached
   through an upstream-state term; (6) a combiner name that matches no path, or more than one. A
   barrier node that would mispair ragged or combined inner inputs records a node-level resolution
-  error instead of a wrong result.
+  error instead of a wrong result. The amendment of 2026-12-09 narrows shapes (1), (2) and (5): a
+  scalar splitter over upstream states that share axes, or that pairs them with one inner field,
+  pairs elements by state key.
 - **Wrong today, corrected by E2 (pydra #945).** Five cases give wrong results or raise now, and are
   the only ones whose outputs and checksums change: a ragged inner split (`n=[1,3]` gives
   `[11, 31]`, not `[11, 31, 32, 33]`); a per-element empty split, which raises `IndexError`; a split
@@ -470,6 +472,8 @@ class GraphRunner:
     @property
     def entries(self) -> list[JobErrorEntry]: ...
     @property
+    def all_entries(self) -> list[JobErrorEntry]: ...   # every frame's, in the order of failure
+    @property
     def not_run(self) -> list[tuple[Job, NotRun]]: ...
     @property
     def failed(self) -> bool: ...             # any Failed or errored Result so far
@@ -495,7 +499,8 @@ task with lazy inputs, resources, no state index) and `PlanNode.provisional` is 
 on a real job raises, as the run would; on a stand-in the worker is None. `PlanNode.expected_hits` is 0
 under a rerun, as `ready()` skips the store then. The router is called once per node, so a stateful
 router sees these calls. Cost: one checksum per formable element, and one `expected_hits(jobs)` call
-(`PickleStore`: a single listing of its record directory) or one existence check per element.
+(`PickleStore`: a single listing of its record directory) or one existence check per element;
+under a `PortableStore`, what `expected_hits` counts and costs is the amendment of 2026-12-09's.
 Elements that would complete absent (§2.3(a)) are counted in `PlanNode.absent`, and elements a gate
 switches off in `PlanNode.gated`, read from the predicate's result (§2.3(b)); neither is routed,
 placed or looked up. A node that would be absent as a whole is listed with `state="absent"` and no
@@ -517,12 +522,14 @@ class LoopClosed:
     loop: str                     # the loop job's path, element index or key included
     rounds: int                   # as the loop's `rounds` output
     stopped: Literal["until", "max-rounds", "cycle", "absent", "error"]
+    path: ElementPath = ()        # the loop's job last; () for the runner's own task
 
 @attrs.frozen
 class AbsentNode:
     node: str                     # the node's workflow path and name
     absent: Absent                # what every read of it receives
     inherits: str | None          # the node whose absence its state inherits; None at the origin
+    path: ElementPath = ()        # the workflow jobs that hold the node, outermost first
 
 @attrs.frozen
 class Settled:
@@ -537,6 +544,7 @@ class Unrunnable:
     key: tuple | None             # the element's state_key on a partial node (§2.2, E2)
     block: tuple | None           # a block that failed before expanding (index and key None)
     upstream: list[str]           # the upstream nodes whose failed or unrunnable elements it reads
+    path: ElementPath = ()        # the workflow jobs that hold the node, outermost first
     # the whole node <=> index, key and block are all None
 
 Outcome = Result | Failed | NotRun           # Result.committed: Committed | None (RFC 0003 §7.2)
@@ -1034,7 +1042,7 @@ additions behind them.
 | R6 | flattening: one runner per call; the runner leases, checks, expands and commits workflow jobs; `Lease.try_take` and `Round.retry_after`; array key gains the workflow path; the workflow-job steps take their `PortableStore` form when RFC 0003 P4 and P5 are in | R4, R5 | named changes (§4.1); tests updated for them |
 | R7 | driver model: `Round.settled`, `Round.unrunnable`, `NotRun`/`RunIncomplete`, `upstream()`, `lookup_before_dispatch`, `read_succeeded` in the protocol; `job.attempt` on handed-out jobs, and `find(job)` with `job.verify` when the store has `find` | R4 | opt-in |
 | R8 | `plan()` (subsumes J2) | R6, F2, B2 | opt-in |
-| E2 | partial `State` (0001 §3.1 step 2): per-element release of nested fan-out, `state_key`, the `"expansion"` phase and `Unrunnable.key`/`block`, including an `Absent` splitter input per element | R1 | 0001's; barrier kept for the six shapes of §2.2; corrects the ragged, empty, combined-source, mixed-scalar and static-combine cases (#945), whose checksums change; the `test_readiness` resplit and bad-input tests change expectations to keys |
+| E2 | partial `State` (0001 §3.1 step 2): per-element release of nested fan-out, `state_key`, the `"expansion"` phase and `Unrunnable.key`/`block`, including an `Absent` splitter input per element | R1 | 0001's; barrier kept for the six shapes of §2.2, narrowed by the amendment of 2026-12-09; corrects the ragged, empty, combined-source, mixed-scalar and static-combine cases (#945), whose checksums change; the `test_readiness` resplit and bad-input tests change expectations to keys |
 | R10a | `Absent`: hashing, `absent=` with its defaults, propagation at release, coercion, `WorkflowOutputs`, the absence suffix for supplied checksums and unhashed fields; whole-node absence for a splitter input; after E2, per-element absence of a splitter input (no elements in that element's sub-state, an absent group read as the `Absent`, downstream partial combines form the absent group, a barrier path reads an empty sub-state and raises `AbsentGroupError` where a combine would keep an absent group). A single value that is an `Absent` propagates under `"drop"` (it has no elements to drop); a combined read of a wholly absent node is that `Absent`, so `"drop"` gives an empty list. A whole-value `Absent` has element index -1 in its triple | R6, E2 | opt-in |
 | R10b | `when=`/`unless=`: node inputs, upstream states, lazy reads and edges; the precedence rule, with the gate read before data inputs are resolved; `Settled(how="gated")`, the gated-job identity and `PlanNode.gated`; a `bool` or an `Any`-typed lazy gate checked when read; `select(n)` (`pydra.compose.select`, a callable module, as `pydra.compose` is a namespace package; `from pydra.compose.select import select` also works) | R10a | opt-in |
 | R11 | `workflow.loop` as a runtime while-loop: a `LoopTask` whose frame the runner grows one round at a time; `carry=`, `index=`, optional `max_rounds`; outputs `rounds`, `converged`, `stopped`; the cycle stop; a two-round memory window; `Round.loops`, `PlanNode.rounds`/`max_rounds` and state `"looping"`; `GraphRunner.done` waits for an open loop on an unowned root | R6, R10b, E2 | opt-in |
@@ -1109,6 +1117,10 @@ call. 64 keeps a store replay of a loop to a few driver round trips while every 
 control back to the driver within a bounded amount of work; a site with very cheap rounds may raise
 it, one whose driver must stay responsive may lower it.
 
+**Records of absent nodes and closed loops.** `AbsentNode` and `LoopClosed` (§3.1) carry
+`path`, the workflow jobs that hold the node or the loop as an `ElementPath` (amendment of
+2026-12-09).
+
 
 ## Amendment (2026-11-25): bounded work per call, recorded errors, declared capabilities
 
@@ -1151,3 +1163,109 @@ hooks=)` and the drivers' `audit=` are gone: each job takes them from its node a
 **Recorded errors.** A worker records the exception pickled on its own beside the traceback; a
 reader that cannot unpickle it (its class is not importable there) gets a `RecordedError` naming
 the type, and the rest of the record is still read.
+
+## Amendment (2026-12-09): pairing by state key, element paths, lookups of named outputs and the planned hits
+
+**Axes (§2.2).** An axis is what a final path of a node's state indexes: the upstream output an
+inner input splits, named `<source>.<field>[]`, or a split field. The paths that a node ties with
+`.` form one axis: those of its own splitter's zips and those of each upstream node it reaches,
+static zips included. A node that zips two lists therefore holds them as one axis, and a node that
+multiplies them holds two.
+
+**Keyed zips (§2.2, §4.3 E2).** A scalar splitter whose operands are all upstream-state terms, none
+of them a source of the node's inner inputs, is a keyed zip when one operand, the carrier, holds
+every axis of the others, and no operand that holds the carrier's axes holds them in another order.
+The splitter is rewritten to the carrier. The node has the carrier's elements, and each other
+operand is aligned: each element reads it at the projection of the element's key onto its axes,
+which is the same element, its record's element, or its group. A static aligned upstream is looked
+up in an index built once per node. An aligned upstream is not a source of blocks, and a non-split
+input read from it is not shape (5). A node that reads an aligned upstream whose axes it does not
+hold exactly once records a `PydraStateError` resolution entry and has no job. A scalar splitter
+with no carrier keeps the classification and the error it had before: an operand that holds an axis
+twice, an operand that holds an axis the carrier does not, two operands that hold the same axes in
+other orders, and an operand that ties two axes against one that multiplies them, in either order.
+So shapes (1), (2) and (5) are narrowed to what has no carrier.
+
+- A failed or unrunnable aligned element makes only the elements that read it unrunnable. An
+  absent aligned element reaches the element that reads it under that reader's `absent=` mode
+  (§2.3(a)). The runner's failure rule is unchanged: an aligned key exists only on axes the carrier
+  holds, and the carrier depends on the same sources.
+- A combiner that names a field of an aligned upstream matches no path of the node, so the node
+  stays a barrier (shape 6), with the output it had before.
+- Shape (2) on rectangular data (`("_B1", "_B2")` over two element nodes of one split) is now
+  partial. Its elements, their order, values, checksums and `state_index` are unchanged; its jobs
+  carry `state_key`, are released per element, and are labelled by key. No splitter still
+  multiplies, including over two sibling nodes of one split.
+
+**Pairing upstream states with one field (§2.2, 0001 §3.1 step 2).** A scalar splitter of
+upstream-state terms and exactly one field of the node, `("_U", "x")` or `("_U", "_V", "x")`, was
+refused at construction. `State` now rewrites it to the field and records the upstream nodes in
+`State.aligned`. The field is the carrier and the upstream nodes are aligned, as in a keyed zip, so
+each item of an inner split reads its record's element, the same item of another node, or another
+output of the field's own source. A tuple of upstream states with more than one field, or with a
+nested group, raises `PydraStateError`. A node with `State.aligned` is never a barrier, which would
+drop the pairing. It records a `PydraStateError` resolution entry, with no job, when the field does
+not split an upstream output, when the field's items do not hold the axes of an aligned upstream,
+when an operand ties axes the field holds apart, and for any shape that would otherwise be a barrier.
+
+**Inner splits count each upstream element's items (pydra#1140).** The legacy `State` paired an
+inner input's items with their upstream elements as if every element held `shape[-1]` items. It
+now counts the items of each upstream element, flattened to the input's container dimension. These
+results change on every path that uses the legacy `State`, the barrier among them:
+- on ragged values, the items that were dropped now run;
+- with `container_ndim` above 1, the items of every upstream element after the first, which were
+  dropped even on rectangular values, now run; barrier shape (3)'s output now holds every item;
+- an upstream element that is not a list pairs with its own element, where it was paired with
+  element 0;
+- a zip of two inner inputs whose counts per upstream element differ raises `ValueError` ("do not
+  have same shape"), where it returned a truncated zip.
+
+An inner split over an upstream with a partial combiner is unchanged; it still pairs counts by the
+upstream's index list before the combine.
+
+**`upstream(job)` (§3.1).** An aligned input lists the upstream element it read at the
+element's projected key, with its state index or key, or each element of the group it read.
+
+**Element paths (§3.1, §3.5).** `ElementPath = tuple[tuple[str, int | tuple | None], ...]` names
+the workflow jobs that hold a job or a node, outermost first, each as `(name, element)`: its
+`state_key` on a partial node, else its `state_index`, None when it is not split.
+- `Job.workflow_elements` is set beside `workflow_path`.
+- `JobErrorEntry`, `Unrunnable`, `AbsentNode` and `LoopClosed` carry `path: ElementPath = ()`.
+  `LoopClosed.path` names the loop's own job last, and is `()` for the runner's own task.
+- `PlanNode.element_path`: for a `looping`, `waiting` or `deferred` workflow job's own entry, that
+  job is last. `PlanNode.path` stays the string.
+- `JobErrorEntry.reported` is true only for an entry `complete()` records from the driver's
+  `Failed` or errored `Result`.
+- `GraphRunner.all_entries` gives the entries of every frame, the root's and each nested workflow
+  job's, in the order of failure. `entries` stays the root frame's.
+- A nested workflow job that fails because its own nodes errored is recorded with phase `"nodes"`,
+  where it was `"run"`. Each node's error has an entry of its own.
+
+The string fields stay. What changes for a reader: a filter on `phase == "run"` no longer sees
+those entries; `Unrunnable`, `AbsentNode` and `LoopClosed` compare equal only with the same `path`;
+a `JobErrorEntry` unpickled from an earlier version (inside `RunIncomplete` or `WorkflowError`) has
+neither `path` nor `reported`.
+
+**Lookups of named outputs (§3.1).** `find_before_dispatch(store, job, lookup, outputs=None)` passes
+`outputs` to `find`, so a hit holds those outputs alone (RFC 0003 §7.1 and its amendment of
+2026-12-09). The runner's own store check reads whole; the keyword is for a caller that settles
+jobs by reference.
+
+**`PlanNode.expected_hits` (§3.1, RFC 0005 §7.4).** `plan()` counts what `ready()` would settle.
+Without `lookup_before_dispatch` only the jobs whose own address is `present` (one `lstat` each) are
+given to the store's `expected_hits`; with it, every formable job is. A `PortableStore` counts the
+jobs its `verdict` answers `SERVE` for (RFC 0003 §7.1): an entry of another context or of a
+read-only root counts only under `lookup_before_dispatch`, and an entry the hook verifies, refuses
+or replaces never counts. A corrupt entry judged `SERVE` counts, since `verdict` reads only
+`context.json`. The cost for a job that reaches `verdict` is one listing of its checksum directory
+and one `context.json` read per candidate. An error of the reuse hook, or `StoreUnavailable` from
+the store's own root, propagates out of `plan()`; `ready()` logs the same error and dispatches the
+job. `PickleStore` is unchanged.
+
+**Moving a job (§3.5).** `Job.on(submitter, *, task=None, name=None, resources=None)` is the same
+job under another submitter and its store: its record, checksum, absence triples, element,
+`workflow_path`, `workflow_elements`, environment and resolved reference are carried and never
+rebuilt or resolved again, and its lookup context is the new store's. A `task` that gives another
+record is refused (`ValueError`). It is for the coordinator side: the job takes the given
+submitter's resident set. A worker rebuilds a job it receives as JSON with `worker_job` (RFC 0005
+§5.2).
