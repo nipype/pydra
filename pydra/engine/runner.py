@@ -24,8 +24,8 @@ from pydra.engine.progress import (
     changes,
     tracked,
 )
-from pydra.utils.general import attrs_values
-from pydra.engine.lazy import LazyField, LazyOutField
+from pydra.engine.lazy import DROP, LazyField, LazyOutField, substitute_lazy
+from pydra.engine.state import entry_key
 from pathlib import Path
 from pydra.engine.job import ElementPath, Job
 from pydra.engine.resident import UnregisteredProvider
@@ -150,6 +150,60 @@ class Logged(dict):
             self.log.append(key)
         except AttributeError:  # being unpickled or copied: items come before state
             self.log = [key]
+
+
+def _settle(
+    value: ty.Any, combined: bool, mode: str, fill: ty.Any, slot: int
+) -> tuple[ty.Any, list[tuple[int, str]], tuple[int, int, Absent] | None]:
+    """Apply an input field's ``absent`` mode to a value it read (RFC 0002 section 2.3(a))
+
+    Parameters
+    ----------
+    value : Any
+        The value read
+    combined : bool
+        Whether it is a combined read, a list of upstream elements
+    mode, fill : str, Any
+        The field's ``absent`` mode and fill value
+    slot : int
+        ``WHOLE`` for the field's own value, else the value's element index in the
+        field's value (a lazy field inside it), where an absent value is dropped or filled
+
+    Returns
+    -------
+    value : Any
+        The value under the mode, ``DROP`` if it is dropped from the field's value
+    found : list[tuple[int, str]]
+        The element index and cause of each ``Absent`` accepted, dropped or filled
+    propagated : tuple[int, int, Absent] or None
+        The element index, the index in the value read and the ``Absent`` that
+        propagates, None if none does
+    """
+    if isinstance(value, Absent):
+        found = [(slot, value.cause)]
+        if mode == "accept":
+            return value, found, None
+        if mode == "fill":
+            return fill, found, None
+        if mode == "drop" and combined:  # a combined read of a wholly absent node
+            return [], found, None
+        if mode == "drop" and slot != WHOLE:
+            return DROP, found, None
+        return value, [], (slot, WHOLE, value)  # a whole value has no elements to drop
+    if not combined or not isinstance(value, (list, StateArray)):
+        return value, [], None
+    where = [i for i, v in enumerate(value) if isinstance(v, Absent)]
+    if not where:
+        return value, [], None
+    base = 0 if slot == WHOLE else slot
+    if mode == "propagate":
+        return value, [], (base + where[0], where[0], value[where[0]])
+    found = [(base + i, value[i].cause) for i in where]
+    if mode == "drop":
+        value = type(value)(v for v in value if not isinstance(v, Absent))
+    elif mode == "fill":
+        value = type(value)(fill if isinstance(v, Absent) else v for v in value)
+    return value, found, None
 
 
 class NodeExecution(ty.Generic[TaskType]):
@@ -749,7 +803,9 @@ class NodeExecution(ty.Generic[TaskType]):
 
     def _lazy_reads(self, index: ty.Any) -> ty.Iterator[tuple[str, LazyField, ty.Any]]:
         """The lazy inputs of one element that are read from upstream (i.e. are not
-        state values), with the state index each is read at, followed by the node's gates
+        state values), then each lazy field inside an input's value by its entry key
+        (:attr:`Node.entries`), with the state index each is read at, followed by the
+        node's gates
         (``"_when"``, ``"_unless"``), which the element waits for as it does for its inputs
 
         Parameters
@@ -764,8 +820,7 @@ class NodeExecution(ty.Generic[TaskType]):
         else:
             vals = self.state.states_val[index] if index is not None else {}
             inputs_ind = self.state.inputs_ind[index] if index is not None else {}
-        reads = list(attrs_values(self.node._task).items())
-        for name, value in reads + list(self.node.gates.items()):
+        for name, value in self.node.lazy_inputs + list(self.node.gates.items()):
             state_key = f"{self.name}.{name}"
             if isinstance(value, LazyField) and state_key not in vals:
                 yield name, value, inputs_ind.get(state_key)
@@ -852,7 +907,8 @@ class NodeExecution(ty.Generic[TaskType]):
             # the task keeps its static inputs and its static split values; its data
             # inputs and the split values taken from an upstream output, which are never
             # read, hold the Absent it completes with
-            values = dict.fromkeys(data, absent)
+            fields = [n for n in data if n not in self.node.entries]
+            values = dict.fromkeys([*fields, *self.node.nested_reads], absent)
             if index is not None:
                 if self.is_partial:
                     vals = self._partial.vals[index]
@@ -870,8 +926,7 @@ class NodeExecution(ty.Generic[TaskType]):
                 (name, WHOLE, cause),
             )
             return task, (absent, identity, how), []
-        resolved = {}
-        combined = set()
+        resolved, got, combined = {}, {}, set()
         with resolving():
             if index is not None:
                 if self.is_partial:
@@ -883,59 +938,61 @@ class NodeExecution(ty.Generic[TaskType]):
                         resolved[name] = vals[state_key]
             for name in data:
                 value, state_index = reads[name]
-                resolved[name] = value._get_value(
+                got[name] = value._get_value(
                     workflow=self.workflow, graph=self.graph, state_index=state_index
                 )
                 if self._reads_combined(value, state_index):
                     combined.add(name)
-            task = attrs.evolve(self.node._task, **resolved)
-        propagated = None
-        # step 2, propagation of Absent inputs
-        accepted, replaced = [], {}
-        modes = {}
-        for field in get_fields(task):
-            value = getattr(task, field.name)
-            mode = modes[field.name] = field.absent or "propagate"
-            if isinstance(value, Absent):
-                if mode == "drop" and field.name in combined:
-                    # a combined read of a wholly absent node: nothing is left
-                    accepted.append((field.name, WHOLE, value.cause))
-                    replaced[field.name] = []
-                    continue
-                if mode == "fill":
-                    accepted.append((field.name, WHOLE, value.cause))
-                    replaced[field.name] = field.fill
-                    continue
-                if mode != "accept":  # a single value has no elements to drop
-                    propagated = (field.name, WHOLE, value)
-                    break
-                accepted.append((field.name, WHOLE, value.cause))
-            elif field.name in combined and isinstance(value, (list, StateArray)):
-                where = [i for i, v in enumerate(value) if isinstance(v, Absent)]
-                if not where:
-                    continue
-                if mode == "propagate":
-                    propagated = (field.name, where[0], value[where[0]])
-                    break
-                accepted.extend((field.name, i, value[i].cause) for i in where)
-                if mode == "drop":
-                    replaced[field.name] = type(value)(
-                        v for v in value if not isinstance(v, Absent)
+        # step 2, propagation of Absent inputs: each value read is settled under its
+        # field's mode, a lazy field inside an input's value as an element of that value
+        accepted, propagated, modes = [], None, {}
+        for field in get_fields(self.node._task):
+            name = field.name
+            mode = modes[name] = field.absent or "propagate"
+            if name in self.node.nested_reads:
+                settled, offset = [], 0
+                for position, _ in self.node.nested_reads[name]:
+                    key = entry_key(name, position)
+                    value, found, propagated = _settle(
+                        got[key], key in combined, mode, field.fill, position + offset
                     )
-                elif mode == "fill":
-                    replaced[field.name] = type(value)(
-                        field.fill if isinstance(v, Absent) else v for v in value
-                    )
+                    if propagated is not None:
+                        propagated = (name, key, *propagated)
+                        break
+                    if key in combined and isinstance(got[key], (list, StateArray)):
+                        offset += len(got[key]) - 1
+                    accepted += [(name, i, cause) for i, cause in found]
+                    settled.append(value)
+                if propagated is not None:
+                    break
+                leaves = iter(settled)
+                resolved[name] = substitute_lazy(
+                    self.node._task[name], lambda _: next(leaves)
+                )
+                continue
+            original = got.get(name, resolved.get(name, self.node._task[name]))
+            value, found, propagated = _settle(
+                original, name in combined, mode, field.fill, WHOLE
+            )
+            if propagated is not None:
+                propagated = (name, name, *propagated)
+                break
+            accepted += [(name, i, cause) for i, cause in found]
+            if name in got or value is not original:
+                resolved[name] = value
         if propagated is not None:
-            name, element, absent = propagated
-            producer = self._producer(reads.get(name), element)
+            name, key, element, read_element, absent = propagated
+            values = {**resolved, **{n: v for n, v in got.items() if n in modes}}
+            values.update(dict.fromkeys(self.node.nested_reads, absent))
+            with resolving():
+                task = attrs.evolve(self.node._task, **{**values, name: absent})
+            producer = self._producer(reads.get(key), read_element)
             identity = absence_identity(
                 task_definition(task), producer, (name, element, absent.cause)
             )
             return task, (absent, identity, "absent"), []
-        if replaced:
-            with resolving():
-                task = attrs.evolve(task, **replaced)
+        with resolving():
+            task = attrs.evolve(self.node._task, **resolved)
         for name, mode in modes.items():
             if mode != "accept" and contains_absent(getattr(task, name)):
                 raise AbsentNotAccepted(
@@ -2642,7 +2699,7 @@ class GraphRunner:
             inputs_ind = node.state.inputs_ind[index] if index is not None else {}
             inner = {}
         found: dict[str, list[tuple[Job, ty.Any]]] = {}
-        for name, value in attrs_values(node.node._task).items():
+        for name, value in node.node.lazy_inputs:
             if not isinstance(value, LazyOutField):
                 continue
             up: NodeExecution = frame.graph.node(value._node.name)
@@ -2654,9 +2711,10 @@ class GraphRunner:
             else:
                 indices = up._read_indices(inputs_ind.get(state_key))
             whole = isinstance(indices, range) or indices is ALL
-            found[name] = [
+            field = node.node.entries[name][0] if name in node.node.entries else name
+            found.setdefault(field, []).extend(
                 (up.job(i), None if whole else i) for i in up._read_elements(indices)
-            ]
+            )
         return found
 
     def plan(self, executors: "ty.Mapping[str, ty.Any] | None" = None) -> "Plan":
