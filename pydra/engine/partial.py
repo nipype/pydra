@@ -34,6 +34,7 @@ from pydra.engine.progress import UNSET, changed
 from pydra.engine.state import (
     Entry,
     PydraStateError,
+    check_scalar_lineage,
     compatible,
     expand_rpn,
     flatten,
@@ -394,6 +395,10 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
     state = ex.state
     if not state:
         return "static", None
+    try:
+        check_scalar_lineage(state)
+    except PydraStateError as error:
+        return "error", error
     graph = ex.graph
     rpn = list(state.splitter_rpn_compact)
     inner = {
@@ -551,6 +556,11 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
                 units.append((prefix + j, [prefix + s for s in srcs]))
     combiner = list(state.combiner or [])
     if combiner:
+        if state.group_by:
+            return "error", PydraStateError(
+                f"Node {ex.name!r} groups {sorted(state.group_by)}, which a node "
+                "expanded per element cannot yet: gather its elements first"
+            )
         keep = {
             u
             for u in spec.linked

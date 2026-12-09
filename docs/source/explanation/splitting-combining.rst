@@ -87,4 +87,25 @@ This will be explained in the next section.
 
 Outer splitters can be analogized to the Python function :func:`itertools.product`.
 
+
+Grouping combiner
+-----------------
+
+A combiner removes the axis of a split field, so that its elements are gathered into
+one list. With ``by`` it replaces the axis by a coarser one whose elements are groups:
+``positions[i]`` is the group of element ``i``, and every group ``0..n-1`` must occur.
+
+.. code-block:: python
+
+   rows = ["a", "b", "c", "d"]
+   task = Title().split(x=rows).combine("x", by={"x": [1, 0, 1, 0]})
+   # out == [["t:b", "t:d"], ["t:a", "t:c"]]
+
+Each group lists its members in element order. Downstream, the groups are elements of
+an ordinary split field named ``pydra.engine.state.group_axis(field, positions)``, so a
+reader of a grouped node runs once per group, as soon as that group's members have
+finished. Two nodes grouping one field by equal positions hold the same axis and pair by
+key in a scalar splitter; a scalar splitter over a group axis and the field it groups is
+refused, as their elements do not correspond.
+
 .. _Map-Reduce: https://en.wikipedia.org/wiki/MapReduce

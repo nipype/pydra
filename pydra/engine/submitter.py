@@ -10,7 +10,6 @@ import re
 from pathlib import Path
 from tempfile import mkdtemp
 from uuid import uuid4
-from copy import deepcopy
 from datetime import datetime
 import logging
 from concurrent.futures import ThreadPoolExecutor
@@ -683,12 +682,7 @@ class Submitter:
             check_identity_marker(self.store.cache_root)
         # If the outer job is split, create an implicit workflow to hold the split nodes
         if task._splitter:
-            state = State(
-                name="outer_split",
-                splitter=deepcopy(task._splitter),
-                combiner=deepcopy(task._combiner),
-                container_ndim=deepcopy(task._container_ndim),
-            )
+            state = State.of_task(task, "outer_split")
 
             def wrap_type(tp):
                 tp = state.nest_output_type(tp)
