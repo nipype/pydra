@@ -274,6 +274,7 @@ class WorkerClass:
     gpu_mem: int | None = None             # bytes per GPU; None: unknown at placement (§3.3)
     cpus: int | None = None
     mem: int | None = None                 # host bytes
+    mem_required: bool = False             # no mem stated: the worker refuses to start
     time: int | None = None                # seconds per worker job
     max_workers: int = 1
     workers_per_device: int = 1            # co-tenancy; the fit divides device memory by it
@@ -431,7 +432,7 @@ class WarmPool:                                   # an RFC 0002 §3.2 Executor
                  store: ResultStore, fit: Fit = DeclaredFit(), calibration: Calibration | None = None,
                  providers: Sequence[Provider] = (), faults: FaultBudgets = FaultBudgets(),
                  classify: Classifier = default_classifier, settings: PoolSettings = PoolSettings(),
-                 codec: JobCodec = PrivatePickle()): ...
+                 codec: JobCodec = PrivatePickle(), by_reference: bool = False): ...
     def bind(self, report: Callable[[Job, Outcome], None]) -> None: ...
     def submit(self, jobs: Sequence[Job]) -> Handle: ...
     def cancel(self, handle: Handle) -> None: ...
@@ -633,7 +634,8 @@ Two levels, both opt-in:
 
 **Decided in implementation.**
 
-- `batched=` code joins the task's key (identity record `task.batched`); `units=` and `batch=` do
+- The `batched=` callable joins the task's key (identity record `task.batched`) in the form the
+  executor takes, `code@1` (RFC 0004, amendment of 2026-12-09); `units=` and `batch=` do
   not. A job of a batched call records `batch` as `{"size", "index", "batched": true,
   "function"}` in its pool facts; a job run alone records `{"size": 1, "index": 0}`.
 - Calls are made within one ticket, of one task class and residency, ordered by units (unknown
@@ -1594,6 +1596,105 @@ of None is still filled from the card, silently.
 **Ready marks are records, not inputs.** The coordinator does not adopt the figures a ready mark
 records (`gpu_mem`, `mem`, the hardware read). Placement judges the declared classes; §3.3's
 `gpu_mem=None` class stays `"unknown"`.
+
+## Amendment (2026-12-09): reports by reference, served settles, JSON job carriage, required memory, faults on results and the batched callable (sections 3.2, 4.1, 4.4, 5.2, 5.4, 5.5, 6, 7.3, 7.4, 8)
+
+**Required memory (§3.2).** `WorkerClass.mem_required: bool = False`. A worker first fills an
+unset `mem` from its share of its allocation (amendment of 2026-12-07). If the class requires `mem`
+and it is still None, `check_hardware` raises `WrongHardware`, and the worker exits at start with
+`EXIT_HARDWARE`, as on a mismatched grant: it writes no ready mark and claims nothing. The flag
+travels in the class record; a record written without it reads as False. A class that requires
+`mem` therefore never holds an allocation whose every load would be refused.
+
+**Reports by reference (§4.1, §5.4).** `WarmPool(..., by_reference=False)`. With `by_reference`,
+the follower reports a `done` job as the `Committed` its commit record names, read from that
+record alone with the store's visibility retry; the entry is not read, and a caller reads the
+result through the store (`Job.result`, `read_committed`, RFC 0003 §7.2). It needs a store that
+records commits (`PortableStore`). The pool writes `PoolSettings.by_reference` from its own
+argument, and refuses settings that set it alone. A worker of such a pool also serves a stored
+result in `Job.run`'s lookup under the lease reading its context alone (`Job.served_outputs = ()`,
+`find(job, outputs=())`, RFC 0003 §7.1). Without `by_reference`, the follower reads every `done`
+job's `Result`, served or not, with the visibility retry.
+
+**Every served settle writes its commit record (§4.4, §5.5).** A worker settles a job `done`
+(served) without running it on five paths: the batched call's lookup before it runs, the crash
+budget, a taker's open jobs, several expired jobs, and a lone expired job. On each, in every pool, the
+job is looked up with `find(job, outputs=())` and the answer taken as `Job.run` takes it; then the entry
+served is recorded as the job's commit (`record_served`) under the attempt being settled, before the
+`done` outcome is written. A lookup that finds nothing takes no attempt, except for a lone expired
+job, whose `takeover` attempt is taken first. An errored stored result is not served on these
+paths: the job is run. An entry of another context is therefore reported as the entry it is, never
+as a failure to find one at the job's own address.
+- The batched call's lookup (§4.4) skips a job to be rerun, and sets the job's verify and replace
+  marks from its answer before the call.
+- A record that cannot be written is an infrastructure fault of the residency (§6): the worker stops
+  the group and requeues the job, uncharged, under a `restart` generation, or holds the residency at
+  its `infrastructure_replacements`. It is never typed a timeout, a move up the ladder or
+  `JobCrashedWorker`. The next attempt serves it with a record.
+- Under `by_reference`, a `done` with no commit record is reported `Failed(CommitRecordMissing)`.
+  It is not read whole instead.
+
+**JSON job carriage (§5.2).** `pydra.workers.pool.codec.job_fields(job)` is what a JSON codec
+carries beside the task, all as JSON: the name, record, checksum, absence triples, lookup context,
+environment (its class as `module:qualname` and its init fields by alias), the reference it
+resolved (for an environment that resolves one), `state_index`, `state_key`, `workflow_path`,
+`workflow_elements`, resources and `rerun`. `worker_job(task, fields, store)` gives the job back on a
+worker copy of a submitter, which uses the process's resident set and the worker's providers. Its
+record, checksum, absence triples, context, environment and resolved reference are the carried
+ones, never rebuilt or resolved again, so a container job runs the image its record names.
+- `worker_job` raises `PayloadMismatch` when the record and the absence triples do not give the
+  carried checksum, or the carried environment class is not an `Environment`, and `TypeError` when
+  `store` is None, so a decoded job never falls back to the default store of the worker's user.
+- It checks the record against the checksum, not the task against the record: a codec that
+  decodes a task other than the one its record describes runs it under the carried address. That
+  is the trust the codec carries, as `PrivatePickle`'s task and record travel together.
+- It makes one submitter for each job it decodes.
+
+**The pool's store, as JSON (§5.2).** A worker attaches each job it decodes to its pool's store,
+which reaches it with no pickle. `WarmPool` describes its store as `{"class", "root", "args"}`:
+- `class` is named from a fixed allow-list (`portable`: `PortableStore`; `pickle`: `PickleStore`),
+  never by module;
+- `root` is the store's absolute root;
+- `args` are its other constructor arguments, each JSON data or a value of an allow-listed attrs
+  type (lease settings, store policy and ages, a trust root, `pydra-identity@1` and `@2`,
+  `pydra-entry@1`), written `{"$value": <name>, "fields": {...}}`.
+
+The description is written in JCS form as a private payload under `<pool>/private` (codec
+`pydra-store@1`) and named in `PoolSettings.store`; the pool's `collect` never removes it, and
+settings that set it are refused. A worker rebuilds the store from it after the ownership walk and
+the sha256 check of §5.2 (`Worker(store=)` overrides it) and passes it to `decode` on every decode
+path. A store with an argument outside the allow-list, such as a reuse hook, has no description
+(`StoreNotDescribable`): a pool whose codec is not `PrivatePickle` refuses it, and under
+`PrivatePickle` the pool names no description and each job keeps the store it was pickled with. An
+unknown class or value type, or a malformed description, is `StoreDescriptionError`.
+
+**Faults (§6).** Two rows are added to the table.
+
+| Fault | Typed by | Effect inside the pool | Outcome to the runner |
+|---|---|---|---|
+| infrastructure: the commit record of a served settle cannot be written | the worker serving the job | requeued on the same class under a `restart` generation, uncharged, and the group stops; counted toward the residency's `infrastructure_replacements` | none, unless the residency is held: then `NotRun(held=True)` |
+| a `done` job with no commit record, under `by_reference` | the follower | none | `Failed(CommitRecordMissing)` |
+
+`CommitRecordMissing` is a defect of the protocol, not of the task. It is reported `Failed`, not
+`NotRun`, so its readers are unrunnable and the run fails rather than being held.
+
+**The fault on an errored result (§6, §7.3).** `Result.fault: FaultRecord | None`. When the pool
+reports a job's own errored `Result` for a content fault, it sets the outcome's fault record on it,
+with or without `by_reference`, so a caller reads the fault's kind, type and reason without parsing
+the error. It is None outside a worker pool, and a result pickled before it existed reads None. A
+fault with no errored result is still `Failed(PoolJobFailed)`, with the record on the exception.
+
+**`plan()` (§7.4).** What `PlanNode.expected_hits` counts for a pool's jobs is the store's (RFC 0002
+§3.1 and RFC 0003 §7.1, amendments of 2026-12-09): under a `PortableStore`, the jobs whose
+`verdict` is `SERVE`, given all jobs under `lookup_before_dispatch` and otherwise only those whose
+own address is `present`. `verdict` reads only `context.json`, so a corrupt entry judged `SERVE` is
+counted, and `ready()` then dispatches its job. An error of the reuse hook propagates out of
+`plan()`.
+
+**The batched callable in the key (§4.4, §8).** The `batched=` callable enters the identity record
+as the executor does: `code@1`, the callable's name and version under a declared `version`, its code
+otherwise (RFC 0004, amendment of 2026-12-09). The checksum of every task that declares `batched=`
+moves once; no other key moves, and no pool fact enters a key.
 
 ## 13. Changes in revisions
 
