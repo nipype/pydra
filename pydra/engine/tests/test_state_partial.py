@@ -2179,18 +2179,314 @@ def test_group_by_on_a_top_level_task(any_worker, tmp_path):
     assert out == [["t:b", "t:d"], ["t:a", "t:c"]]
 
 
+def _per_record_gather(
+    by, inc=Inc, rows_task=L, gather_on_split=False, field="x", reader=None
+):
+    """records -> segments -> a per-record gather -> grouped by ``by`` (None: whole),
+    read by ``reader`` if given"""
+
+    def build(x: list[int]):
+        a = workflow.add(rows_task().split(field, **{field: x}), name="A")
+        if gather_on_split:
+            c = workflow.add(inc().split("x", x=a.out).combine("x"), name="C")
+        else:
+            b = workflow.add(inc().split("x", x=a.out), name="B")
+            c = workflow.add(Ident(x=b.out).combine("B.x"), name="C")
+        combine = {"by": {f"A.{field}": by}} if by is not None else {}
+        g = workflow.add(IdentL(x=c.out).combine(f"A.{field}", **combine), name="G")
+        if reader is None:
+            return g.out
+        return workflow.add(reader(x=g.out), name="J").out
+
+    build.__name__ = "PerRecordGather"
+    return workflow.define(build)
+
+
+def _shown(value) -> str:
+    if isinstance(value, Absent):
+        return f"absent:{value.cause}"
+    if isinstance(value, list):
+        return "[" + ",".join(_shown(v) for v in value) + "]"
+    return str(value)
+
+
+@python.define(inputs={"x": python.arg(type=list[list[int]], absent="accept")})
+def Show(x) -> str:
+    return _shown(x)
+
+
+def _against_oracle(make, x, positions, submitter, tmp_path):
+    """Each group read by ``Show`` equals ``Show`` of the whole-combined node over the
+    records of that group alone"""
+    runner = runner_for(submitter, make(positions, reader=Show)(x=x))
+    drain(runner)
+    assert runner.done and not runner.failed
+    count = max(positions) + 1
+    oracle = []
+    for g in range(count):
+        with Submitter(worker="debug", cache_root=tmp_path / f"oracle{g}") as sub:
+            rows = [x[i] for i, p in enumerate(positions) if p == g]
+            oracle.append(sub(make(None, reader=Show)(x=rows)).outputs.out)
+    assert outputs(runner) == oracle
+    return oracle
+
+
+X4 = [1, 2, 3, 4]  # per record L(x) = [x, 2x, 3x]; Inc each; a record sums to 6x + 3
+
+
+@python.define
+def SumNested(x: list[list[int]]) -> int:
+    return sum(v for vs in x for v in vs)
+
+
+GroupedGather = _per_record_gather(BY)
+GroupedGatherJ = _per_record_gather(BY, reader=SumNested)
+
+
+def test_group_by_on_a_partial_node(submitter):
+    runner = runner_for(submitter, GroupedGatherJ(x=X4))
+    drain(runner)
+    assert runner.done and not runner.failed
+    g = runner.exec_graph["G"]
+    assert g.mode == "partial"
+    assert g._partial.spec.group_paths == [("_C", "_B", "_A", group_axis("A.x", BY))]
+    assert outputs(runner) == [15 + 27, 9 + 21]
+    assert sorted(_ran(runner, "J")) == [(0,), (1,)]
+
+
+def test_partial_group_released_when_its_records_finish(submitter):
+    """record 0 (group 1) is held back: group 0's reader runs meanwhile"""
+    runner = runner_for(submitter, GroupedGatherJ(x=X4))
+    held = drain(runner, keep=lambda j: j.name == "A" and j.state_index == 0)
+    assert _ran(runner, "J") == {(0,): 15 + 27}
+    for job in held:
+        finish(runner, job)
+    drain(runner)
+    assert _ran(runner, "J") == {(0,): 15 + 27, (1,): 9 + 21}
+
+
+@python.define
+def IncFail8(x: int) -> int:
+    if x == 8:
+        raise ValueError("segment 8 failed")
+    return x + 1
+
+
+@pytest.mark.parametrize("failing", ["element", "block"])
+def test_partial_group_failed_element_and_failed_block(failing, submitter):
+    """a segment of record 3, or the whole of record 1, fails: both are in group 0"""
+    if failing == "element":
+        wf = _per_record_gather(BY, inc=IncFail8, reader=SumNested)
+    else:
+        wf = _per_record_gather(BY, rows_task=FailOn2, reader=SumNested)
+    runner = runner_for(submitter, wf(x=X4))
+    assert _unrunnable_of(runner, "J") == [(0,)]
+    assert runner.done and runner.failed and runner.stuck() is None
+    assert _ran(runner, "J") == {(1,): 9 + 21}
+
+
+SOLE = [0, 1, 0, 0]  # record 1, which fails, is group 1's only member
+
+
+def test_static_group_of_one_failed_record_is_unrunnable(submitter):
+    runner = runner_for(submitter, _over(TitleFailB, Join, SOLE)(rows=ROWS))
+    assert _unrunnable_of(runner, "j") == [1]
+    assert runner.done and runner.failed and runner.stuck() is None
+    assert _ran(runner, "j") == {0: "t:a+t:c+t:d"}
+
+
+@pytest.mark.parametrize("gather_on_split", [False, True], ids=["below", "on-split"])
+def test_partial_group_of_one_failed_block_is_unrunnable(gather_on_split, submitter):
+    """record 1's block fails at ``A``: its group, which no other record fills, is
+    reported by its reader"""
+    wf = _per_record_gather(
+        SOLE, rows_task=FailOn2, gather_on_split=gather_on_split, reader=SumNested
+    )
+    runner = runner_for(submitter, wf(x=X4))
+    assert _unrunnable_of(runner, "J") == [(1,)]
+    assert runner.done and runner.failed and runner.stuck() is None
+    assert _ran(runner, "J") == {(0,): 9 + 21 + 27}
+
+
+@python.define
+def LAbsent(x: int) -> list[int]:
+    if x in (1, 3, 4):
+        return Absent(cause=f"no-{x}", source="LAbsent")
+    return [x, 2 * x, 3 * x]
+
+
+def _flat_gather(by, reader):
+    """records -> each group's segments, gathered flat in the grouped node itself"""
+
+    def build(x: list[int]):
+        a = workflow.add(LAbsent().split("x", x=x), name="A")
+        combine = {"by": {"A.x": by}} if by is not None else {}
+        g = workflow.add(
+            Inc().split("x", x=a.out).combine(["x", "A.x"], **combine), name="G"
+        )
+        return workflow.add(reader(x=g.out), name="J").out
+
+    build.__name__ = "FlatGather"
+    return workflow.define(build)
+
+
+@python.define(inputs={"x": python.arg(type=list[int], absent="accept")})
+def ShowFlat(x) -> str:
+    return _shown(x)
+
+
+def test_partial_group_absent_members(submitter, tmp_path):
+    """group 1 (records 1 and 3) is wholly absent, group 0 (2 and 4) mixed. Absent
+    member elements are items of their group, as in the whole-combined read of the
+    group's records alone"""
+
+    def make(by, reader):
+        return _per_record_gather(by, rows_task=LAbsent, reader=reader)
+
+    _against_oracle(make, X4, BY, submitter, tmp_path)
+
+
+def test_partial_group_of_absent_sub_states(submitter):
+    """a group whose every member sub-state is absent reads as the first one's Absent; a
+    mixed group holds its present members"""
+    runner = runner_for(submitter, _flat_gather(BY, reader=ShowFlat)(x=X4))
+    drain(runner)
+    assert runner.done and not runner.failed
+    assert outputs(runner) == ["[3,5,7]", "absent:no-1"]
+
+
+@pytest.mark.parametrize(
+    "n, expected",
+    [
+        ([2, 0, 1, 3], [[[], [31, 32, 33]], [[21, 22], [11]]]),
+        ([2, 0, 1, 0], [[[], []], [[21, 22], [11]]]),
+    ],
+    ids=["empty-member", "all-empty-group"],
+)
+def test_partial_group_with_empty_member(n, expected, submitter):
+    wf = _per_record_gather(BY, rows_task=Seg, gather_on_split=True, field="n")
+    runner = runner_for(submitter, wf(x=n))
+    drain(runner)
+    assert runner.done and not runner.failed
+    assert outputs(runner) == expected
+
+
+def test_barrier_reader_of_grouped_partial_node(tmp_path, monkeypatch):
+    with Submitter(worker="debug", cache_root=tmp_path / "partial") as sub:
+        runner = runner_for(sub, GroupedGatherJ(x=X4))
+        drain(runner)
+        expected = outputs(runner)
+    _forced_barrier(monkeypatch, "J")
+    with Submitter(worker="debug", cache_root=tmp_path / "barrier") as sub:
+        runner = runner_for(sub, GroupedGatherJ(x=X4))
+        drain(runner)
+        assert runner.exec_graph["J"].mode == "barrier"
+        assert runner.done and not runner.failed
+        assert outputs(runner) == expected == [15 + 27, 9 + 21]
+
+
 @workflow.define
-def GroupPartial(x: list[int]):
+def GroupOwnInner(x: list[int]):
     a = workflow.add(L().split("x", x=x), name="A")
-    b = workflow.add(Inc().split("x", x=a.out), name="B")
-    c = workflow.add(Ident(x=b.out).combine("B.x"), name="C")
-    g = workflow.add(IdentL(x=c.out).combine("A.x", by={"A.x": [1, 0, 1]}), name="G")
+    g = workflow.add(
+        Ident().split("x", x=a.out).combine("x", by={"x": [0, 1, 0]}), name="G"
+    )
     return g.out
 
 
-def test_group_by_on_a_partial_node_is_a_node_error(submitter):
-    runner = runner_for(submitter, GroupPartial(x=[1, 2, 3]))
+@workflow.define
+def GroupUpstreamInner(x: list[int]):
+    a = workflow.add(L().split("x", x=x), name="A")
+    b = workflow.add(Ident().split("x", x=a.out), name="B")
+    g = workflow.add(Ident(x=b.out).combine("B.x", by={"B.x": [0, 1, 0]}), name="G")
+    return g.out
+
+
+@pytest.mark.parametrize(
+    "wf, x",
+    [
+        (GroupOwnInner, [1]),
+        (GroupUpstreamInner, [1]),
+        (GroupedGather, [1, 2, 3]),
+    ],
+    ids=["own-inner", "upstream-inner", "length"],
+)
+def test_group_by_inner_axis_is_a_node_error(wf, x, submitter):
+    runner = runner_for(submitter, wf(x=x))
     drain(runner)
     assert runner.done and runner.failed
     g = runner.exec_graph["G"]
     assert g.mode == "error" and isinstance(g.errored[None], PydraStateError)
+
+
+def _group_keeping_elements(by):
+    """records -> their elements -> a node keeping each element, grouped by record"""
+
+    def build(x: list[int]):
+        a = workflow.add(L().split("x", x=x), name="A")
+        b = workflow.add(Inc().split("x", x=a.out), name="B")
+        g = workflow.add(Ident(x=b.out).combine("A.x", by={"A.x": by}), name="G")
+        return g.out
+
+    build.__name__ = "GroupKeepingElements"
+    return workflow.define(build)
+
+
+@pytest.mark.parametrize("by", [BY, [0, 1, 2, 3]], ids=["two", "identity"])
+def test_group_by_keeping_a_records_elements_is_a_node_error(by, submitter):
+    """``by`` on the record axis of a node that keeps each record's elements is refused,
+    not run as a barrier"""
+    runner = runner_for(submitter, _group_keeping_elements(by)(x=X4))
+    drain(runner)
+    assert runner.done and runner.failed
+    g = runner.exec_graph["G"]
+    assert g.mode == "error" and not g._tasks
+    assert "gather its elements first" in str(g.errored[None])
+    assert isinstance(g.errored[None], PydraStateError)
+
+
+@python.define
+def PairNested(a: list[list[int]], b: list[list[int]]) -> str:
+    return f"{a}|{b}"
+
+
+@workflow.define
+def StaticAndPartialGroups(x: list[int]):
+    a = workflow.add(L().split("x", x=x), name="A")
+    s = workflow.add(IdentL(x=a.out).combine("A.x", by={"A.x": BY}), name="S")
+    b = workflow.add(Inc().split("x", x=a.out), name="B")
+    c = workflow.add(Ident(x=b.out).combine("B.x"), name="C")
+    g = workflow.add(IdentL(x=c.out).combine("A.x", by={"A.x": BY}), name="G")
+    z = workflow.add(PairNested(a=s.out, b=g.out).split(("_S", "_G")), name="Z")
+    return z.out
+
+
+def test_zip_static_and_partial_nodes_of_one_grouping(submitter):
+    runner = runner_for(submitter, StaticAndPartialGroups(x=X4))
+    drain(runner)
+    assert runner.done and not runner.failed
+    assert runner.exec_graph["S"].mode == "static"
+    assert runner.exec_graph["G"].mode == "partial"
+    assert outputs(runner) == [
+        "[[2, 4, 6], [4, 8, 12]]|[[3, 5, 7], [5, 9, 13]]",
+        "[[1, 2, 3], [3, 6, 9]]|[[2, 3, 4], [4, 7, 10]]",
+    ]
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_partial_groups_match_the_oracle(seed, submitter, tmp_path):
+    """ragged records, some empty, in random groups"""
+    import random
+
+    rnd = random.Random(seed)
+    n = [rnd.randint(0, 3) for _ in range(rnd.randint(1, 5))]
+    count = rnd.randint(1, len(n))
+    positions = list(range(count)) + [rnd.randrange(count) for _ in n[count:]]
+    rnd.shuffle(positions)
+
+    def make(by, reader):
+        return _per_record_gather(
+            by, rows_task=Seg, gather_on_split=True, field="n", reader=reader
+        )
+
+    _against_oracle(make, n, positions, submitter, tmp_path)
