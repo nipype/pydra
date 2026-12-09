@@ -22,6 +22,7 @@ from pydra.workers.pool.storage import FILE_MODE, POLICY, PRIVATE_PICKLE, _creat
 
 if ty.TYPE_CHECKING:
     from pydra.engine.job import Job
+    from pydra.environments.base import Environment
 
 __all__ = [
     "JobCodec",
@@ -29,8 +30,10 @@ __all__ = [
     "PAYLOADS",
     "PrivatePickle",
     "encode_payload",
+    "job_fields",
     "read_payload",
     "store_payload",
+    "worker_job",
     "write_payload",
 ]
 
@@ -178,3 +181,109 @@ def read_payload(codec: JobCodec, payload: dict, store: ty.Any) -> "Job":
             f"the payload of {payload.get('path', 'a ticket')} is not its digest's"
         )
     return codec.decode(data, store)
+
+
+def job_fields(job: "Job") -> dict[str, ty.Any]:
+    """What a JSON codec carries of ``job`` beside its task, for `worker_job`: its name, record,
+    checksum, absence triples, lookup context, environment and the reference it resolved, element
+    (``state_index``, ``state_key``), workflow path, resources and ``rerun``; JSON throughout.
+    """
+    environment = job.environment
+    resolved = attrs.asdict(job.resolved) if job.resolves_reference else None
+    return {
+        "name": job.name,
+        "record": job.record,
+        "checksum": job.checksum,
+        "absent": [list(t) for t in job.absent],
+        "context": job.context,
+        "environment": {
+            "type": f"{type(environment).__module__}:{type(environment).__qualname__}",
+            "fields": {
+                f.alias: getattr(environment, f.name)
+                for f in attrs.fields(type(environment))
+                if f.init
+            },
+        },
+        "resolved": resolved,
+        "state_index": job.state_index,
+        "state_key": _lists(job.state_key),
+        "workflow_path": list(job.workflow_path),
+        "resources": None if job.resources is None else attrs.asdict(job.resources),
+        "rerun": job.rerun,
+    }
+
+
+def worker_job(task: ty.Any, fields: ty.Mapping[str, ty.Any], store: ty.Any) -> "Job":
+    """The job `job_fields` gave ``fields`` for, of ``task``, attached to ``store`` on a worker
+    copy of a submitter (the process's resident set, the worker's providers): its record,
+    checksum, absence triples, context, environment and resolved reference are those carried,
+    never rebuilt or resolved again.
+
+    Raises
+    ------
+    TypeError
+        ``store`` is None.
+    PayloadMismatch
+        The record and absence triples do not give the carried checksum, or the environment is
+        not an `~pydra.environments.base.Environment`.
+    """
+    from pydra.engine.absent import absence_suffix
+    from pydra.engine.job import Job
+    from pydra.engine.submitter import Submitter
+    from pydra.environments.base import ResolvedRef
+    from pydra.utils.identity import record_checksum
+    from pydra.utils.resources import ComputeResources
+
+    if store is None:
+        raise TypeError("worker_job needs the store the job publishes to, not None")
+    absent = [tuple(t) for t in fields["absent"]]
+    if record_checksum(fields["record"]) + absence_suffix(absent) != fields["checksum"]:
+        raise PayloadMismatch(
+            f"the record of {fields['name']!r} does not give its checksum"
+        )
+    submitter = Submitter(worker="debug", store=store)
+    submitter._worker_copy = True
+    resources = fields["resources"]
+    job = Job.carried(
+        task,
+        submitter,
+        fields["name"],
+        record=fields["record"],
+        checksum=fields["checksum"],
+        absent=absent,
+        environment=_environment(fields["environment"]),
+        state_index=fields["state_index"],
+        state_key=_tuples(fields["state_key"]),
+        workflow_path=fields["workflow_path"],
+        resources=None if resources is None else ComputeResources(**resources),
+        rerun=fields["rerun"],
+    )
+    job._context = fields["context"]
+    if fields["resolved"] is not None:
+        job._resolved = (job.environment, ResolvedRef(**fields["resolved"]))
+    job._received = True
+    return job
+
+
+def _environment(carried: ty.Mapping[str, ty.Any]) -> "Environment":
+    """The environment `job_fields` carried: its class, imported by ``module:qualname``, made
+    from its fields."""
+    import importlib
+
+    from pydra.environments.base import Environment
+
+    module, _, qualname = carried["type"].partition(":")
+    kind: ty.Any = importlib.import_module(module)
+    for part in qualname.split("."):
+        kind = getattr(kind, part)
+    if not (isinstance(kind, type) and issubclass(kind, Environment)):
+        raise PayloadMismatch(f"{carried['type']!r} is not an environment")
+    return kind(**carried["fields"])
+
+
+def _lists(value: ty.Any) -> ty.Any:
+    return [_lists(v) for v in value] if isinstance(value, tuple) else value
+
+
+def _tuples(value: ty.Any) -> ty.Any:
+    return tuple(_tuples(v) for v in value) if isinstance(value, list) else value

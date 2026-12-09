@@ -129,3 +129,127 @@ def test_ticket_never_contains_pickle_payload(tmp_path):
     assert read_payload(JsonCodec(), inline, store=1) == FakeJob("j", 1)
     with pytest.raises(PayloadMismatch):
         read_payload(JsonCodec(), {**inline, "json": {"name": "k"}}, store=1)
+
+
+# -- a job carried as JSON ----------------------------------------------------------------------------
+
+
+@pytest.fixture
+def filled(tmp_path):
+    """A job the graph runner formed with a ``fill`` field, so its checksum carries an absence
+    suffix, and its submitter."""
+    from pydra.engine.runner import GraphRunner
+    from pydra.engine.submitter import Submitter
+    from pydra.engine.tests.test_absent import Modes, drive, handed_job
+
+    with Submitter(worker="debug", cache_root=tmp_path / "cache") as sub:
+        runner = GraphRunner(
+            Modes(xs=[1, -1, 3], x=-1),
+            sub.store,
+            submitter=sub,
+            on_error="raise_at_end",
+        )
+        drive(runner)
+        job = handed_job(runner, "S")
+        assert job.absent and job.checksum != job.unsuffixed_checksum
+        yield job, sub
+
+
+def test_a_job_carried_as_json_keeps_its_checksum(filled):
+    """`job_fields` is JSON, and `worker_job` gives the same job back on a worker copy of a
+    submitter: its record, checksum, absence triples, context, element and path are carried, never
+    rebuilt, so the checksum a ``fill`` field suffixed stays; a job built from the task alone
+    loses the suffix."""
+    from pydra.engine.job import Job
+    from pydra.workers.pool.codec import job_fields, worker_job
+
+    job, sub = filled
+    fields = json.loads(json.dumps(job_fields(job)))
+    carried = worker_job(job.task, fields, sub.store)
+    assert carried.checksum == job.checksum and carried.record == job.record
+    assert carried.absent == job.absent and carried.context == job.context
+    assert (carried.name, carried.state_index, carried.state_key) == (
+        job.name,
+        job.state_index,
+        job.state_key,
+    )
+    assert carried.workflow_path == job.workflow_path
+    assert carried.resources == job.resources and carried.rerun == job.rerun
+    assert carried.submitter._worker_copy and carried.store is sub.store
+    assert Job(task=job.task, submitter=sub, name=job.name).checksum != job.checksum
+    with pytest.raises(TypeError, match="store"):
+        worker_job(job.task, fields, None)
+
+
+@pytest.mark.parametrize("field", ["record", "checksum", "absent"])
+def test_worker_job_refuses_a_record_not_digesting_to_its_checksum(filled, field):
+    """A carried record, checksum or absence list that does not give the checksum is
+    `PayloadMismatch`."""
+    from pydra.workers.pool.codec import job_fields, worker_job
+
+    job, sub = filled
+    fields = json.loads(json.dumps(job_fields(job)))
+    if field == "record":
+        fields["record"]["job"] = {"forged": True}
+    elif field == "checksum":
+        fields["checksum"] = job.unsuffixed_checksum
+    else:
+        fields["absent"] = []
+    with pytest.raises(PayloadMismatch):
+        worker_job(job.task, fields, sub.store)
+
+
+def test_job_on_another_submitter_is_the_same_job(filled, tmp_path):
+    """`Job.on` gives the job under another submitter and store with the same record, checksum,
+    absence triples, element and path, and that store's context; a task differing in a keyed
+    field is refused."""
+    from pydra.engine.submitter import Submitter
+
+    job, _ = filled
+    with Submitter(worker="debug", cache_root=tmp_path / "other") as other:
+        moved = job.on(other, name="moved")
+        assert moved.submitter is other and moved.store is other.store
+        assert (moved.checksum, moved.record, moved.absent) == (
+            job.checksum,
+            job.record,
+            job.absent,
+        )
+        assert (moved.state_index, moved.state_key, moved.workflow_path) == (
+            job.state_index,
+            job.state_key,
+            job.workflow_path,
+        )
+        assert moved.name == "moved" and moved.context == job.context
+        assert job.on(other, task=type(job.task)(a=0)).checksum == job.checksum
+        with pytest.raises(ValueError, match="keyed"):
+            job.on(other, task=type(job.task)(a=5))
+
+
+def test_a_container_job_carried_runs_the_image_its_record_names(tmp_path, monkeypatch):
+    """A shell job in a container keeps its environment and resolved image through `job_fields`,
+    `worker_job` and `Job.on`: the image a moved tag now resolves to is never run, the one the
+    record names is."""
+    from pydra.compose import shell
+    from pydra.engine.job import Job
+    from pydra.engine.submitter import Submitter
+    from pydra.environments import base, docker
+    from pydra.workers.pool.codec import job_fields, worker_job
+
+    digests = iter(["sha256:" + "a" * 64, "sha256:" + "b" * 64])
+
+    def resolve(self):
+        digest = next(digests, "sha256:" + "b" * 64)
+        return base.ResolvedRef(f"docker@1:{digest}", f"{self.image}@{digest}")
+
+    monkeypatch.setattr(docker.Docker, "resolve", resolve)
+    Echo = shell.define("echo <text:str>")
+    env = docker.Docker(image="busybox", tag="1.36")
+    with Submitter(worker="debug", cache_root=tmp_path / "cache") as sub:
+        job = Job(task=Echo(text="hi"), submitter=sub, name="echo", environment=env)
+        named = "sha256:" + "a" * 64
+        assert job.record["job"]["environment"] == f"docker@1:{named}"
+        fields = json.loads(json.dumps(job_fields(job)))
+        with Submitter(worker="debug", cache_root=tmp_path / "other") as other:
+            for moved in (worker_job(job.task, fields, sub.store), job.on(other)):
+                assert moved.environment == env and moved.checksum == job.checksum
+                assert moved.resolved.run == f"busybox@{named}"

@@ -342,6 +342,84 @@ class Job(ty.Generic[TaskType]):
         self.__dict__.setdefault("_propagated_absent", None)
         self.__dict__.setdefault("_gated", False)
 
+    def on(
+        self,
+        submitter: "Submitter",
+        *,
+        task: TaskType | None = None,
+        name: str | None = None,
+        resources: ComputeResources | None = None,
+    ) -> "Job":
+        """This job under ``submitter`` and its store: the same record, checksum, absence
+        triples, element and workflow path, carried and not rebuilt; its context is the new
+        store's. ``task`` (default this job's) may differ from this job's in unkeyed fields only.
+
+        Raises
+        ------
+        ValueError
+            ``task`` gives another record.
+        """
+        job = self.carried(
+            self.task if task is None else task,
+            submitter,
+            self.name if name is None else name,
+            record=self.record,
+            checksum=self.checksum,
+            absent=self.absent,
+            environment=self.environment,
+            state_index=self.state_index,
+            state_key=self.state_key,
+            workflow_path=self.workflow_path,
+            resources=self.resources if resources is None else resources,
+            rerun=self.rerun,
+        )
+        if (
+            task is not None
+            and task is not self.task
+            and job_record(job) != self.record
+        ):
+            raise ValueError(
+                f"the task given for {self.name!r} differs from its own in a keyed field"
+            )
+        job._resolved = self._resolved
+        return job
+
+    @classmethod
+    def carried(
+        cls,
+        task: TaskType,
+        submitter: "Submitter",
+        name: str,
+        *,
+        record: dict[str, ty.Any],
+        checksum: str,
+        absent: ty.Sequence[tuple[str, int, str]],
+        environment: "Environment | None" = None,
+        state_index: int | None = None,
+        state_key: tuple | None = None,
+        workflow_path: tuple[str, ...] = (),
+        resources: ComputeResources | None = None,
+        rerun: bool = False,
+    ) -> "Job":
+        """A job of ``task`` whose record, checksum and absence triples are those given, never
+        rebuilt from the task (`Job.on`, `pydra.workers.pool.codec.worker_job`)."""
+        job = cls(
+            task,
+            submitter,
+            name,
+            environment=environment,
+            state_index=state_index,
+            resources=resources,
+            state_key=state_key,
+        )
+        job._accepted_absent = [tuple(t) for t in absent]
+        job._record = record
+        job._unsuffixed_checksum = record_checksum(record)
+        job._checksum = checksum
+        job.workflow_path = tuple(workflow_path)
+        job.rerun = rerun
+        return job
+
     @classmethod
     def check_etelemetry(cls) -> None:
         """Run the etelemetry version check at most once per session."""

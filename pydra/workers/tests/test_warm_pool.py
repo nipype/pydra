@@ -34,6 +34,7 @@ LEASE = LeaseSettings(
 BOUND = 120.0  # seconds any wait on another process may take before the test fails
 
 TASKS = """
+import json
 import os
 import time
 from pathlib import Path
@@ -45,6 +46,23 @@ from pydra.utils.resources import ComputeResources
 @python.define
 def Echo(x: int) -> int:
     return x
+
+
+class EchoJson:
+    # a JSON codec of Echo jobs: the task's input and job_fields, no pickle
+    name = "echo-json@1"
+
+    def encode(self, job):
+        from pydra.workers.pool.codec import job_fields
+
+        data = {"x": job.task.x, "fields": job_fields(job)}
+        return json.dumps(data).encode(), "application/json"
+
+    def decode(self, data, store):
+        from pydra.workers.pool.codec import worker_job
+
+        data = json.loads(data)
+        return worker_job(Echo(x=data["x"]), data["fields"], store)
 
 
 @python.define
@@ -1909,6 +1927,116 @@ def test_a_by_reference_worker_serves_a_lone_job_reading_no_output(
     [committed] = reported
     assert isinstance(committed, Committed) and committed.served
     assert reads == [frozenset()]
+
+
+JSON_WORKER = """
+import json
+import pickle
+import sys
+from pathlib import Path
+
+
+def refuse(*args, **kwargs):
+    raise AssertionError("the worker unpickled")
+
+
+pickle.loads = pickle.load = refuse
+import cloudpickle
+
+cloudpickle.loads = cloudpickle.load = refuse
+
+import _pydra_warm_pool_tasks as tasks
+from pydra.workers.pool.settings import PoolSettings
+from pydra.workers.pool.worker import Worker
+
+root, cls, settings, out = sys.argv[1:]
+worker = Worker(
+    root,
+    cls,
+    settings=PoolSettings.from_json(json.loads(Path(settings).read_text())),
+    codec=tasks.EchoJson(),
+    device_memory=lambda: None,
+)
+Path(out).write_text(json.dumps({"store": worker.store.path}))
+worker.run()
+"""
+
+
+def test_a_json_codec_job_commits_to_the_pools_store(
+    tmp_path, tasks, pools, processes, monkeypatch
+):
+    """A worker in another process, where pickle raises, rebuilds the pool's store from its JSON
+    description and decodes a JSON codec's job onto it, so the job runs and commits there and
+    nothing is written to the default store of the worker's user."""
+    from pydra.utils.general import CACHE_ROOT_ENV_VAR, default_store_root
+    from pydra.workers.pool.substrate import ExternalSubstrate
+
+    monkeypatch.setenv(CACHE_ROOT_ENV_VAR, str(tmp_path / "user-cache"))
+    sub = _submitter(tmp_path)
+    cls = _class(quantum_jobs=1)
+    codec = tasks.EchoJson()
+    pool = _warm(
+        tmp_path, pools, sub, [cls], substrate=ExternalSubstrate(), codec=codec
+    )
+    (tmp_path / "json_worker.py").write_text(JSON_WORKER)
+    out = tmp_path / "worker-store.json"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(tmp_path / "json_worker.py"),
+            str(pool.root),
+            cls.name,
+            str(pool.settings_path),
+            str(out),
+        ],
+        start_new_session=POSIX,
+    )
+    processes.append(proc)
+    reported = []
+    job = Job(task=tasks.Echo(x=4), submitter=sub, name="echo")
+    pool.bind(lambda job, outcome: reported.append(outcome))
+    pool.submit([job])
+    _wait(lambda: reported, "the outcome")
+    [outcome] = reported
+    assert not isinstance(outcome, (Failed, NotRun)), outcome
+    assert json.loads(out.read_text()) == {"store": sub.store.path}
+    assert sub.store.find(job).result.outputs.out == 4
+    assert not default_store_root().exists()
+    assert proc.wait(BOUND) == 0
+
+
+def test_a_json_codec_pool_needs_a_described_store(tmp_path, tasks, pools):
+    """A codec that carries no store needs one the pool can describe as plain data: a store with a
+    hook is refused before the pool is made; under `PrivatePickle`, whose jobs carry their store,
+    the pool names no description."""
+    from pydra.engine.portable.store import PortableStore
+    from pydra.workers.pool.pool import WarmPool
+    from pydra.workers.pool.store_description import StoreNotDescribable
+    from pydra.workers.pool.substrate import ExternalSubstrate
+
+    (tmp_path / "store").mkdir(mode=0o700)
+    store = PortableStore(
+        tmp_path / "store", trust="private", on_commit=lambda *args: None
+    )
+    with pytest.raises(StoreNotDescribable, match="on_commit"):
+        WarmPool(
+            tmp_path / "pool",
+            [_class()],
+            ExternalSubstrate(),
+            store=store,
+            settings=_settings(),
+            codec=tasks.EchoJson(),
+        )
+    assert not (tmp_path / "pool").exists()
+    pool = WarmPool(
+        tmp_path / "pool",
+        [_class()],
+        ExternalSubstrate(),
+        store=store,
+        settings=_settings(),
+    )
+    pools.append(pool)
+    assert pool.settings.store is None
 
 
 def test_by_reference_is_the_pools_alone(tmp_path, pools):
