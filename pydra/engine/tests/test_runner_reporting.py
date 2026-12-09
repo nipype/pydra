@@ -387,3 +387,98 @@ def test_progress_is_a_count_read_without_walking_the_graph(tmp_path, monkeypatc
         node = runner.exec_graph.sorted_nodes[1]
         node.blocked = {0: ["changed"]}
         assert runner._progress() > before
+
+
+# -- records of nested workflows ----------------------------------------------------------------------
+
+
+@python.define
+def Refuse(v: int) -> int:
+    if v == 13:
+        raise ValueError(f"refused {v}")
+    return v + 1
+
+
+@workflow.define(outputs=["n", "r"])
+def InnerPair(x: int):
+    n = workflow.add(Refuse(v=x), name="n")
+    r = workflow.add(Refuse(v=n.out), name="r")
+    return n.out, r.out
+
+
+@workflow.define(outputs=["m", "after"])
+def Mapped(xs: list[int]):
+    m = workflow.add(InnerPair().split(x=xs), name="m")
+    after = workflow.add(Refuse(v=m.n), name="after")
+    return m.n, after.out
+
+
+@workflow.define
+def TwoDeep(xs: list[int]) -> list[int]:
+    return workflow.add(Mapped(xs=xs), name="mid").m
+
+
+def _driven(submitter, task):
+    """``task``'s runner driven inline to its end: its rounds and the jobs reported failed."""
+    from pydra.engine.runner import Failed
+
+    runner = runner_for(submitter, task)
+    rounds, failed = [], []
+    while not runner.done:
+        rnd = runner.ready()
+        rounds.append(rnd)
+        assert rnd.dispatch or rnd.settled or rnd.unrunnable or runner.done
+        for job in rnd.dispatch:
+            try:
+                outcome = job.run()
+            except Exception as exc:
+                outcome = Failed(exc)
+            if isinstance(outcome, Failed) or outcome.errored:
+                failed.append(job)
+            runner.complete(job, outcome)
+    return runner, rounds, failed
+
+
+def test_all_entries_hold_every_frames_entries_in_failure_order(submitter):
+    """`all_entries` holds a nested leaf's entry, reported by the driver and under its enclosing
+    element, then its workflow job's entry, made by the runner with phase ``nodes``; `entries`
+    holds the root frame's alone."""
+    runner, _, failed = _driven(submitter, Mapped(xs=[5, 13, 7]))
+    assert [(j.name, j.workflow_elements) for j in failed] == [("n", (("m", 1),))]
+    assert [
+        (e.job_name, e.state_index, e.path, e.phase, e.reported)
+        for e in runner.all_entries
+    ] == [
+        ("n", None, (("m", 1),), "run", True),
+        ("m", 1, (), "nodes", False),
+    ]
+    assert runner.entries == runner.all_entries[1:]
+
+
+def test_jobs_and_unrunnable_records_carry_their_element_path(submitter):
+    """A job's `workflow_elements` and an `Unrunnable`'s `path` name the enclosing workflow jobs,
+    outermost first, each with its element: the index of a split one, None otherwise."""
+    runner, rounds, _ = _driven(submitter, TwoDeep(xs=[5, 13]))
+    leaves = {
+        (j.workflow_path, j.workflow_elements)
+        for r in rounds
+        for j in r.dispatch
+        if j.name == "n"
+    }
+    assert leaves == {
+        (("mid", "m[0]"), (("mid", None), ("m", 0))),
+        (("mid", "m[1]"), (("mid", None), ("m", 1))),
+    }
+    unrunnable = {(u.node, u.index, u.path) for r in rounds for u in r.unrunnable}
+    assert unrunnable == {
+        ("mid/m[1]/r", None, (("mid", None), ("m", 1))),
+        ("mid/after", 1, (("mid", None),)),
+    }
+
+
+def test_plan_nodes_carry_their_element_path(submitter):
+    """A nested node's `PlanNode.element_path` names its enclosing workflow jobs."""
+    runner = runner_for(submitter, TwoDeep(xs=[5, 7]))
+    runner.ready()
+    plan = {n.path: n.element_path for n in runner.plan().nodes}
+    assert plan["mid/after"] == (("mid", None),)

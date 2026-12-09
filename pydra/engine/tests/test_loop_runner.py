@@ -748,3 +748,25 @@ def test_replayed_loop_yields_to_its_driver(tmp_path, cap):
     assert sum(per_call) == 150
     assert max(per_call) <= cap + 1
     assert len([n for n in per_call if n]) >= 3
+
+
+def test_loop_and_round_records_carry_their_element_path(submitter):
+    """A loop per element reports `LoopClosed.path` as its own job's element, and its rounds'
+    jobs carry it as `Job.workflow_elements`; an absent node inside a workflow round carries the
+    round's path."""
+    rounds = drive(runner_for(submitter, OverSplit(xs=[16, 4])))
+    assert sorted((c.loop, c.path) for r in rounds for c in r.loops) == [
+        ("halve[0]", (("halve", 0),)),
+        ("halve[1]", (("halve", 1),)),
+    ]
+    assert {
+        (j.workflow_path, j.workflow_elements)
+        for r in rounds
+        for j in r.dispatch
+        if j.workflow_path
+    } == {(("halve[0]",), (("halve", 0),)), (("halve[1]",), (("halve", 1),))}
+    rounds = drive(runner_for(submitter, CountWfLoop(n=0, stop=2)))
+    assert [(a.node, a.path) for r in rounds for a in r.absent_nodes] == [
+        ("r0/each", (("r0", None),)),
+        ("r1/each", (("r1", None),)),
+    ]

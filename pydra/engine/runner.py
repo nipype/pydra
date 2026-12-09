@@ -27,7 +27,7 @@ from pydra.engine.progress import (
 from pydra.utils.general import attrs_values
 from pydra.engine.lazy import LazyField, LazyOutField
 from pathlib import Path
-from pydra.engine.job import Job
+from pydra.engine.job import ElementPath, Job
 from pydra.engine.resident import UnregisteredProvider
 from pydra.engine.absent import (
     NOT_ROUTED,
@@ -99,11 +99,17 @@ class JobErrorEntry:
         ``"lease"`` if the lease of a workflow job could not be taken, ``"commit"`` if
         its result could not be committed (the lease was lost), ``"stopped"`` if the
         job was handed out but the run ended before it completed (its message names
-        the failure that stopped the run)
+        the failure that stopped the run), ``"nodes"`` for a nested workflow job that
+        failed because its own nodes errored (each has an entry of its own)
     state_key : tuple | None
         The key of the element on a partial node, whose ``state_index`` is then None
     block : tuple | None
         The key of the block that could not be expanded (phase ``"expansion"``)
+    path : ElementPath
+        The workflow jobs that hold the job, outermost first (`Job.workflow_elements`)
+    reported : bool
+        Whether the driver reported it: a `Failed` or an errored result given to
+        `GraphRunner.complete`
     """
 
     job_name: str
@@ -114,6 +120,8 @@ class JobErrorEntry:
     phase: str = "run"
     state_key: tuple | None = None
     block: tuple | None = None
+    path: ElementPath = ()
+    reported: bool = False
 
 
 def element_label(
@@ -231,9 +239,11 @@ class NodeExecution(ty.Generic[TaskType]):
         submitter: "Submitter",
         workflow: "Workflow",
         path: tuple[str, ...] = (),
+        elements: ElementPath = (),
     ):
         self.name = node.name
         self.path = path
+        self.elements = elements
         self.node = node
         self.submitter = submitter
         # Initialize the state dictionaries
@@ -328,6 +338,7 @@ class NodeExecution(ty.Generic[TaskType]):
             state_key=state_key,
         )
         job.workflow_path = self.path
+        job.workflow_elements = self.elements
         job._accepted_absent = accepted
         if propagated is not None:
             # its identity is the absence record: the task's checksum is never computed
@@ -1291,6 +1302,8 @@ def error_entry(
     phase: str = "run",
     state_key: tuple | None = None,
     block: tuple | None = None,
+    path: ElementPath = (),
+    reported: bool = False,
 ) -> JobErrorEntry:
     """The record of an exception"""
     exc_class = type(exc)
@@ -1306,15 +1319,26 @@ def error_entry(
         phase=phase,
         state_key=state_key,
         block=block,
+        path=path,
+        reported=reported,
     )
 
 
-def job_entry(job: "Job", exc: BaseException, phase: str = "run") -> JobErrorEntry:
+def job_entry(
+    job: "Job", exc: BaseException, phase: str = "run", reported: bool = False
+) -> JobErrorEntry:
     """The record of an exception of a job: by its ``state_key`` on a partial node, by
     its ``state_index`` on any other"""
-    if job.state_key is not None:
-        return error_entry(job.name, None, exc, phase=phase, state_key=job.state_key)
-    return error_entry(job.name, job.state_index, exc, phase=phase)
+    index = None if job.state_key is not None else job.state_index
+    return error_entry(
+        job.name,
+        index,
+        exc,
+        phase=phase,
+        state_key=job.state_key,
+        path=job.workflow_elements,
+        reported=reported,
+    )
 
 
 @attrs.frozen
@@ -1400,11 +1424,14 @@ class Unrunnable:
         for the whole node
     upstream : list[str]
         The upstream nodes, named as ``node``, whose failed or unrunnable elements it reads
+    path : ElementPath
+        The workflow jobs that hold the node, outermost first
     """
 
     node: str
     index: int | None
     upstream: list[str]
+    path: ElementPath = ()
 
 
 @attrs.frozen
@@ -1422,11 +1449,14 @@ class AbsentNode:
     inherits : str | None
         The node, named as ``node``, whose absence its state inherits; None for the node
         whose own splitter input is the ``Absent``
+    path : ElementPath
+        The workflow jobs that hold the node, outermost first
     """
 
     node: str
     absent: Absent
     inherits: str | None
+    path: ElementPath = ()
 
 
 @attrs.frozen
@@ -1442,11 +1472,20 @@ class LoopClosed:
     stopped : str
         ``"until"``, ``"max-rounds"``, ``"cycle"``, ``"absent"`` or ``"error"`` (a round
         failed, or ``until`` was not a ``bool`` or an ``Absent``)
+    path : ElementPath
+        The loop's job and the workflow jobs that hold it, outermost first; ``()`` for
+        the runner's own task
     """
 
     loop: str
     rounds: int
     stopped: ty.Literal["until", "max-rounds", "cycle", "absent", "error"]
+    path: ElementPath = ()
+
+
+def _element_of(job: Job) -> "int | tuple | None":
+    """A job's element: its ``state_key`` on a partial node, else its ``state_index``"""
+    return job.state_key if job.state_key is not None else job.state_index
 
 
 def node_label(node: "NodeExecution") -> str:
@@ -1497,6 +1536,10 @@ class _Frame:
         self.job: Job | None = job
         self.parent: "_Frame | None" = parent
         self.path: tuple[str, ...] = path
+        # the workflow jobs of ``path`` as ``(name, element)``; ``()`` for the root
+        self.elements: ElementPath = (
+            () if parent is None else (*parent.elements, (job.name, _element_of(job)))
+        )
         # whether the runner leases, checks and commits ``job``
         self.owned: bool = owned
         self.state: str = "leasing" if owned else "expanding"
@@ -1638,6 +1681,7 @@ class GraphRunner:
         self._root_error: BaseException | None = None
         self._root = _Frame(job, None, (), owned=job is not None and own_job)
         self._frames: list[_Frame] = [self._root]
+        self._all_entries: list[JobErrorEntry] = []
         # the frames not finished, pruned once per pass of ``ready``
         self._open: list[_Frame] = [self._root]
         # the frames waiting to retry their lease
@@ -1687,7 +1731,7 @@ class GraphRunner:
     def _expand(self, frame: _Frame, task: "Task") -> None:
         frame.workflow = task.construct()
         frame.graph = frame.workflow.execution_graph(
-            submitter=self.submitter, path=frame.path
+            submitter=self.submitter, path=frame.path, elements=frame.elements
         )
         frame.state = "expanding"
         spec = task._loop
@@ -1849,7 +1893,7 @@ class GraphRunner:
         if self._first_error is None:
             self._first_error = exc
         owner.errors.append(job_error(job, exc))
-        owner.entries.append(job_entry(job, exc, phase=phase))
+        self._record(owner, job_entry(job, exc, phase=phase))
 
     def _finish(self, frame: _Frame, error: BaseException | None = None) -> None:
         """Commit the result of a workflow job whose nodes are done (or that failed
@@ -1888,14 +1932,14 @@ class GraphRunner:
                 self._root_error = error
                 self._fail_root(frame, error)
         else:
-            self._fail(frame, error, "run")
+            self._fail(frame, error, "nodes" if frame.errors else "run")
 
     def _fail_root(self, frame: _Frame, exc: BaseException) -> None:
         self._failed = True
         if self._first_error is None:
             self._first_error = exc
         frame.errors.append(job_error(frame.job, exc))
-        frame.entries.append(job_entry(frame.job, exc))
+        self._record(frame, job_entry(frame.job, exc))
 
     def _settle_frames(self) -> None:
         self._open = [f for f in self._open if f.state != "finished"]
@@ -1960,7 +2004,7 @@ class GraphRunner:
         """End a frame's loop, to be reported once in :attr:`Round.loops`"""
         frame.loop.stopped = stopped
         self._closed_loops.append(
-            LoopClosed(loop_label(frame), frame.loop.ran, stopped)
+            LoopClosed(loop_label(frame), frame.loop.ran, stopped, frame.elements)
         )
 
     def _fail_loop(self, frame: _Frame, exc: BaseException) -> None:
@@ -1975,7 +2019,7 @@ class GraphRunner:
             self._first_error = exc
         label = loop_label(frame)
         frame.errors.append(f"Loop {label!r} errored: {exc}")
-        frame.entries.append(error_entry(label, None, exc))
+        self._record(frame, error_entry(label, None, exc, path=frame.elements))
 
     def _name_stopped(self, frame: _Frame) -> None:
         """Add an entry, naming the failure that stopped the workflow, for each element
@@ -1999,7 +2043,8 @@ class GraphRunner:
                     continue
                 if job in self._not_run or job in self._waiting_twins:
                     continue  # it has its outcome, or was never dispatched
-                frame.entries.append(
+                self._record(
+                    frame,
                     JobErrorEntry(
                         job_name=node.name,
                         state_index=None if node.is_partial else index,
@@ -2008,7 +2053,8 @@ class GraphRunner:
                         message=f"stopped by {who}: {first}",
                         traceback="",
                         phase="stopped",
-                    )
+                        path=node.elements,
+                    ),
                 )
 
     def close(self) -> None:
@@ -2039,7 +2085,8 @@ class GraphRunner:
             for node in fr.graph.nodes:
                 records: list[JobErrorEntry] = []
                 fr.errors.extend(node.pop_resolution_errors(records))
-                fr.entries.extend(records)
+                for record in records:
+                    self._record(fr, attrs.evolve(record, path=node.elements))
                 if records:
                     self._failed = True
 
@@ -2087,7 +2134,7 @@ class GraphRunner:
             if self._first_error is None:
                 self._first_error = exc
             frame.errors.append(job_error(job, exc))
-            frame.entries.append(job_entry(job, exc, phase="keying"))
+            self._record(frame, job_entry(job, exc, phase="keying"))
             return False
         return True
 
@@ -2419,6 +2466,7 @@ class GraphRunner:
                             node=node_label(node),
                             index=index,
                             upstream=[node_label(p) for p in upstream],
+                            path=node.elements,
                         )
                     )
         return found
@@ -2437,7 +2485,9 @@ class GraphRunner:
                 inherits = None
                 if node.absent_inherits is not None:
                     inherits = node_label(frame.graph.node(node.absent_inherits))
-                found.append(AbsentNode(node_label(node), node.absent, inherits))
+                found.append(
+                    AbsentNode(node_label(node), node.absent, inherits, node.elements)
+                )
         return found
 
     def _read_succeeded(self, jobs: list[Job]) -> list[Job]:
@@ -2496,7 +2546,7 @@ class GraphRunner:
             if self._first_error is None:
                 self._first_error = exc
             frame.errors.append(job_error(job, exc))
-            frame.entries.append(job_entry(job, exc))
+            self._record(frame, job_entry(job, exc, reported=True))
         else:
             job._held = outcome
             if outcome is not None and outcome.committed is not None:
@@ -2507,7 +2557,7 @@ class GraphRunner:
                 job._errored = True
                 self._failed = True
                 frame.errors.append(job_error(job, exc))
-                frame.entries.append(job_entry(job, exc))
+                self._record(frame, job_entry(job, exc, reported=True))
             else:
                 forget_outcome(self.store, job)
         if self._first.get(job.checksum) is job:
@@ -2727,6 +2777,17 @@ class GraphRunner:
         """The record of each errored job and of each element whose inputs could not be
         resolved, in the order of failure"""
         return self._root.entries
+
+    @property
+    def all_entries(self) -> list[JobErrorEntry]:
+        """The entries of every frame, the root's and each nested workflow job's, in the
+        order of failure"""
+        return list(self._all_entries)
+
+    def _record(self, frame: _Frame, entry: JobErrorEntry) -> None:
+        """Add ``entry`` to ``frame``'s entries and to `all_entries`"""
+        frame.entries.append(entry)
+        self._all_entries.append(entry)
 
     @property
     def errors(self) -> list[str]:

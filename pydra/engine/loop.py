@@ -249,7 +249,11 @@ def instantiate(runner: "GraphRunner", frame: "_Frame") -> "NodeExecution":
         resources=spec.resources,
     )
     new = NodeExecution(
-        workflow[f"r{k}"], runner.submitter, workflow=workflow, path=frame.path
+        workflow[f"r{k}"],
+        runner.submitter,
+        workflow=workflow,
+        path=frame.path,
+        elements=frame.elements,
     )
     new.graph = frame.graph
     frame.graph.add_nodes(new)

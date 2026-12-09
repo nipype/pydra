@@ -18,6 +18,7 @@ from pydra.engine.hooks import (
     TaskHooks,
 )
 from pydra.engine.submitter import Submitter
+from pydra.engine.job import ElementPath
 from pydra.engine.runner import NodeExecution
 from pydra.utils.general import (
     attrs_values,
@@ -309,10 +310,14 @@ class Workflow(ty.Generic[WorkflowOutputsType]):
     ] = weakref.WeakKeyDictionary()
 
     def execution_graph(
-        self, submitter: "Submitter", path: tuple[str, ...] = ()
+        self,
+        submitter: "Submitter",
+        path: tuple[str, ...] = (),
+        elements: ElementPath = (),
     ) -> DiGraph:
         exec_nodes = [
-            NodeExecution(n, submitter, workflow=self, path=path) for n in self.nodes
+            NodeExecution(n, submitter, workflow=self, path=path, elements=elements)
+            for n in self.nodes
         ]
         graph = self._create_graph(exec_nodes)
         # Set the graph attribute of the nodes so lazy fields can be resolved as tasks

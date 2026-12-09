@@ -349,7 +349,10 @@ def test_unrunnable_reported_once_with_upstream(submitter):
     unrunnable = []
     for _ in range(5):
         unrunnable += runner.ready().unrunnable
-    assert Unrunnable(node="I/B", index=None, upstream=["I/A"]) in unrunnable
+    assert (
+        Unrunnable(node="I/B", index=None, upstream=["I/A"], path=(("I", None),))
+        in unrunnable
+    )
     assert len(unrunnable) == len(set((u.node, u.index) for u in unrunnable))
 
 
