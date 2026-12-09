@@ -1194,8 +1194,8 @@ So shapes (1), (2) and (5) are narrowed to what has no carrier.
   stays a barrier (shape 6), with the output it had before.
 - Shape (2) on rectangular data (`("_B1", "_B2")` over two element nodes of one split) is now
   partial. Its elements, their order, values, checksums and `state_index` are unchanged; its jobs
-  carry `state_key`, are released per element, and are labelled by key. No splitter still
-  multiplies, including over two sibling nodes of one split.
+  carry `state_key`, are released per element, and are labelled by key. A splitter that multiplies
+  is unchanged, including one over two sibling nodes of one split.
 
 **Pairing upstream states with one field (§2.2, 0001 §3.1 step 2).** A scalar splitter of
 upstream-state terms and exactly one field of the node, `("_U", "x")` or `("_U", "_V", "x")`, was
@@ -1218,10 +1218,17 @@ results change on every path that uses the legacy `State`, the barrier among the
 - an upstream element that is not a list pairs with its own element, where it was paired with
   element 0;
 - a zip of two inner inputs whose counts per upstream element differ raises `ValueError` ("do not
-  have same shape"), where it returned a truncated zip.
+  have same shape"), where it returned a truncated zip;
+- an inner input and a field of the node's own take their shape from one rule: the nested shape
+  when the values are rectangular, else the item count of each element. A zip of the two pairs as
+  before on rectangular values, pairs on ragged values whose counts match, and raises `ValueError`
+  when they differ;
+- a ragged field of the node's own, with `container_ndim` above 1, splits every item, where it split
+  only as many items as it has elements.
 
-An inner split over an upstream with a partial combiner is unchanged; it still pairs counts by the
-upstream's index list before the combine.
+An inner split over an upstream with a partial combiner is unchanged on rectangular values. On
+ragged values the legacy `State` gives a different number of items than before, and its pairing is
+wrong both before and after. The partial path is unaffected: it gives such a node the correct items.
 
 **`upstream(job)` (§3.1).** An aligned input lists the upstream element it read at the
 element's projected key, with its state index or key, or each element of the group it read.
@@ -1255,8 +1262,9 @@ jobs by reference.
 Without `lookup_before_dispatch` only the jobs whose own address is `present` (one `lstat` each) are
 given to the store's `expected_hits`; with it, every formable job is. A `PortableStore` counts the
 jobs its `verdict` answers `SERVE` for (RFC 0003 §7.1): an entry of another context or of a
-read-only root counts only under `lookup_before_dispatch`, and an entry the hook verifies, refuses
-or replaces never counts. A corrupt entry judged `SERVE` counts, since `verdict` reads only
+read-only root counts without `lookup_before_dispatch` only for a job whose own address is
+`present`, since `verdict` and `find` judge every candidate of such a job, and an entry the hook
+verifies, refuses or replaces never counts. A corrupt entry judged `SERVE` counts, since `verdict` reads only
 `context.json`. The cost for a job that reaches `verdict` is one listing of its checksum directory
 and one `context.json` read per candidate. An error of the reuse hook, or `StoreUnavailable` from
 the store's own root, propagates out of `plan()`; `ready()` logs the same error and dispatches the
