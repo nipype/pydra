@@ -782,3 +782,21 @@ def test_find_of_no_outputs_opens_no_output_member(tmp_path, opened):
     opened.clear()
     assert store.find(job).result.outputs.out == b"xyz"
     assert set(opened) > head
+
+
+def test_read_committed_of_no_outputs_opens_no_output_member(tmp_path, opened):
+    """``read_committed(job, committed, outputs=())`` opens ``entry.json`` and ``context.json``
+    alone; a full read opens the output's member too."""
+    store = make(tmp_path)
+    sub = Submitter(worker="debug", store=store, cache_root=tmp_path / "pc")
+    job = Job(task=_Blob(a=3), name="j", submitter=sub)
+    committed = store.publish(
+        job.checksum, None, job.context, {"out": b"xyz"}, job.task, None
+    )
+    head = {"entry.json", "context.json"}
+    opened.clear()
+    assert store.read_committed(job, committed, outputs=()).outputs == {}
+    assert set(opened) == head
+    opened.clear()
+    assert store.read_committed(job, committed).outputs.out == b"xyz"
+    assert set(opened) > head
