@@ -15,13 +15,15 @@ import stat
 import subprocess
 import sys
 import textwrap
+import threading
 from pathlib import Path
 
 import pytest
 
 from pydra.engine.drivers import drive
+from pydra.engine.job import Job
 from pydra.engine.lease import LeaseSettings
-from pydra.engine.runner import GraphRunner, NotRun
+from pydra.engine.runner import Failed, GraphRunner, NotRun
 from pydra.engine.submitter import RunIncomplete, Submitter, run_incomplete
 from pydra.workers.pool.faults import FaultBudgets
 
@@ -1806,12 +1808,9 @@ def test_a_broken_class_recovers(tmp_path, tasks, pools, lift):
     assert "cpu" not in pool._broken
 
 
-def test_served_result_read_without_the_visibility_wait(
-    tmp_path, tasks, pools, monkeypatch
-):
-    """A ``done`` a taker settled from the store (``served``) is read without the store's visibility
-    retry, which only a run's own ``_committed.json`` needs; a plain ``done`` is read settled.
-    """
+def test_every_done_is_read_settled(tmp_path, tasks, pools, monkeypatch):
+    """A ``done`` a taker settled from the store (``served``) has a commit record as a run's
+    does, so both are read with the store's visibility retry."""
     from pydra.workers.pool.substrate import ExternalSubstrate
 
     sub = _submitter(tmp_path)
@@ -1832,7 +1831,95 @@ def test_served_result_read_without_the_visibility_wait(
     _settle_ticket(pool.root, "cpu", _digest(one), "done", served=True)
     _settle_ticket(pool.root, "cpu", _digest(two), "done")
     pool._poll()
-    assert sorted(settled for _, settled in reads) == [False, True]
+    assert sorted(settled for _, settled in reads) == [True, True]
+
+
+def test_a_done_without_a_commit_record_is_failed_by_reference(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """Under ``by_reference`` a ``done`` with no commit record is reported
+    `Failed(CommitRecordMissing)`, and its job's result is never read."""
+    from pydra.workers.pool.pool import CommitRecordMissing
+    from pydra.workers.pool.substrate import ExternalSubstrate
+
+    sub = _submitter(tmp_path)
+    pool = _warm(
+        tmp_path,
+        pools,
+        sub,
+        [_class(quantum_jobs=1)],
+        substrate=ExternalSubstrate(),
+        by_reference=True,
+    )
+    monkeypatch.setattr(sub.store, "visibility_timeout", 0.0)
+    read = []
+    monkeypatch.setattr(pool, "_result", lambda *args: read.append(args))
+    reported = []
+    pool.bind(lambda job, outcome: reported.append(outcome))
+    pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    pool._poll()
+    [ticket] = _tickets(pool.root)
+    _settle_ticket(pool.root, "cpu", _digest(ticket), "done", served=True)
+    pool._poll()
+    [outcome] = reported
+    assert isinstance(outcome, Failed) and isinstance(
+        outcome.error, CommitRecordMissing
+    )
+    assert read == []
+
+
+def test_a_by_reference_worker_serves_a_lone_job_reading_no_output(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """`PoolSettings.by_reference` reaches the workers: a worker of a ``by_reference`` pool serves
+    a job the store holds reading its context alone, records the serve, and the coordinator reads
+    nothing."""
+    from pydra.engine.portable.store import Committed
+    from pydra.workers.pool.substrate import ExternalSubstrate
+    from pydra.workers.pool.worker import Worker
+
+    sub = _submitter(tmp_path)
+    task = tasks.Echo(x=4)
+    with Submitter(worker="debug", store=sub.store) as direct:
+        Job(task=task, submitter=direct, name="first").run()
+    cls = _class(quantum_jobs=1)
+    pool = _warm(
+        tmp_path, pools, sub, [cls], substrate=ExternalSubstrate(), by_reference=True
+    )
+    assert pool.settings.by_reference
+    reads = []
+    inner = type(sub.store)._read_entry
+
+    def recording(self, *args, **kwargs):
+        reads.append(kwargs.get("outputs"))
+        return inner(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(sub.store), "_read_entry", recording)
+    worker = Worker(pool.root, cls, settings=pool.settings, device_memory=lambda: None)
+    thread = threading.Thread(target=worker.run)
+    thread.start()
+    reported = []
+    try:
+        pool.bind(lambda job, outcome: reported.append(outcome))
+        pool.submit([Job(task=task, submitter=sub, name="again")])
+        _wait(lambda: reported, "the outcome")
+    finally:
+        worker.stop.set()
+        thread.join(BOUND)
+    [committed] = reported
+    assert isinstance(committed, Committed) and committed.served
+    assert reads == [frozenset()]
+
+
+def test_by_reference_is_the_pools_alone(tmp_path, pools):
+    """``PoolSettings.by_reference`` is written by `WarmPool` from its own ``by_reference``: given
+    in the settings to a pool made without it, it is refused."""
+    from pydra.workers.pool.settings import PoolSettings
+
+    settings = _settings(by_reference=True)
+    assert PoolSettings.from_json(settings.to_json()).by_reference
+    with pytest.raises(ValueError, match="by_reference"):
+        _warm(tmp_path, pools, _submitter(tmp_path), settings=settings)
 
 
 def _recorded_entry_reads(monkeypatch) -> list:

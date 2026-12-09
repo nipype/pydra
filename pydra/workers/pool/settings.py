@@ -65,6 +65,9 @@ class PoolSettings:
         Calls a batch size needs before the batch probe judges it.
     probe_gain : float
         The cut in seconds per unit a doubled batch must give for the probe to keep doubling.
+    by_reference : bool
+        The pool reports done jobs by reference, so a worker serves a stored result reading its
+        context alone; written by `WarmPool` from its ``by_reference``.
     """
 
     lease: LeaseSettings = attrs.field(factory=LeaseSettings)
@@ -86,6 +89,7 @@ class PoolSettings:
     max_warm_sessions: int = attrs.field(default=4, validator=_positive)
     probe_samples: int = attrs.field(default=3, validator=_positive)
     probe_gain: float = attrs.field(default=0.05, validator=_fraction)
+    by_reference: bool = False
 
     def to_json(self) -> dict:
         record = attrs.asdict(self, recurse=False)

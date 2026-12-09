@@ -26,6 +26,8 @@ import pytest
 
 from pydra.engine.job import Job
 from pydra.engine.lease import LeaseSettings
+from pydra.engine.portable.identity import PydraIdentityV2
+from pydra.engine.portable.store import PortableStore
 from pydra.engine.submitter import Submitter
 
 POSIX = sys.platform != "win32"
@@ -235,11 +237,13 @@ def _class(name="cpu", **kwargs):
 class Pool:
     """A pool, a store and the jobs put on the pool, for one test."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, **store):
         from pydra.workers.pool.storage import PoolRoot
 
         self.pool = PoolRoot.open(root / "pool", LEASE, probe=False)
-        self.submitter = Submitter(cache_root=root / "store", worker="debug")
+        if store:
+            store = {"store": PortableStore(root / "store", **store)}
+        self.submitter = Submitter(cache_root=root / "store", worker="debug", **store)
         self.store = self.submitter.store
         self.tickets: list[tuple[str, str]] = []
 
@@ -1201,7 +1205,9 @@ def test_a_probing_ticket_sizes_each_call_from_the_calibration_of_its_earlier_ca
     monkeypatch.setattr(worker, "_run_batch", run_batch)
     for name in ("_lost_claim", "_held_here"):
         monkeypatch.setattr(worker, name, lambda claim: False)
-    monkeypatch.setattr(worker, "_within_crash_budget", lambda claim, entry: True)
+    monkeypatch.setattr(
+        worker, "_within_crash_budget", lambda claim, entry, group: True
+    )
     claim = SimpleNamespace(
         ticket=SimpleNamespace(residency=(), batch=16, probe=True),
         lease=SimpleNamespace(prove=lambda: True),
@@ -1233,7 +1239,9 @@ def test_a_batched_call_the_time_left_does_not_hold_recycles_the_worker(
     )
     for name in ("_lost_claim", "_held_here"):
         monkeypatch.setattr(worker, name, lambda claim: False)
-    monkeypatch.setattr(worker, "_within_crash_budget", lambda claim, entry: True)
+    monkeypatch.setattr(
+        worker, "_within_crash_budget", lambda claim, entry, group: True
+    )
     claim = SimpleNamespace(
         ticket=SimpleNamespace(residency=(), batch=2, probe=False),
         lease=SimpleNamespace(prove=lambda: True),
@@ -1261,3 +1269,166 @@ def test_a_batched_call_is_calibrated_once(tasks, tmp_path):
     for _ in range(3):  # the call's three jobs settle with the call's one sample
         Worker._calibrate(worker, sample)
     assert recorded == [sample]
+
+
+# -- jobs served from an entry of another context --------------------------------------------------
+
+
+@attrs.frozen
+class _Elsewhere(PydraIdentityV2):
+    """pydra's identity, with a context naming another host."""
+
+    def context(self, job, phase):
+        return {**super().context(job, phase), "host_label": "elsewhere"}
+
+
+@pytest.fixture
+def anywhere(tmp_path):
+    """A `Pool` whose store serves an entry of any context."""
+    p = Pool(tmp_path, reuse="any", trust="private")
+    yield p
+    p.pool.close()
+
+
+def _commit_elsewhere(pool: Pool, task) -> None:
+    """Commit ``task``'s result to the pool's store root under another context."""
+    store = PortableStore(pool.store.path, trust="private", identity=_Elsewhere())
+    with Submitter(worker="debug", store=store) as sub:
+        Job(task=task, submitter=sub, name="elsewhere").run()
+
+
+def _served_with_record(pool: Pool, job: Job) -> None:
+    """The job settled ``done`` (served) under an attempt whose commit record names the entry of
+    the other context, which the store reads back as a cross-context result."""
+    outcome = pool.newest(job)
+    assert outcome["outcome"] == "done" and outcome["served"] is True
+    _, record = pool.pool.newest(*pool.key(job))
+    job.attempt, job._work_dir_memo = record["attempt"], None
+    committed = pool.store.committed(job)
+    assert committed is not None and committed.served
+    assert committed.entry.fingerprint != pool.key(job)[1]
+    read = pool.store.read_committed(job, committed)
+    assert read.cross_context and read.outputs.out == {"x": 1, "square": 1, "root": 1.0}
+
+
+def test_a_batched_call_serves_another_contexts_entry_with_a_record(tasks, anywhere):
+    """A job of a batched call whose entry another context committed is served before the call,
+    left out of it, and settled with a commit record."""
+    _commit_elsewhere(anywhere, tasks.Square(x=1))
+    jobs = [anywhere.job(tasks.Square(x=x), f"s{x}") for x in (1, 2, 3)]
+    anywhere.put(jobs, batch=4)
+    _, code = _run(anywhere)
+    assert code == 0 and tasks.CALLS == [[2, 3]]
+    _served_with_record(anywhere, jobs[0])
+
+
+def test_the_crash_budget_serves_another_contexts_entry_with_a_record(
+    tasks, anywhere, monkeypatch
+):
+    """A job of a lost holder at its crash budget, whose entry another context commits after the
+    taker's store check and before the run loop's, is settled served by the crash budget, with a
+    commit record, instead of failed."""
+    from pydra.workers.pool.storage import PoolRoot
+    from pydra.workers.pool.worker import Worker
+
+    real_charges = PoolRoot.charges
+    monkeypatch.setattr(
+        PoolRoot,
+        "charges",
+        lambda self, *key: {**real_charges(self, *key), "crashes": 99},
+    )
+    real_take_over = Worker._take_over
+
+    def entry_after_the_check(self, claim, group):
+        runs = real_take_over(self, claim, group)
+        _commit_elsewhere(anywhere, tasks.Square(x=1))
+        return runs
+
+    monkeypatch.setattr(Worker, "_take_over", entry_after_the_check)
+    job = anywhere.job(tasks.Square(x=1), "s1")
+    digest = anywhere.put([job], batch=4)
+    _lost_call(anywhere, digest, [job])
+    _, code = _run(anywhere)
+    assert code == 0 and tasks.CALLS == []
+    assert [g["cause"] for g in anywhere.generations(job)] == ["put", "takeover"]
+    _served_with_record(anywhere, job)
+
+
+@pytest.mark.parametrize("expired", [False, True], ids=["lost", "expired"])
+@pytest.mark.parametrize("size", [1, 2], ids=["lone", "pair"])
+def test_a_taker_serves_another_contexts_entry_with_a_record(
+    tasks, anywhere, expired, size
+):
+    """A taker settles a job of a lost holder whose entry another context committed as served,
+    with a commit record: an open job (`_take_over`), one of several expired (`_expired_left`)
+    and a lone expired one (`_expired_job`)."""
+    _commit_elsewhere(anywhere, tasks.Square(x=1))
+    jobs = [anywhere.job(tasks.Square(x=x), f"s{x}") for x in (1, 2)[:size]]
+    digest = anywhere.put(jobs, batch=4)
+    _lost_call(anywhere, digest, jobs, expired=expired)
+    _, code = _run(anywhere)
+    assert code == 0 and 1 not in [x for call in tasks.CALLS for x in call]
+    _served_with_record(anywhere, jobs[0])
+
+
+@pytest.mark.parametrize(
+    "path", ["batched", "crash-budget", "lost", "expired-pair", "expired-lone"]
+)
+def test_a_serve_whose_record_fails_is_an_infrastructure_fault(
+    tasks, anywhere, monkeypatch, path
+):
+    """On each of the five served paths, a `record_served` that raises once requeues the job
+    uncharged under a ``restart`` generation (an infrastructure fault), never a timeout, a
+    ladder move or a failure; the next attempt serves it with a record."""
+    import errno
+
+    from pydra.workers.pool.storage import PoolRoot
+    from pydra.workers.pool.worker import Worker
+
+    real_record = PortableStore.record_served
+    raised = []
+
+    def once(self, job, result):
+        if not raised:
+            raised.append(job.attempt)
+            raise OSError(errno.EIO, "injected")
+        return real_record(self, job, result)
+
+    monkeypatch.setattr(PortableStore, "record_served", once)
+    if path == "crash-budget":
+        real_charges = PoolRoot.charges
+        monkeypatch.setattr(
+            PoolRoot,
+            "charges",
+            lambda self, *key: {**real_charges(self, *key), "crashes": 99},
+        )
+        real_take_over = Worker._take_over
+
+        def entry_after_the_check(self, claim, group):
+            runs = real_take_over(self, claim, group)
+            _commit_elsewhere(anywhere, tasks.Square(x=1))
+            return runs
+
+        monkeypatch.setattr(Worker, "_take_over", entry_after_the_check)
+    else:
+        _commit_elsewhere(anywhere, tasks.Square(x=1))
+    size = 2 if path in ("batched", "expired-pair") else 1
+    jobs = [anywhere.job(tasks.Square(x=x), f"s{x}") for x in (1, 2)[:size]]
+    digest = anywhere.put(jobs, batch=4)
+    if path != "batched":
+        _lost_call(anywhere, digest, jobs, expired=path.startswith("expired"))
+    _, code = _run(anywhere)
+    assert code == 0 and raised
+    causes = [g["cause"] for g in anywhere.generations(jobs[0])]
+    assert causes[-1] == "restart" and "ladder" not in causes
+    outcomes = [
+        anywhere.pool.read_outcome(
+            anywhere.pool._by_label(g["queue"]).name,
+            g["ticket"],
+            anywhere.key(jobs[0]),
+            g["attempt"],
+        )
+        for g in anywhere.generations(jobs[0])
+    ]
+    assert not [o for o in outcomes if o and o["outcome"] in ("failed", "moved")]
+    _served_with_record(anywhere, jobs[0])

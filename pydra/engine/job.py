@@ -246,6 +246,9 @@ class Job(ty.Generic[TaskType]):
         self.replace = False
         self.replaces = None
         self.replace_attempt = None
+        # The outputs `_reusable` reads of an entry it serves (None: all); a pool worker that
+        # reports by reference sets ``()``
+        self.served_outputs = None
         self._work_dir_memo = None
 
         # Save the submitter attributes needed to run the job later
@@ -332,6 +335,7 @@ class Job(ty.Generic[TaskType]):
         self.__dict__.setdefault("replace", False)
         self.__dict__.setdefault("replaces", None)
         self.__dict__.setdefault("replace_attempt", None)
+        self.__dict__.setdefault("served_outputs", None)
         self.__dict__.setdefault("_work_dir_memo", None)
         self.__dict__.setdefault("_unsuffixed_checksum", None)
         self.__dict__.setdefault("_accepted_absent", [])
@@ -697,7 +701,9 @@ class Job(ty.Generic[TaskType]):
         if self.store.finds:
             if looked_up and not lease.exclusive:
                 return None
-            result = self.accept_found(self.store.find(self), errored=True)
+            result = self.accept_found(
+                self.store.find(self, outputs=self.served_outputs), errored=True
+            )
             if result is not None:  # a reader in another process finds what was served
                 self.store.record_served(self, result)
             return result
