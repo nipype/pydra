@@ -675,7 +675,7 @@ class Reuse(Protocol):
              task: Task | None) -> list[Candidate]: ...
     def verdict(self, candidate: Candidate, current: Context, task: Task | None) -> Verdict: ...
     def served(self, candidate: Candidate, current: Context, task: Task | None,
-               entry: StoredEntry) -> None: ...                  # the reuse record
+               entry: StoredEntry) -> None: ...                  # the reuse record; entry as read
     def compare(self, candidate: Candidate, stored: StoredEntry, fresh: Mapping[str, Any],
                 fresh_digest: str, task: Task | None) -> None: ...   # before the fresh commit
 
@@ -690,7 +690,9 @@ class Miss:    pass
 Lookup = Hit | Verify | Replace | Miss
 
 class PortableStore:
-    def find(self, job: Job) -> Lookup: ...
+    def find(self, job: Job, *, probe: bool = False,
+             outputs: Collection[str] | None = None) -> Lookup: ...
+    def verdict(self, job: Job) -> tuple[Verdict, Candidate | None]: ...   # find's answer, unserved
     def lookup(self, checksum: str, context: Context, task: Task | None, stored=None) -> Result | None: ...
 ```
 
@@ -1298,3 +1300,48 @@ changes class: on a `shared` root, an entry with a pickle and a bad output diges
 reads it under that root's trust. A corrupt entry there is raised and never quarantined, set aside
 or resealed, as for every other read of a read-only root.
 
+
+## Amendment (2026-12-09): lookups and committed reads of named outputs, and a dry verdict (sections 7.1, 7.2)
+
+**A lookup may name the outputs it reads (§7.1).** `find(job, *, probe=False, outputs=None)`.
+With `outputs` named, a `Hit`'s result holds those outputs alone, as a `dict`, as
+`read(outputs=)` gives them (amendment of 2026-12-07); `outputs=()` serves the context alone, and
+None reads every output. The entry is still read through the descriptor whose `context.json` was
+ranked, with its digest required to equal `context_digest`, and every member read is verified as
+§6.2 and the amendment of 2026-12-07 say. The `Hit`'s `Committed` carries the entry's output digest.
+A name the job's task does not declare raises `UnknownOutput` before anything is read, and a
+string is refused with `TypeError`; `read`, `find` and `read_committed` share that check.
+`ResultStore.find` declares the keyword.
+- **`served` is given the entry as read.** Under named outputs the `StoredEntry` a `Reuse` hook's
+  `served` receives holds those outputs alone; a hook must not assume every output is there.
+- **The digest a rerun or a `REPLACE` evicts** (`begin_rerun`, §10) is read with `outputs=()`:
+  the context alone.
+- A partial lookup has the limits of a partial read: it does not detect a corrupt member of an
+  output it does not name. A later full read does, and quarantines the entry.
+
+**A committed read may name its outputs (§7.2).** `read_committed(job, committed, *,
+outputs=None)` reads the committed entry through `_read_entry(outputs=)`, and the result holds
+the named outputs alone, as a `dict`; `()` reads the context alone. The read stays bound to
+`committed.committed_digest`, which is the digest of the whole output section: an entry replaced
+since it was recorded is `ESTALE`, under named outputs as before. `cross_context`, `reused_in`,
+`committed` and `stored` are set as before. Outputs kept in the work directory (`stored=False`)
+are read whole, so the result then holds the task's `Outputs`, not a `dict`.
+`ResultStore.read_committed` declares the keyword.
+
+**A dry verdict (§7.1).** `PortableStore.verdict(job) -> tuple[Verdict, Candidate | None]` gives
+what `find` would answer without serving: the candidates ranked as `find` ranks them, and the first
+whose verdict is not `SKIP`, with that verdict; `(SKIP, None)` when there is none. A `REPLACE` of an
+address other than the job's own is `REFUSE`, as `find` ends on it.
+- Only `context.json` is read. Nothing is served, recorded, quarantined or resealed; `served` is
+  not called, and `legacy` roots are not read.
+- It does not detect corruption: a corrupt candidate it answers `SERVE` for is one `find` would
+  quarantine before taking the next. The caller reads what it needs of the candidate with
+  `read(entry, task, outputs=...)`, which verifies it.
+- `find` and `verdict` judge a candidate through one rule, which also refuses a verdict that is not
+  a `Verdict` (`ValueError`). An error of the hook, or `StoreUnavailable` from the own root,
+  propagates.
+- `expected_hits(jobs)` counts the jobs `verdict` answers `SERVE` for. It no longer counts a
+  `VERIFY`, `REFUSE` or `REPLACE` entry at the job's own address, and counts a `SERVE` of another
+  context or a read-only root. Which jobs it is given is RFC 0002's (§3.1 and its amendment of
+  2026-12-09): under `lookup_before_dispatch` all of them, otherwise those whose own address is
+  `present`.
