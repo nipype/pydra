@@ -1150,9 +1150,8 @@ class State:
             shape, var_ind = self._inner_splits(term)
             new_keys = self.inner_inputs[term].keys_final + [term]
         else:
-            container_ndim = self.container_ndim_all.get(term, 1)
-            shape = input_shape(self.inputs[term], container_ndim=container_ndim)
-            var_ind = range(prod(shape))
+            shape, counts = self._split_shape(term)
+            var_ind = range(sum(counts))
             new_keys = [term]
 
         return shape, var_ind, new_keys
@@ -1162,25 +1161,30 @@ class State:
         if op_single in self.inner_inputs:
             _, val = self._inner_splits(op_single)
             return val, self.inner_inputs[op_single].keys_final + [op_single]
-        shape = input_shape(
-            self.inputs[op_single],
-            container_ndim=self.container_ndim_all.get(op_single, 1),
-        )
-        return op["*"](range(prod(shape))), [op_single]
+        _, counts = self._split_shape(op_single)
+        return op["*"](range(sum(counts))), [op_single]
 
-    def _inner_splits(self, term):
-        """The shape and the ``(upstream index, item index)`` pairs of an inner input,
-        counting the items of each upstream element, so that elements of different
-        lengths are all split; the shape is the item count of each upstream element"""
+    def _split_shape(self, term):
+        """The shape of an input's items and the item count of each of its elements.
+        The shape is the nested shape when the input is rectangular, else
+        ``(item counts,)``, so that elements of different lengths are all split"""
         ndim = self.container_ndim_all.get(term, 1)
+        shape = input_shape(self.inputs[term], container_ndim=ndim)
         counts = [
             len(list(flatten([value], max_depth=ndim))) for value in self.inputs[term]
         ]
+        if prod(shape) != sum(counts):
+            shape = (tuple(counts),)
+        return shape, counts
+
+    def _inner_splits(self, term):
+        """The shape and the ``(upstream index, item index)`` pairs of an inner input"""
+        shape, counts = self._split_shape(term)
         outer = itertools.chain.from_iterable(
             itertools.repeat(x, n)
             for x, n in zip(self.inner_inputs[term].ind_l, counts)
         )
-        return (tuple(counts),), op["."](outer, range(sum(counts)))
+        return shape, op["."](outer, range(sum(counts)))
 
     def _get_element(self, value: ty.Any, field_name: str, ind: int) -> ty.Any:
         """
