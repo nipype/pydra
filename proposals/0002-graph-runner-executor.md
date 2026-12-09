@@ -371,8 +371,8 @@ class Absent:
   and `value_0 … value_{n-1}` (accept). It returns `value_k` for the first `k` whose `when_k` is
   true, whatever that value is, and `Absent("not-routed")` if none is true.
 - It is generated per arity because only top-level lazy fields are resolved
-  (`submitter.py:1153-1157`); a variadic or list-of-lazy input is not. Nested-lazy resolution would
-  remove the need and is not proposed here.
+  (`submitter.py:1153-1157`); a variadic or list-of-lazy input is not. Revision 9 resolves lazy
+  fields inside list, tuple and dict inputs (see its amendment); `select(n)` is unchanged.
 
 **(d) Loops, instantiated at run time: `workflow.loop(body, until="done", carry=None, index=None, max_rounds=None)`.**
 - `loop` returns a task class. Its inputs are `body`'s (without `index`); its outputs are `body`'s, with
@@ -1280,3 +1280,34 @@ rebuilt or resolved again, and its lookup context is the new store's. A `task` t
 record is refused (`ValueError`). It is for the coordinator side: the job takes the given
 submitter's resident set. A worker rebuilds a job it receives as JSON with `worker_job` (RFC 0005
 §5.2).
+
+## Amendment (2026-12-09, rev. 9): lazy fields inside list, tuple and dict inputs
+
+**Nested reads (§2.3(c), §3.1).** A lazy field inside the list, tuple or dict value of a node input,
+at any depth of lists, tuples and dict values, is a read like a direct lazy input. Before, the graph
+formed edges only from direct `LazyOutField` values and the runner resolved only direct lazy
+fields, so `Join(vs=[b.out, a.out])` could run before `b` and received the lazy field objects.
+- `Node.nested_reads` lists them per input, each with its leaf position in the value's depth-first
+  order. The workflow graph adds an edge from each upstream node.
+- `NodeExecution` waits on each upstream node, reads its whole value, and rebuilds the container
+  with its type and order kept. The task, its value and its checksum equal the literal form.
+- `TypeParser` checks a nested lazy field's type against the type of its position in the
+  container. `upstream(job)` lists the upstream jobs a nested read was resolved from, with index
+  None. `Task._check_resolved` and `workflow_nodes` see nested lazy fields.
+
+**State.** A nested read adds no state to its node. It may read a node with no state or one
+combined over every axis, whose whole value it reads, as a direct input of a node that inherits no
+state from that upstream does. A nested read of a node whose output is still split (split, partly
+combined, or with state inherited from upstream) is refused. The node's own splitter is unaffected:
+each element reads the whole container.
+
+**Refusals.** `LazyContainerError` (a `TypeError`) is raised when the node is added or the input is
+set, for a lazy field inside another list, tuple, deque or mapping type (subclasses such as
+`namedtuple`, `OrderedDict` and `StateArray` included), inside the value of a split field, or
+reading a split node as above. Sets and dict keys cannot hold a lazy field, which is unhashable.
+Objects of other types are not searched.
+
+**Absent (§2.3(a)).** An `Absent` read into a container follows the field's `absent=` mode:
+`"propagate"` propagates it as a whole-value `Absent`, `"accept"` keeps it, `"fill"` replaces it by
+the fill value and `"drop"` removes it from its container. An accepted, filled or dropped leaf is
+recorded at its leaf position. A gated-off node reads no container.
