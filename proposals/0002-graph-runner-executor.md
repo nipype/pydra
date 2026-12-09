@@ -1220,7 +1220,9 @@ results change on every path that uses the legacy `State`, the barrier among the
 - a zip of two inner inputs whose counts per upstream element differ raises `ValueError` ("do not
   have same shape"), where it returned a truncated zip;
 - an inner input and a field of the node's own take their shape from one rule: the nested shape
-  when the values are rectangular, else the item count of each element. A zip of the two pairs as
+  when the values are rectangular (every element holds the same number of items), else the item
+  count of each element, so two ragged inputs of equal total but different counts do not pair. A
+  zip of the two pairs as
   before on rectangular values, pairs on ragged values whose counts match, and raises `ValueError`
   when they differ;
 - a ragged field of the node's own, with `container_ndim` above 1, splits every item, where it split
