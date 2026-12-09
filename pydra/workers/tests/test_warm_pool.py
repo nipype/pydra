@@ -2605,3 +2605,20 @@ def test_jobs_on_a_shared_store_pool_need_no_user_cache(tmp_path, tasks, pools):
         work_dir=lambda c, f, a: tmp_path / "work" / f"{c}-{a}",
     )
     _without_the_run_cache(tmp_path, tasks, pools, store)
+
+
+@pytest.mark.parametrize("by_reference", [False, True])
+def test_a_content_faults_errored_result_carries_its_fault(
+    tmp_path, tasks, pools, by_reference
+):
+    """The errored result the pool reports for a content fault carries the fault record the
+    worker classified (``Result.fault``), as reported or by reference."""
+    from pydra.workers.pool.faults import FaultRecord
+
+    sub = _submitter(tmp_path)
+    pool = _warm(tmp_path, pools, sub, by_reference=by_reference)
+    runner = _drive(sub, tasks.Fails(xs=[1]), pool, check=False)
+    ((_, outcome),) = runner.reported
+    assert outcome.errored and isinstance(outcome.fault, FaultRecord)
+    assert (outcome.fault.kind, outcome.fault.type) == ("content", "RuntimeError")
+    assert "always fails" in outcome.fault.message

@@ -1769,6 +1769,8 @@ class WarmPool:
                 found = self._result(j.job, attempt, settled=False)
                 if found is None or isinstance(found, Failed) or not found.errored:
                     found = None
+                else:
+                    found.fault = _faults.FaultRecord.from_json(fault)
             return (
                 "report",
                 found
