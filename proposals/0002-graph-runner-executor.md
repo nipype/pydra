@@ -1224,7 +1224,8 @@ results change on every path that uses the legacy `State`, the barrier among the
   before on rectangular values, pairs on ragged values whose counts match, and raises `ValueError`
   when they differ;
 - a ragged field of the node's own, with `container_ndim` above 1, splits every item, where it split
-  only as many items as it has elements.
+  only as many items as it has elements; its zip with a field of one item per element raises
+  `ValueError`, where it paired the first items.
 
 An inner split over an upstream with a partial combiner is unchanged on rectangular values. On
 ragged values the legacy `State` gives a different number of items than before, and its pairing is
