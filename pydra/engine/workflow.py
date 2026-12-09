@@ -356,9 +356,8 @@ class Workflow(ty.Generic[WorkflowOutputsType]):
         # TODO: create connection is run twice
         for node in nodes:
             other_states = {}
-            gates = node.gates if isinstance(node, Node) else node.node.gates
-            reads = [(f.name, node._task[f.name]) for f in get_fields(node._task)]
-            for name, lf in reads + list(gates.items()):
+            spec = node if isinstance(node, Node) else node.node
+            for name, lf in spec.lazy_inputs + list(spec.gates.items()):
                 if isinstance(lf, LazyOutField):
                     # adding an edge to the graph if job id expecting output from a different job
 
@@ -415,7 +414,7 @@ class Workflow(ty.Generic[WorkflowOutputsType]):
                 else:
                     node._state = state.State(
                         node.name,
-                        splitter=None,
+                        splitter=spec.entry_group(other_states),
                         other_states=other_states,
                         combiner=combiner,
                     )
