@@ -1006,3 +1006,19 @@ were not addressed. Later decisions are folded into the sections they amend.
 | 2 | I9 `.sif` not portable; `:tag` appended to resolved forms | `docker://` digest is the portable Singularity form; `.sif` content stated as exact but per-site, re-checked in the worker; `execute` stops appending `:{tag}` to resolved references (§5.3, I6) |
 | 2 | I10 Lmod unprobed, extra call, ambient modules | Resolution specified (purge, load, name mapping, dependencies and shell modules recorded), the extra call costed, no-Lmod rule, measurement required before merge (§5.3, §7, §10) |
 | 2 | I11 key depends on classification and env vars | Record carries `walk` (tier, overrides) so a mismatch is explainable; unowned library modules get an owner from `packages_distributions`; 3.14/3.15 bytecode reading listed as unchecked and required in I4's tests; goal 1 stated as conditional (§2, §3.1, §4.1, §4.2, §8) |
+
+## Amendment (2026-12-09): the batched callable in the record (section 3.1)
+
+`code@1` names the batched callable as it names the executor. A task that declares `batched=` (RFC
+0005 §4.4) has `task.batched` in its record, keyed only when one is declared. It was
+`py@1:<digest of the callable>`, so a versioned task's record moved with every edit of its batched
+callable. It is now `code@1:<digest>` of the callable in the form the task's executor takes:
+- a function, as its `TaskFunction`: under a declared `version`, its qualified name and that
+  version, not its code; with no version, its code walk;
+- any other callable of a versioned task that is not a shell task, as its module, qualified name
+  and version;
+- any other callable of an unversioned task, by the same walk as before, now under `code@1`.
+
+Another body under the same name and version keeps the record, and another version moves it. The
+checksum of every task that declares `batched=` moves once, since the tag changes even where the
+digest does not; no other record changes.
