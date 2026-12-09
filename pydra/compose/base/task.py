@@ -737,7 +737,9 @@ class Task(ty.Generic[OutputsType]):
 
     def _check_resolved(self):
         """Checks that all the fields in the task have been resolved"""
-        if lazy_values := [n for n, v in attrs_values(self).items() if is_lazy(v)]:
+        from pydra.engine.lazy import holds_lazy
+
+        if lazy_values := [n for n, v in attrs_values(self).items() if holds_lazy(v)]:
             raise ValueError(
                 f"Cannot execute {self} because the following fields "
                 f"still have lazy values {lazy_values}"

@@ -4,8 +4,8 @@ from enum import Enum
 import attrs
 from pydra.engine import lazy
 from pydra.utils.general import attrs_values, asdict
-from pydra.utils.typing import is_lazy
-from pydra.engine.state import State, add_name_splitter, add_name_combiner
+from pydra.utils.typing import StateArray, is_lazy
+from pydra.engine.state import State, add_name_splitter, add_name_combiner, entry_key
 
 if ty.TYPE_CHECKING:
     from pydra.engine.workflow import Workflow
@@ -49,8 +49,15 @@ class Node(ty.Generic[OutputType]):
         init=False, default=None, eq=False, hash=False, repr=False
     )
     _state: State | None = attrs.field(init=False, default=NOT_SET)
+    _nested_reads: dict[str, list[tuple[int, "lazy.LazyField"]]] = attrs.field(
+        init=False, factory=dict, eq=False, repr=False
+    )
+    _entries: dict[str, tuple[str, "lazy.LazyField"]] = attrs.field(
+        init=False, factory=dict, eq=False, repr=False
+    )
 
     def __attrs_post_init__(self):
+        self._set_nested_reads()
         self._set_state()
 
     class Inputs:
@@ -75,7 +82,8 @@ class Node(ty.Generic[OutputType]):
 
         def __setattr__(self, name: str, value: ty.Any) -> None:
             setattr(self._node._task, name, value)
-            if is_lazy(value):
+            self._node._set_nested_reads()
+            if lazy.holds_lazy(value):
                 upstream_states = self._node._get_upstream_states()
                 if (
                     not self._node._state
@@ -115,6 +123,46 @@ class Node(ty.Generic[OutputType]):
             name: value
             for name, value in (("_when", self._when), ("_unless", self._unless))
             if value is not None
+        }
+
+    @property
+    def nested_reads(self) -> dict[str, list[tuple[int, "lazy.LazyField"]]]:
+        """The lazy fields inside the list, tuple and dict values of the node's inputs,
+        by input name, each with its leaf position (see
+        :func:`~pydra.engine.lazy.nested_lazy_fields`)"""
+        return self._nested_reads
+
+    @property
+    def entries(self) -> dict[str, tuple[str, "lazy.LazyField"]]:
+        """Each lazy field inside an input's value by its
+        :func:`~pydra.engine.state.entry_key`, with the name of the input"""
+        return self._entries
+
+    @property
+    def lazy_inputs(self) -> list[tuple[str, "lazy.LazyField"]]:
+        """The node's lazy reads: each lazy input by name, then each lazy field inside an
+        input's value by its :func:`~pydra.engine.state.entry_key`"""
+        direct = [(n, v) for n, v in self.input_values if is_lazy(v)]
+        return direct + [(k, lf) for k, (_, lf) in self._entries.items()]
+
+    def _set_nested_reads(self) -> None:
+        """Find the lazy fields inside the node's input values, refusing (with
+        ``LazyContainerError``) one inside the values of a split field"""
+        reads = {}
+        for name, value in self.input_values:
+            if isinstance(value, StateArray):  # the values of a split field
+                if lazy.nested_lazy_fields(list(value)):
+                    raise lazy.LazyContainerError(
+                        f"{self.name}.{name} is split over a value holding lazy "
+                        "fields; split over a lazy field itself instead"
+                    )
+            elif found := lazy.nested_lazy_fields(value):
+                reads[name] = found
+        self._nested_reads = reads
+        self._entries = {
+            entry_key(name, position): (name, lf)
+            for name, found in reads.items()
+            for position, lf in found
         }
 
     @property
@@ -201,6 +249,8 @@ class Node(ty.Generic[OutputType]):
             for key, val in self._task._container_ndim.items():
                 container_ndim[f"{self.name}.{key}"] = val
         other_states = self._get_upstream_states()
+        if (group := self.entry_group(other_states)) and not _reads_upstream(splitter):
+            splitter = [group, splitter] if splitter else group
         if splitter or combiner or other_states:
             self._state = State(
                 self.name,
@@ -222,10 +272,27 @@ class Node(ty.Generic[OutputType]):
         else:
             self._state = None
 
+    def entry_group(
+        self, other_states: dict[str, tuple["State", list[str]]]
+    ) -> "str | tuple[str, ...] | None":
+        """The scalar group of the upstream states the node pairs by key when a lazy
+        field inside an input's value reads a split node: every split node it reads,
+        directly or inside a value, so that their elements pair rather than multiply;
+        None if no lazy field inside a value reads one"""
+        split = [n for n, (st, _) in other_states.items() if st.splitter_rpn_final]
+        read = {
+            lf._node.name
+            for _, lf in self._entries.values()
+            if isinstance(lf, lazy.LazyOutField)
+        }
+        if not read.intersection(split):
+            return None
+        return f"_{split[0]}" if len(split) == 1 else tuple(f"_{n}" for n in split)
+
     def _get_upstream_states(self) -> dict[str, tuple["State", list[str]]]:
         """Get the states of the upstream nodes that are connected to this node"""
         upstream_states = {}
-        for inpt_name, val in self.input_values + tuple(self.gates.items()):
+        for inpt_name, val in self.lazy_inputs + list(self.gates.items()):
             if (
                 isinstance(val, lazy.LazyOutField)
                 and val._node.state
@@ -249,6 +316,13 @@ class Node(ty.Generic[OutputType]):
         #     breakpoint()
         #     inputs_dict = {inp: getattr(self.inputs, inp) for inp in self.input_names}
         #     return None, inputs_dict
+
+
+def _reads_upstream(splitter: ty.Any) -> bool:
+    """Whether a splitter names an upstream state (a ``_<node>`` term)"""
+    if isinstance(splitter, str):
+        return splitter.startswith("_")
+    return any(_reads_upstream(s) for s in splitter or ())
 
 
 def check_gate(node: str, gate: str, value: ty.Any) -> None:
