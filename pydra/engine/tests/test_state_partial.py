@@ -1689,6 +1689,63 @@ def test_unalignable_zip_is_a_typed_node_error(submitter):
     assert entry.phase == "resolution" and entry.state_key is None
 
 
+@python.define
+def PairLists(a: list[int], b: list[int]) -> str:
+    return f"{a}|{b}"
+
+
+@python.define
+def AddY(x: list[int], y: int) -> list[int]:
+    return [v + y for v in x]
+
+
+def _static_with_partial(order, superset):
+    """Per-record ``Z`` zipping a static ``S`` (each record's list, shifted by each
+    ``y`` when ``superset``) with the partial per-record gather ``C``"""
+
+    def build(x: list[int]):
+        a = workflow.add(L().split("x", x=x), name="A")
+        if superset:
+            s = workflow.add(AddY(x=a.out).split("y", y=[0, 100]), name="S")
+        else:
+            s = workflow.add(IdentL(x=a.out), name="S")
+        b = workflow.add(Inc().split("x", x=a.out), name="B")
+        c = workflow.add(Ident(x=b.out).combine("B.x"), name="C")
+        z = workflow.add(PairLists(a=s.out, b=c.out).split(order), name="Z")
+        return z.out
+
+    build.__name__ = "StaticWithPartial" + "".join(order) + "S" * superset
+    return workflow.define(build)
+
+
+ORDERS = pytest.mark.parametrize(
+    "order", [("_S", "_C"), ("_C", "_S")], ids=["S-C", "C-S"]
+)
+
+
+@ORDERS
+def test_keyed_zip_of_static_and_partial_on_one_axis(order, submitter):
+    """A static and a partial node holding the same axis pair per record, in either
+    order: the partial one carries"""
+    runner = runner_for(submitter, _static_with_partial(order, False)(x=[1, 2]))
+    drain(runner)
+    assert runner.done and not runner.failed
+    assert outputs(runner) == ["[1, 2, 3]|[2, 3, 4]", "[2, 4, 6]|[3, 5, 7]"]
+
+
+@ORDERS
+def test_keyed_zip_with_no_partial_carrier_is_a_typed_node_error(order, submitter):
+    """A static operand holding more axes than every partial one is not a carrier: the
+    zip is a ``PydraStateError`` of the node, with no job"""
+    runner = runner_for(submitter, _static_with_partial(order, True)(x=[1, 2]))
+    drain(runner)
+    assert runner.done and runner.failed
+    z = runner.exec_graph["Z"]
+    assert isinstance(z.errored[None], PydraStateError) and not z._tasks
+    (entry,) = [e for e in runner.entries if e.job_name == "Z"]
+    assert entry.phase == "resolution" and entry.state_key is None
+
+
 @pytest.mark.parametrize("wf", [SiblingZip, ElemSide, ElemGather])
 def test_keyed_zip_any_worker(wf, any_worker, tmp_path):
     """A keyed zip gives the same values on every worker"""

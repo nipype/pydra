@@ -272,13 +272,15 @@ def operand_axes(ex: "NodeExecution", name: str) -> dict[tuple, frozenset[str]] 
     return _compound(paths, {p: axis(ex, name, p) for p in paths}, ties(ex, name))
 
 
-def _carrier(axes: dict[str, dict[tuple, frozenset[str]] | None]) -> str | None:
-    """The operand of a scalar splitter that holds every axis of the others, in an
-    order none of them contradicts; None if there is none"""
+def _carrier(
+    axes: dict[str, dict[tuple, frozenset[str]] | None], candidates: ty.Iterable[str]
+) -> str | None:
+    """The operand among ``candidates`` of a scalar splitter that holds every axis of
+    the others, in an order none of them contradicts; None if there is none"""
     if any(a is None for a in axes.values()):
         return None
     order = {t: list(dict.fromkeys(a.values())) for t, a in axes.items()}
-    carrier = max(order, key=lambda t: len(order[t]))
+    carrier = max(candidates, key=lambda t: len(order[t]))
     held = set(order[carrier])
     for a in order.values():
         if not set(a) <= held or (set(a) == held and a != order[carrier]):
@@ -291,7 +293,9 @@ def keyed_zips(
 ) -> tuple[list[str], list[str]]:
     """Replace each scalar splitter whose operands are all upstream-state terms (none in
     ``skip``) and have a carrier (see :func:`_carrier`) by the carrier; returns the
-    splitter and the upstream nodes of the terms replaced"""
+    splitter and the upstream nodes of the terms replaced. A static operand never
+    carries a partial one: if only a static operand would carry, raises
+    ``PydraStateError``"""
     stack: list = []
     for token in rpn:
         if token in (".", "*"):
@@ -316,7 +320,17 @@ def keyed_zips(
             return tree
         group = leaves(tree)
         if group and all(t.startswith("_") and t not in skip for t in group):
-            carrier = _carrier({t: operand_axes(ex, t[1:]) for t in group})
+            axes = {t: operand_axes(ex, t[1:]) for t in group}
+            partial = [
+                t for t in group if ex.graph.node(t[1:])._classify() == "partial"
+            ]
+            carrier = _carrier(axes, partial or group)
+            if carrier is None and partial and _carrier(axes, group) is not None:
+                raise PydraStateError(
+                    f"Node {ex.name!r} zips {group}, and no partial operand among "
+                    f"{partial} holds every axis of the others: split the partial "
+                    "operand over the missing axes or zip them separately"
+                )
             if carrier is not None:
                 aligned.extend(t[1:] for t in group if t != carrier)
                 return carrier
@@ -381,7 +395,10 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
     rpn = remove_inp_from_splitter_rpn(
         rpn, [f"_{u}" for u in state.aligned if u not in inner_sources]
     )
-    rpn, zipped = keyed_zips(ex, rpn, {f"_{u}" for u in inner_sources})
+    try:
+        rpn, zipped = keyed_zips(ex, rpn, {f"_{u}" for u in inner_sources})
+    except PydraStateError as error:
+        return "error", error
     aligned = list(dict.fromkeys(state.aligned + zipped))
     prev_terms = [t for t in prev_terms if t in rpn]
     partial_prevs = [p for p in partial_prevs if f"_{p}" in rpn]
