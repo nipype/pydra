@@ -1663,10 +1663,16 @@ The description is written in JCS form as a private payload under `<pool>/privat
 `pydra-store@1`) and named in `PoolSettings.store`; the pool's `collect` never removes it, and
 settings that set it are refused. A worker rebuilds the store from it after the ownership walk and
 the sha256 check of §5.2 (`Worker(store=)` overrides it) and passes it to `decode` on every decode
-path. A store with an argument outside the allow-list, such as a reuse hook, has no description
-(`StoreNotDescribable`): a pool whose codec is not `PrivatePickle` refuses it, and under
-`PrivatePickle` the pool names no description and each job keeps the store it was pickled with. An
-unknown class or value type, or a malformed description, is `StoreDescriptionError`.
+path. A store with an argument outside the allow-list, such as a reuse hook or a `work_dir`
+function, has no description (`StoreNotDescribable`): a pool whose codec is not `PrivatePickle`
+refuses it, and under `PrivatePickle` the pool names no description and each job keeps the store it
+was pickled with. An unknown class or value type, or a malformed description, is
+`StoreDescriptionError`.
+
+This is a break for shared roots. A `PortableStore(trust="shared")` requires `work_dir=` to be a
+function (RFC 0003 §5.4), so it is never describable, and a pool whose codec is not `PrivatePickle`
+refuses every shared-trust store, where it could be constructed before. A JSON codec needs a
+`private` or `trusted` store; a pool on a shared root uses `PrivatePickle`.
 
 **Faults (§6).** Two rows are added to the table.
 
