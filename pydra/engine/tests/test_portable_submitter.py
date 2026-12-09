@@ -457,7 +457,7 @@ def test_ready_find_miss_costs_no_find(tmp_path, monkeypatch):
         )
         calls.clear()
         (a,) = runner.ready().dispatch
-        assert calls == [("A", {})]
+        assert calls == [("A", {"outputs": None})]
 
 
 def test_a_hit_is_read_off_the_event_loop(tmp_path, monkeypatch):

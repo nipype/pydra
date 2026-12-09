@@ -31,6 +31,7 @@ from pydra.engine.store import AnyReuse, ExactReuse
 from pydra.engine.submitter import Submitter
 from pydra.utils.storagedir import StorageDir
 
+from .test_portable_entry import opened  # noqa: F401
 from .test_portable_store import IDENT, TRUST, _Lost, make, posix_only, staging_names
 from .test_portable_workdirs import _Count, job_in
 
@@ -678,3 +679,106 @@ def test_readonly_root_header_mismatch_found_late_still_raises(tmp_path):
     make(tmp_path, "donor", identity=PydraIdentityV1(recorded_only={"host"}))
     with pytest.raises(StoreLayoutMismatch):
         store.find(job)
+
+
+# -- lookups of named outputs -------------------------------------------------------------------------
+
+
+@pytest.fixture
+def reads(monkeypatch):
+    """Patch a store so each `_read_entry` records the ``outputs`` it was given."""
+
+    def spy_on(store):
+        seen: list = []
+        real = store._read_entry
+
+        def spy(*args, **kw):
+            seen.append(kw.get("outputs"))
+            return real(*args, **kw)
+
+        monkeypatch.setattr(store, "_read_entry", spy)
+        return seen
+
+    return spy_on
+
+
+class _Recording(Scripted):
+    """`Scripted`, recording the outputs of the entry ``served`` is given."""
+
+    def served(self, candidate, current, task, entry):
+        self.log.append(("served-outputs", dict(entry.outputs)))
+        super().served(candidate, current, task, entry)
+
+
+def test_find_of_named_outputs_serves_them_alone(tmp_path, reads):
+    """``find(job, outputs=...)`` reads only those outputs, which the `Hit` holds as a dict, and
+    ``served`` sees the same partial entry; ``()`` serves the context alone, still committed
+    under the entry's output digest."""
+    hook = _Recording()
+    store = make(tmp_path, reuse=hook)
+    job = jobfor(tmp_path, store)
+    committed = put(store, job, "a", out=5)
+    seen = reads(store)
+    alone = store.find(job, outputs=())
+    assert isinstance(alone, Hit) and alone.result.outputs == {}
+    assert alone.result.context["licence"] == "a"
+    assert alone.result.committed.committed_digest == committed.committed_digest
+    named = store.find(job, outputs=["out"])
+    assert named.result.outputs == {"out": 5}
+    assert store.find(job).result.outputs.out == 5
+    assert seen == [frozenset(), frozenset({"out"}), None]
+    assert hook.calls("served-outputs") == [
+        ("served-outputs", {}),
+        ("served-outputs", {"out": 5}),
+        ("served-outputs", {"out": 5}),
+    ]
+
+
+def test_find_refuses_an_output_the_task_does_not_declare(tmp_path, reads):
+    """A name the task does not declare is `UnknownOutput` before anything is read; a string is a
+    `TypeError`."""
+    from pydra.engine.portable.errors import UnknownOutput
+
+    store = make(tmp_path)
+    job = jobfor(tmp_path, store)
+    put(store, job, "a")
+    seen = reads(store)
+    with pytest.raises(UnknownOutput, match="z"):
+        store.find(job, outputs=["z"])
+    with pytest.raises(TypeError):
+        store.find(job, outputs="out")
+    assert seen == []
+
+
+def test_find_before_dispatch_passes_the_outputs_on(tmp_path, reads):
+    from pydra.engine.runner import find_before_dispatch
+
+    store = make(tmp_path)
+    job = jobfor(tmp_path, store)
+    put(store, job, None, out=5)
+    seen = reads(store)
+    found, complete = find_before_dispatch(store, job, False, outputs=())
+    assert complete and isinstance(found, Hit) and found.result.outputs == {}
+    assert find_before_dispatch(store, job, True)[0].result.outputs.out == 5
+    assert seen == [frozenset(), None]
+
+
+@python.define
+def _Blob(a: int) -> bytes:
+    return b"x" * a
+
+
+def test_find_of_no_outputs_opens_no_output_member(tmp_path, opened):
+    """``find(job, outputs=())`` opens ``entry.json`` and ``context.json`` alone; a full `find`
+    opens the output's member too."""
+    store = make(tmp_path)
+    sub = Submitter(worker="debug", store=store, cache_root=tmp_path / "pc")
+    job = Job(task=_Blob(a=3), name="j", submitter=sub)
+    store.publish(job.checksum, None, job.context, {"out": b"xyz"}, job.task, None)
+    head = {"entry.json", "context.json"}
+    opened.clear()
+    assert store.find(job, outputs=()).result.outputs == {}
+    assert set(opened) == head
+    opened.clear()
+    assert store.find(job).result.outputs.out == b"xyz"
+    assert set(opened) > head
