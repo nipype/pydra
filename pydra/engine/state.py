@@ -1173,7 +1173,7 @@ class State:
         counts = [
             len(list(flatten([value], max_depth=ndim))) for value in self.inputs[term]
         ]
-        if prod(shape) != sum(counts):
+        if prod(shape) != sum(counts) or len(set(counts)) > 1:
             shape = (tuple(counts),)
         return shape, counts
 

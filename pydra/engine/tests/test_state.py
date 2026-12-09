@@ -2747,3 +2747,13 @@ def test_state_own_ragged_split():
     st = State(name="NB", splitter="d")
     st.prepare_states(inputs={"NB.d": [[1, 2], [3, 4, 5]]}, container_ndim={"NB.d": 2})
     assert [s["NB.d"] for s in st.states_val] == [1, 2, 3, 4, 5]
+
+
+def test_state_zip_ragged_equal_total_raises():
+    """two ragged fields with the same total but different counts per element"""
+    st = State(name="NB", splitter=("x", "y"))
+    with pytest.raises(ValueError, match="do not have same shape"):
+        st.prepare_states(
+            inputs={"NB.x": [[1, 2], []], "NB.y": [[], [7, 8]]},
+            container_ndim={"NB.x": 2, "NB.y": 2},
+        )
