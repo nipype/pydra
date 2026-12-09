@@ -1,11 +1,10 @@
 import typing as ty
-from copy import deepcopy
 from enum import Enum
 import attrs
 from pydra.engine import lazy
 from pydra.utils.general import attrs_values, asdict
 from pydra.utils.typing import StateArray, is_lazy
-from pydra.engine.state import State, add_name_splitter, add_name_combiner, entry_key
+from pydra.engine.state import State, entry_key
 
 if ty.TYPE_CHECKING:
     from pydra.engine.workflow import Workflow
@@ -237,40 +236,23 @@ class Node(ty.Generic[OutputType]):
             )
 
     def _set_state(self) -> None:
-        # Add node name to state's splitter, combiner and container_ndim loaded from the def
-        splitter = deepcopy(self._task._splitter)  # these can be modified in state
-        combiner = deepcopy(self._task._combiner)  # these can be modified in state
-        container_ndim = {}
-        if splitter:
-            splitter = add_name_splitter(splitter, self.name)
-        if combiner:
-            combiner = add_name_combiner(combiner, self.name)
-        if self._task._container_ndim:
-            for key, val in self._task._container_ndim.items():
-                container_ndim[f"{self.name}.{key}"] = val
         other_states = self._get_upstream_states()
-        if (group := self.entry_group(other_states)) and not _reads_upstream(splitter):
-            splitter = [group, splitter] if splitter else group
-        if splitter or combiner or other_states:
-            self._state = State(
-                self.name,
-                splitter=splitter,
-                other_states=other_states,
-                combiner=combiner,
-                container_ndim=container_ndim,
-            )
-            if combiner:
-                if not_split := [
-                    c
-                    for c in combiner
-                    if not any(c in s for s in self.state.splitter_rpn) and "." not in c
-                ]:
-                    raise ValueError(
-                        f"Combiner fields {not_split} for Node {self.name!r} are not in the "
-                        f"splitter  {self.state.splitter_rpn}"
-                    )
-        else:
-            self._state = None
+        self._state = State.of_task(
+            self._task,
+            self.name,
+            other_states=other_states,
+            lead=self.entry_group(other_states),
+        )
+        if self._state and self._state.combiner:
+            if not_split := [
+                c
+                for c in self._state.combiner
+                if not any(c in s for s in self.state.splitter_rpn) and "." not in c
+            ]:
+                raise ValueError(
+                    f"Combiner fields {not_split} for Node {self.name!r} are not in the "
+                    f"splitter  {self.state.splitter_rpn}"
+                )
 
     def entry_group(
         self, other_states: dict[str, tuple["State", list[str]]]
@@ -316,13 +298,6 @@ class Node(ty.Generic[OutputType]):
         #     breakpoint()
         #     inputs_dict = {inp: getattr(self.inputs, inp) for inp in self.input_names}
         #     return None, inputs_dict
-
-
-def _reads_upstream(splitter: ty.Any) -> bool:
-    """Whether a splitter names an upstream state (a ``_<node>`` term)"""
-    if isinstance(splitter, str):
-        return splitter.startswith("_")
-    return any(_reads_upstream(s) for s in splitter or ())
 
 
 def check_gate(node: str, gate: str, value: ty.Any) -> None:

@@ -9,7 +9,9 @@ from pydra.engine.state import (
     add_name_splitter,
     remove_inp_from_splitter_rpn,
     converter_groups_to_input,
+    group_axis,
 )
+from pydra.utils.typing import StateArray
 
 
 # TODO: feature?
@@ -2760,3 +2762,224 @@ def test_state_zip_ragged_equal_total_raises():
             inputs={"NB.x": [[1, 2], []], "NB.y": [[], [7, 8]]},
             container_ndim={"NB.x": 2, "NB.y": 2},
         )
+
+
+# ----------------------------------------------------------------------------------
+# A combiner that groups a split field (``combine(..., by=)``)
+
+BY = [1, 0, 1, 0]
+
+
+def _grouped(splitter, combiner, group_by, inputs):
+    st = State(name="NA", splitter=splitter, combiner=combiner, group_by=group_by)
+    st.prepare_states(inputs=inputs)
+    return st
+
+
+def test_group_by_replaces_the_axis():
+    st = _grouped("x", "x", {"x": BY}, {"NA.x": list("abcd")})
+    axis = group_axis("NA.x", BY)
+    assert st.keys_final == [axis]
+    assert st.states_ind_final == [{axis: 0}, {axis: 1}]
+    assert st.final_combined_ind_mapping == {0: [1, 3], 1: [0, 2]}
+    assert st.splitter_rpn_final == [axis]
+    assert st.depth() == 1
+    assert st.nest_output_type(str) == StateArray[list[str]]
+    # the node's own elements are untouched
+    assert [s["NA.x"] for s in st.states_val] == list("abcd")
+
+
+def test_group_by_keeps_other_axes():
+    st = _grouped(
+        ["a", "row"], "row", {"row": [1, 0, 1]}, {"NA.a": [7, 8], "NA.row": [0, 1, 2]}
+    )
+    axis = group_axis("NA.row", [1, 0, 1])
+    assert st.keys_final == ["NA.a", axis]
+    assert st.final_combined_ind_mapping == {0: [1], 1: [0, 2], 2: [4], 3: [3, 5]}
+    assert st.depth() == 2
+
+
+def test_group_by_with_a_field_combined_whole():
+    st = _grouped(
+        ["a", "row"],
+        ["a", "row"],
+        {"row": [1, 0, 1]},
+        {"NA.a": [7, 8], "NA.row": [0, 1, 2]},
+    )
+    assert st.keys_final == [group_axis("NA.row", [1, 0, 1])]
+    assert st.final_combined_ind_mapping == {0: [1, 4], 1: [0, 2, 3, 5]}
+
+
+def test_group_by_replaces_a_tied_pair():
+    st = _grouped(
+        ("a", "row"),
+        "row",
+        {"row": [1, 0, 1]},
+        {"NA.a": [7, 8, 9], "NA.row": [0, 1, 2]},
+    )
+    axis = group_axis("NA.row", [1, 0, 1])
+    assert st.keys_final == [axis]
+    assert st.splitter_rpn_final == [axis]
+    assert st.final_combined_ind_mapping == {0: [1], 1: [0, 2]}
+    assert st.depth() == 1
+
+
+def test_group_by_a_prev_state_field():
+    """the copy's spelling: a node reading a per-record upstream groups its field"""
+    rec = State(name="rec", splitter="row")
+    rec.prepare_states(inputs={"rec.row": list("abcd")})
+    g = State(
+        name="g",
+        other_states={"rec": (rec, "x")},
+        combiner="rec.row",
+        group_by={"rec.row": BY},
+    )
+    g.prepare_states(inputs={})
+    axis = group_axis("rec.row", BY)
+    assert g.keys_final == [axis]
+    assert g.final_combined_ind_mapping == {0: [1, 3], 1: [0, 2]}
+    assert g.groupings[axis].members(0) == [1, 3]
+    # a reader of the copy holds the group axis as a split field
+    j = State(name="j", other_states={"g": (g, "values")})
+    j.prepare_states(inputs={})
+    assert j.keys_final == [axis]
+    assert j.states_ind == [{axis: 0}, {axis: 1}]
+    assert axis in j.groupings
+
+
+def _zip_group_with_source(n_records, by):
+    rec = State(name="rec", splitter="row")
+    rec.prepare_states(inputs={"rec.row": list(range(n_records))})
+    g = State(
+        name="g",
+        other_states={"rec": (rec, "x")},
+        combiner="rec.row",
+        group_by={"rec.row": by},
+    )
+    g.prepare_states(inputs={})
+    t = State(name="t", other_states={"rec": (rec, "x")})
+    t.prepare_states(inputs={})
+    z = State(
+        name="z", splitter=("_g", "_t"), other_states={"g": (g, "a"), "t": (t, "b")}
+    )
+    z.prepare_states(inputs={})
+
+
+def _two_groupings_of_one_field():
+    rec = State(name="rec", splitter="row")
+    rec.prepare_states(inputs={"rec.row": [0, 1, 2, 3]})
+    g1 = State(
+        name="g1",
+        other_states={"rec": (rec, "x")},
+        combiner="rec.row",
+        group_by={"rec.row": [0, 1, 0, 1]},
+    )
+    g1.prepare_states(inputs={})
+    g2 = State(
+        name="g2",
+        other_states={"rec": (rec, "x")},
+        combiner="rec.row",
+        group_by={"rec.row": [1, 0, 0, 1]},
+    )
+    g2.prepare_states(inputs={})
+    z = State(
+        name="z",
+        splitter=("_g1", "_g2"),
+        other_states={"g1": (g1, "a"), "g2": (g2, "b")},
+    )
+    z.prepare_states(inputs={})
+
+
+def _inner_grouped():
+    a = State(name="A", splitter="x")
+    a.prepare_states(inputs={"A.x": [1, 2]})
+    b = State(
+        name="B",
+        splitter="y",
+        other_states={"A": (a, "y")},
+        combiner="y",
+        group_by={"y": [0, 1, 0, 1]},
+    )
+    b.prepare_states(inputs={"B.y": [[1, 2], [3, 4]]})
+
+
+def _two_tied_grouped():
+    _grouped(
+        ("a", "row"),
+        ["a", "row"],
+        {"a": [0, 1], "row": [1, 0]},
+        {"NA.a": [7, 8], "NA.row": [0, 1]},
+    )
+
+
+def _tied_partner_combined():
+    _grouped(
+        ("a", "row"), ["a", "row"], {"row": [1, 0]}, {"NA.a": [7, 8], "NA.row": [0, 1]}
+    )
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(
+            lambda: _grouped("x", "x", {"x": [0, 1]}, {"NA.x": [1, 2, 3]}), id="length"
+        ),
+        pytest.param(_two_tied_grouped, id="two-tied"),
+        pytest.param(_tied_partner_combined, id="tied-partner-combined"),
+        pytest.param(lambda: _zip_group_with_source(4, BY), id="lineage"),
+        pytest.param(
+            lambda: _zip_group_with_source(2, [1, 0]), id="lineage-one-per-group"
+        ),
+        pytest.param(_two_groupings_of_one_field, id="lineage-two-groupings"),
+        pytest.param(_inner_grouped, id="inner"),
+    ],
+)
+def test_group_by_refusals(make):
+    with pytest.raises(PydraStateError):
+        make()
+
+
+@pytest.mark.parametrize(
+    "positions",
+    [[0, 2], [1, 2], [0, "a"], [0.0, 1.0], [True, False], [-1, 0]],
+    ids=["sparse", "no-zero", "str", "float", "bool", "negative"],
+)
+def test_group_by_positions_refused_at_combine(positions):
+    with pytest.raises(PydraStateError, match="positions"):
+        Pos().split(x=[1, 2]).combine("x", by={"x": positions})
+
+
+def test_group_by_names_a_combined_field():
+    with pytest.raises(ValueError, match="not combined"):
+        Pos().split(x=[1, 2]).combine("x", by={"y": [0, 0]})
+
+
+@python.define
+def Pos(x: int) -> int:
+    return x
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_group_by_partitions_the_elements(seed):
+    """the groups partition the elements, and group g holds the elements whose position
+    is g, in element order, with or without a second outer axis"""
+    import random
+
+    rnd = random.Random(seed)
+    n = rnd.randint(1, 9)
+    count = rnd.randint(1, n)
+    positions = list(range(count)) + [rnd.randrange(count) for _ in range(n - count)]
+    rnd.shuffle(positions)
+    outer = rnd.choice([0, 1, 3])
+    if outer:
+        st = _grouped(
+            ["a", "row"],
+            "row",
+            {"row": positions},
+            {"NA.a": list(range(outer)), "NA.row": list(range(n))},
+        )
+    else:
+        st = _grouped("row", "row", {"row": positions}, {"NA.row": list(range(n))})
+    members = [[i for i, p in enumerate(positions) if p == g] for g in range(count)]
+    expected = [[a * n + i for i in m] for a in range(max(outer, 1)) for m in members]
+    assert list(st.final_combined_ind_mapping.values()) == expected

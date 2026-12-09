@@ -175,6 +175,7 @@ class Task(ty.Generic[OutputsType]):
     # The following fields are used to store split/combine state information
     _splitter = attrs.field(default=None, init=False, repr=False)
     _combiner = attrs.field(default=None, init=False, repr=False)
+    _group_by = attrs.field(default=None, init=False, repr=False)
     _container_ndim = attrs.field(default=None, init=False, repr=False)
     _hashes = attrs.field(default=None, init=False, eq=False, repr=False)
     # the library modules reached when the checksum was last computed
@@ -387,6 +388,7 @@ class Task(ty.Generic[OutputsType]):
         self,
         combiner: ty.Union[ty.List[str], str],
         overwrite: bool = False,
+        by: ty.Optional[ty.Mapping[str, ty.Sequence[int]]] = None,
     ) -> Self:
         """
         Combine inputs parameterized by one or more previous tasks.
@@ -398,6 +400,10 @@ class Task(ty.Generic[OutputsType]):
             job has been run
         overwrite : bool
             whether to overwrite an existing combiner on the node
+        by : dict[str, list[int]], optional
+            for a combined field, the group of each of its elements: the field's axis is
+            replaced by an axis whose elements are the groups (named by
+            ``pydra.engine.state.group_axis``) rather than removed
         **kwargs : dict[str, Any]
             values for the job that will be "combined" before they are provided to the
             node
@@ -419,8 +425,18 @@ class Task(ty.Generic[OutputsType]):
             raise ValueError(
                 f"Combiner fields {unrecognised} are not present in the task"
             )
+        from pydra.engine.state import Grouping
+
+        if not_combined := set(by or {}) - set(combiner):
+            raise ValueError(
+                f"Grouped fields {sorted(not_combined)} are not combined (combiner "
+                f"{combiner})"
+            )
         combined_def = copy(self)
         combined_def._combiner = combiner
+        combined_def._group_by = (
+            {f: Grouping(f, p).positions for f, p in by.items()} if by else None
+        )
         return combined_def
 
     def __repr__(self) -> str:
@@ -770,6 +786,9 @@ def bytes_repr_task(obj: Task, cache: Cache) -> ty.Iterator[bytes]:
     yield hash_single(obj._splitter, cache)
     yield b",_combiner="
     yield hash_single(obj._combiner, cache)
+    if obj._group_by:
+        yield b",_group_by="
+        yield hash_single(obj._group_by, cache)
     yield b",_container_ndim="
     yield hash_single(obj._container_ndim, cache)
     yield b",_xor="
