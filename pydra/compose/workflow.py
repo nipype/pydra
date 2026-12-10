@@ -282,7 +282,7 @@ def add(
     resources: "ComputeResources | None" = None,
     *,
     when: "LazyField[bool] | None" = None,
-    unless: "LazyField[bool] | None" = None,
+    unless: "LazyField[bool] | ty.Sequence[LazyField[bool]] | None" = None,
 ) -> OutputsType:
     """Add a node to the workflow currently being constructed
 
@@ -304,8 +304,10 @@ def add(
     when : LazyField[bool], optional
         A gate: each element of the node runs only where it is true, and otherwise
         completes with every output ``Absent("not-routed")`` (RFC 0002 section 2.3(b))
-    unless : LazyField[bool], optional
-        A gate: each element of the node runs only where it is false
+    unless : LazyField[bool] or list of LazyField[bool], optional
+        Gates: each element of the node runs only where every one is false. The
+        ``unless`` gates are consulted in order, then ``when``, and the first that does
+        not pass decides (see :meth:`~pydra.engine.workflow.Workflow.add`)
 
     Returns
     -------
