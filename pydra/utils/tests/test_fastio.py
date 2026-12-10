@@ -5,7 +5,7 @@ import threading
 from pathlib import Path
 
 import pytest
-from fileformats.generic import Directory
+from fileformats.generic import Directory, File
 
 from pydra.utils import fastio
 from pydra.utils import hash as hash_mod
@@ -276,3 +276,52 @@ def test_walk_of_a_file_is_empty(tmp_path):
     path = Path(tmp_path / "f")
     path.write_text("x")
     assert fastio.walk(path, len, threads=2) == []
+
+
+@pytest.fixture
+def thread_starts(monkeypatch):
+    starts = []
+    start = threading.Thread.start
+
+    def counting_start(self):
+        starts.append(self.name)
+        start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", counting_start)
+    return starts
+
+
+def test_one_file_starts_no_threads(tmp_path, monkeypatch, thread_starts):
+    monkeypatch.setenv(fastio.IO_THREADS_ENV_VAR, "8")
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "only.txt").write_text("x")
+    (tmp_path / "f.txt").write_text("y")
+    hash_mod._fileset_stat_key([tmp_path / "d"])
+    _read_fileset_members(Directory(tmp_path / "d"))
+    _read_fileset_members(File(tmp_path / "f.txt"))
+    digest(File(tmp_path / "f.txt"), hash_mod.Cache(persistent=tmp_path / "c"))
+    assert thread_starts == []
+
+
+@pytest.mark.parametrize("n_files", [2, 3, 50])
+def test_threads_started_never_exceed_outstanding_work(
+    tmp_path, monkeypatch, thread_starts, n_files
+):
+    size = 8
+    for i in range(n_files):
+        (tmp_path / f"f{i}").write_text(str(i))
+    monkeypatch.setenv(fastio.IO_THREADS_ENV_VAR, str(size))
+    hash_mod._fileset_stat_key([tmp_path])
+    assert len(thread_starts) <= min(n_files, size) - 1
+    thread_starts.clear()
+    _read_fileset_members(Directory(tmp_path))
+    assert len(thread_starts) <= min(n_files, size)
+
+
+def test_default_reads_usable_cpus(monkeypatch):
+    monkeypatch.delenv(fastio.IO_THREADS_ENV_VAR, raising=False)
+    monkeypatch.setattr(
+        fastio.os, "sched_getaffinity", lambda pid: {0, 1}, raising=False
+    )
+    monkeypatch.setattr(fastio.os, "cpu_count", lambda: 512)
+    assert fastio.io_threads() == 6

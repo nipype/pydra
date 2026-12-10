@@ -12,21 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-# Adapted from TensorFlow's fastio.walk, as published at
-# https://gist.github.com/satra/0e02cd7554672120cf8073df3986f302: scandir instead of
-# listdir and isdir, per-file work as items of the pool, results in os.walk order, and
-# errors collected and raised instead of printed.
+# Adapted from fastio.walk ("Routines for multi-threaded i/o", The TensorFlow Authors,
+# Apache-2.0): scandir instead of listdir and isdir, per-file work as items of the pool,
+# threads started as work appears, results in os.walk order, and errors collected and
+# raised instead of printed.
 """Multithreaded directory walks for hashing file sets.
 
-:func:`walk` lists directories and applies a function to every file in a fixed pool of
+:func:`walk` lists directories and applies a function to every file in a pool of
 threads, taking work from a LIFO stack, and returns the results in :func:`os.walk`
 order. :func:`ordered_map` applies a function to items in a pool and yields the results
-in input order. The pool size is ``PYDRA_IO_THREADS`` when set (see
-:func:`io_threads`); a size of 1 runs in the calling thread.
+in input order. The pool is at most ``PYDRA_IO_THREADS`` threads (see
+:func:`io_threads`), the calling thread included, and a thread is started only when
+there is work waiting for it, so a size of 1 or a single item runs in the calling
+thread.
 """
 
 from __future__ import annotations
 
+import itertools
 import os
 import threading
 import typing as ty
@@ -40,11 +43,12 @@ IO_THREADS_ENV_VAR = "PYDRA_IO_THREADS"
 
 
 def io_threads() -> int:
-    """The pool size: ``PYDRA_IO_THREADS`` if set, else ``ThreadPoolExecutor``'s default
-    for I/O-bound work, ``min(32, cpu_count + 4)``."""
+    """The pool size: ``PYDRA_IO_THREADS`` if set, else ``min(32, cpus + 4)``, the
+    formula of ``ThreadPoolExecutor``'s default for I/O-bound work, over the CPUs this
+    process may run on."""
     value = os.environ.get(IO_THREADS_ENV_VAR)
     if value is None:
-        return min(32, (os.cpu_count() or 1) + 4)
+        return min(32, _usable_cpus() + 4)
     try:
         threads = int(value)
     except ValueError:
@@ -54,6 +58,12 @@ def io_threads() -> int:
             f"{IO_THREADS_ENV_VAR} must be a positive integer, not {value!r}"
         )
     return threads
+
+
+def _usable_cpus() -> int:
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
 
 
 def _pool_size(threads: int | None) -> int:
@@ -84,7 +94,7 @@ def walk(
     on_error: ty.Callable[[str, OSError], None] | None = None,
 ) -> list[tuple[str, list[str], list[tuple[str, R]]]]:
     """Walk ``top`` as ``os.walk(top)`` does, calling ``per_file`` on each file's path in
-    a pool of ``threads`` (default `io_threads`).
+    a pool of up to ``threads`` (default `io_threads`), the calling thread included.
 
     Returns ``(root, dirs, [(file name, per_file(path)), ...])`` for each directory in
     top-down order, names sorted. A symlink to a directory is listed in ``dirs`` and not
@@ -100,7 +110,9 @@ def walk(
     lock = threading.Lock()
     has_work = threading.Condition(lock)
     pending: list[tuple[bool, str]] = [(True, root)]
-    state = {"tasks": 1, "stop": False}
+    # idle: threads not holding an item, the calling thread and those just started
+    state = {"tasks": 1, "idle": 1, "stop": False}
+    helpers: list[threading.Thread] = []
     listings: dict[str, tuple[list[str], list[str]]] = {}
     results: dict[str, ty.Any] = {}
     errors: list[tuple[str, OSError]] = []
@@ -143,6 +155,7 @@ def walk(
                 if state["stop"] or not state["tasks"]:
                     return
                 is_dir, path = pending.pop()
+                state["idle"] -= 1
             try:
                 if is_dir:
                     children = list_dir(path)
@@ -160,27 +173,32 @@ def walk(
                     results[path] = value
                 pending.extend(children)
                 state["tasks"] += len(children) - 1
+                state["idle"] += 1
+                waiting = len(pending) - state["idle"]
+                while waiting > 0 and len(helpers) < size - 1 and not state["stop"]:
+                    helper = threading.Thread(
+                        target=worker,
+                        name=f"pydra.fastio {len(helpers)}",
+                        daemon=True,
+                    )
+                    helpers.append(helper)
+                    state["idle"] += 1
+                    waiting -= 1
+                    helper.start()
                 if not state["tasks"]:
                     has_work.notify_all()
                 elif children:
                     has_work.notify(len(children))
 
-    if size == 1:
+    try:
         worker()
-    else:
-        pool = [
-            threading.Thread(target=worker, name=f"pydra.fastio {i}", daemon=True)
-            for i in range(size)
-        ]
-        for thread in pool:
-            thread.start()
-        try:
-            for thread in pool:
-                thread.join()
-        finally:
-            with lock:
-                state["stop"] = True
-                has_work.notify_all()
+    finally:
+        with lock:
+            state["stop"] = True
+            has_work.notify_all()
+            started = list(helpers)
+        for helper in started:
+            helper.join()
     if failures:
         raise failures[0]
     errors.sort(key=lambda e: e[0])
@@ -205,20 +223,21 @@ def walk(
 def ordered_map(
     fn: ty.Callable[[T], R], items: ty.Iterable[T], *, threads: int | None = None
 ) -> ty.Iterator[R]:
-    """Yield ``fn(item)`` for each of ``items`` in order, computed in a pool of
-    ``threads`` (default `io_threads`). An exception from ``fn`` is raised here and the
+    """Yield ``fn(item)`` for each of ``items`` in order, computed in a pool of up to
+    ``threads`` (default `io_threads`), started as items are submitted; one item runs
+    in the calling thread. An exception from ``fn`` is raised here and the
     items not yet started are cancelled."""
     size = _pool_size(threads)
-    if size == 1:
-        yield from map(fn, items)
+    rest = iter(items)
+    head = list(itertools.islice(rest, 2))
+    if size == 1 or len(head) < 2:
+        yield from map(fn, itertools.chain(head, rest))
         return
-    # One item queued per worker beyond the one it runs, so no worker idles while the
-    # consumer takes the oldest result
     window_size = 2 * size
     window: deque[Future] = deque()
     with ThreadPoolExecutor(size, thread_name_prefix="pydra.fastio") as pool:
         try:
-            for item in items:
+            for item in itertools.chain(head, rest):
                 window.append(pool.submit(fn, item))
                 if len(window) >= window_size:
                     yield window.popleft().result()
