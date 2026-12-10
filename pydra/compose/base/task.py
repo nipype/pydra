@@ -598,7 +598,7 @@ class Task(ty.Generic[OutputsType]):
         """The inputs a worker hashes again (see `pydra.utils.identity.rehashed_in_worker`)
         whose digest is no longer the one in ``recorded``, the ``inputs`` of the identity
         record of the job that runs the task"""
-        from pydra.utils.identity import _input_digest, rehashed_in_worker
+        from pydra.utils.identity import input_digest, rehashed_in_worker
 
         cache = Cache(code_hash=self._code_hash)
         return [
@@ -606,7 +606,7 @@ class Task(ty.Generic[OutputsType]):
             for field in get_fields(self)
             if field.name in recorded
             and rehashed_in_worker(field, value := getattr(self, field.name))
-            and _input_digest(field.name, value, cache) != recorded[field.name]
+            and input_digest(field.name, value, cache) != recorded[field.name]
         ]
 
     def _element_checksums(self) -> list[str]:

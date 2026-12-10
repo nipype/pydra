@@ -639,3 +639,21 @@ def test_result_record_through_worker_and_async(any_worker, tmp_path):
     # node has none), so its checksum is not the task's (RFC 0004 section 4.3)
     assert wf_result.record == dict(task_record(Wf(a=3)), nodes={})
     assert record_checksum(wf_result.record) != Wf(a=3)._checksum
+
+
+@python.define
+def AppendsToList(f: File, xs: list) -> int:
+    xs.append(1)
+    return 1
+
+
+def test_hash_check_rehashes_only_what_a_worker_rehashes(tmp_path):
+    """The hash-change check after a run rehashes only the inputs a worker rehashes: a
+    plain value the task mutated beside a ``File`` is not reported, in process as in a
+    worker."""
+    path = tmp_path / "in.txt"
+    path.write_text("x")
+    with Submitter(worker="debug", cache_root=tmp_path / "cache") as sub:
+        job = Job(name="t", task=AppendsToList(f=path, xs=[0]), submitter=sub)
+        assert job.run().outputs.out == 1
+    assert job.task._hash_changes(job.record["inputs"]) == []
