@@ -925,16 +925,158 @@ def test_route_over_zipped_pair_one_element_per_record(submitter):
         assert (value.cause if isinstance(value, Absent) else value) == want
 
 
+# -- a node reading an upstream directly and through a descendant whose state holds it: the
+# upstream is read at the projection of the descendant's element ---------------------------------
+
+
+@python.define
+def Tup(p: int, q: int, r: int = 0) -> list:
+    return [p, q, r]
+
+
 @workflow.define
-def ZipAndMember(xs: list[int], ys: list[int]) -> list[int]:
+def ReadPA(xs: list[int], ys: list[int], zip_: bool = False) -> list:
     a = workflow.add(Count().split(x=xs), name="A")
     b = workflow.add(Count().split(x=ys), name="B")
-    p = workflow.add(Add2(a=a.out, b=b.out).split(("_A", "_B")), name="P")
-    m = workflow.add(Add2(a=p.out, b=a.out), name="M")
+    pair = Add2(a=a.out, b=b.out).split(("_A", "_B") if zip_ else ["_A", "_B"])
+    p = workflow.add(pair, name="P")
+    m = workflow.add(Tup(p=p.out, q=a.out), name="M")
     return m.out
 
 
-def test_reading_a_zip_and_its_member_is_refused(submitter):
-    """A member of a zipped state read again directly has no outer product to fall to"""
-    with pytest.raises(Exception, match=r"reads \['A'\] directly and through 'P'"):
-        submitter(ZipAndMember(xs=[1, 2], ys=[10, 20]))
+@workflow.define
+def ReadPAB(xs: list[int], ys: list[int], explicit: bool = False) -> list:
+    a = workflow.add(Count().split(x=xs), name="A")
+    b = workflow.add(Count().split(x=ys), name="B")
+    p = workflow.add(Add2(a=a.out, b=b.out), name="P")
+    tup = Tup(p=p.out, q=a.out, r=b.out)
+    m = workflow.add(tup.split(["_A", "_B"]) if explicit else tup, name="M")
+    return m.out
+
+
+@workflow.define
+def ReadPCB(xs: list[int], ys: list[int]) -> list:
+    a = workflow.add(Count().split(x=xs), name="A")
+    b = workflow.add(Count().split(x=ys), name="B")
+    p = workflow.add(Add2(a=a.out, b=b.out), name="P")
+    c = workflow.add(Inc(a=p.out), name="C")
+    m = workflow.add(Tup(p=p.out, q=c.out, r=b.out), name="M")
+    return m.out
+
+
+@workflow.define
+def ReadAncestorOwnSplit(xs: list[int], ys: list[int]) -> list:
+    s = workflow.add(Count().split(x=xs), name="S")
+    g = workflow.add(Add2(a=s.out).split(["_S", "b"], b=ys), name="G")
+    c = workflow.add(Inc(a=g.out), name="C")
+    m = workflow.add(Tup(p=s.out, q=g.out, r=c.out), name="M")
+    return m.out
+
+
+@workflow.define
+def ReadOuterTerm(xs: list[int], ys: list[int], zs: list[int]) -> list:
+    a = workflow.add(Count().split(x=xs), name="A")
+    b = workflow.add(Count().split(x=ys), name="B")
+    s = workflow.add(Count().split(x=zs), name="S")
+    p = workflow.add(
+        Sum3(a=a.out, b=b.out, c=s.out).split([("_A", "_B"), "_S"]), name="P"
+    )
+    m = workflow.add(Tup(p=p.out, q=s.out), name="M")
+    return m.out
+
+
+SIZES = [(2, 2), (3, 4)]
+
+
+def _axes(n, m):
+    return [10 * (i + 1) for i in range(n)], [i + 1 for i in range(m)]
+
+
+@pytest.mark.parametrize("n, m", SIZES)
+def test_read_outer_node_and_member(submitter, n, m):
+    xs, ys = _axes(n, m)
+    out = submitter(ReadPA(xs=xs, ys=ys)).outputs.out
+    assert out == [[a + b, a, 0] for a in xs for b in ys]
+
+
+@pytest.mark.parametrize("n", [2, 4])
+def test_read_zip_node_and_member(submitter, n):
+    xs, ys = _axes(n, n)
+    out = submitter(ReadPA(xs=xs, ys=ys, zip_=True)).outputs.out
+    assert out == [[a + b, a, 0] for a, b in zip(xs, ys)]
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("n, m", SIZES)
+def test_read_outer_node_and_both_members(submitter, n, m, explicit):
+    xs, ys = _axes(n, m)
+    out = submitter(ReadPAB(xs=xs, ys=ys, explicit=explicit)).outputs.out
+    assert out == [[a + b, a, b] for a in xs for b in ys]
+
+
+@pytest.mark.parametrize("n, m", SIZES)
+def test_read_outer_node_its_reader_and_member(submitter, n, m):
+    xs, ys = _axes(n, m)
+    out = submitter(ReadPCB(xs=xs, ys=ys)).outputs.out
+    assert out == [[a + b, a + b + 1, b] for a in xs for b in ys]
+
+
+@pytest.mark.parametrize("n, m", SIZES)
+def test_read_ancestor_beside_node_with_own_split(submitter, n, m):
+    xs, ys = _axes(n, m)
+    out = submitter(ReadAncestorOwnSplit(xs=xs, ys=ys)).outputs.out
+    assert out == [[s, s + b, s + b + 1] for s in xs for b in ys]
+
+
+@pytest.mark.parametrize("n, m", SIZES)
+def test_read_outer_term_beside_zip_outer_split(submitter, n, m):
+    xs, zs = _axes(n, m)
+    ys = [100 * x for x in xs]
+    out = submitter(ReadOuterTerm(xs=xs, ys=ys, zs=zs)).outputs.out
+    assert out == [[a + b + z, z, 0] for a, b in zip(xs, ys) for z in zs]
+
+
+@python.define
+def Items(n: int) -> list[int]:
+    return list(range(1, n + 1))
+
+
+@workflow.define
+def ReadPAPartial(n: int, ys: list[int]) -> list:
+    items = workflow.add(Items(n=n), name="I")
+    a = workflow.add(Count().split(x=items.out), name="A")
+    b = workflow.add(Count().split(x=ys), name="B")
+    p = workflow.add(Add2(a=a.out, b=b.out), name="P")
+    m = workflow.add(Tup(p=p.out, q=a.out), name="M")
+    return m.out
+
+
+@pytest.mark.parametrize("n, m", SIZES)
+def test_projection_beside_an_upstream_expanded_per_element(submitter, n, m):
+    """An upstream split over a lazy list, read directly and through a descendant"""
+    ys = [10 * (i + 1) for i in range(m)]
+    out = submitter(ReadPAPartial(n=n, ys=ys)).outputs.out
+    assert out == [[a + b, a, 0] for a in range(1, n + 1) for b in ys]
+
+
+@python.define
+def Tup4(s: int, g: int, c0: int, c1: int) -> list:
+    return [s, g, c0, c1]
+
+
+@workflow.define
+def ChainDiamond(xs: list[int], late: bool = False) -> list:
+    s = workflow.add(Count().split(x=xs), name="S")
+    g = workflow.add(Count(x=s.out), name="G")
+    c0 = workflow.add(Inc(a=g.out), name="C0")
+    c1 = workflow.add(Inc(a=g.out), name="C1")
+    first = c1.out if late else g.out
+    m = workflow.add(Tup4(s=s.out, g=first, c0=c0.out, c1=c1.out), name="M")
+    return m.out
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_diamond_over_an_inheriting_chain_reads_one_element(submitter, late):
+    """Readers that inherit a split through a chain of nodes are read at its element"""
+    out = submitter(ChainDiamond(xs=[1, 2, 3], late=late)).outputs.out
+    assert out == [[x, x + 1 if late else x, x + 1, x + 1] for x in (1, 2, 3)]

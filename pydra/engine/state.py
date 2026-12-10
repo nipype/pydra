@@ -17,6 +17,22 @@ logger = logging.getLogger("pydra")
 OutputsType = ty.TypeVar("OutputsType")
 
 
+def _ancestors(state: "State") -> set[str]:
+    """The names of every state upstream of ``state``"""
+    names, stack = set(), [state]
+    while stack:
+        for name, (st, _) in stack.pop().other_states.items():
+            if name not in names:
+                names.add(name)
+                stack.append(st)
+    return names
+
+
+def _axis_fields(state: "State") -> set[str]:
+    """The split fields of ``state``'s elements, after its combiner"""
+    return {t for t in state.splitter_rpn_final if t not in (".", "*")}
+
+
 def _state_names(splitter) -> list[str]:
     """The names of the upstream states a prev-state splitter (``"_name"`` terms in
     lists and tuples) refers to"""
@@ -126,6 +142,8 @@ class State:
         }
         self.grouped = {f: g.axis for f, g in self.group_by.items()}
         self.aligned = []
+        # upstream states read at the projection of another upstream's element
+        self.projected: list[str] = []
         self.other_states = other_states
         self.splitter = splitter
         # temporary combiner
@@ -554,6 +572,7 @@ class State:
         If the prev-state splitter is not provided the splitter has to be completed.
         """
         self._extract_aligned()
+        self.projected = []
         if self.splitter:
             # if splitter is string, have to check if this is prev-state
             # or current part (prev-state is required)
@@ -647,8 +666,6 @@ class State:
                 if f"_{name}" not in rpn_prev_state and st.splitter_final
             ]
             if missing:
-                # an outer product is associative: one flat list, so a missing state
-                # that repeats the history of another is removed with it
                 prev_state = missing + (
                     prev_state if isinstance(prev_state, list) else [prev_state]
                 )
@@ -679,9 +696,9 @@ class State:
         return kept
 
     def _remove_inherited(self, previous_splitters):
-        """Drop each term naming a state that only inherits another term's state (no
-        splitter or combiner of its own), adding its fields to that term's when it names
-        one state: both are read at the same element"""
+        """Drop each term naming a state that only inherits, through states with no
+        splitter or combiner of their own, another term's state, adding its fields to
+        that term's when it names one state: both are read at the same element"""
         terms = list(previous_splitters)
         changed = True
         while changed:
@@ -689,15 +706,11 @@ class State:
             for term in terms:
                 if not isinstance(term, str):
                     continue
-                nm = term[1:]
-                st = self.other_states[nm][0]
-                if st.current_splitter or st.combiner or not st.other_states:
-                    continue
-                source = st.prev_state_splitter
-                if source == term or source not in terms:
+                source = self._inherited_source(term, terms)
+                if source is None:
                     continue
                 if isinstance(source, str):
-                    src_nm = source[1:]
+                    nm, src_nm = term[1:], source[1:]
                     self._other_states[src_nm] = (
                         self.other_states[src_nm][0],
                         self.other_states[src_nm][1] + self.other_states[nm][1],
@@ -707,87 +720,37 @@ class State:
                 break
         return terms
 
-    def _add_state_history(self, previous_splitters):
-        """analysing history of each state from previous states
-        expanding previous_splitters list and oter_states
-        """
-        othst_w_currst = []  # el from other_states that have only current states
-        othst_w_prevst = (
-            []
-        )  # el from other_states that have only prev st (nm, st.prev_st_spl)
-        othst_w_currst_prevst = (
-            []
-        )  # el from other_states that have both (nm, st.prev_st_spl)
-        previous_splitters = self._remove_inherited(previous_splitters)
-        for el in previous_splitters:
-            if not isinstance(el, str):
-                continue  # a scalar or outer group of states is kept as it is
-            nm = el[1:]
-            st = self.other_states[nm][0]
-            if not st.other_states:
-                # states that has no other connections
-                othst_w_currst.append(el)
-            else:  # element has previous_connection
-                if st.current_splitter:  # final?
-                    # states that has previous connections and it's own splitter
-                    othst_w_currst_prevst.append((el, st.prev_state_splitter))
-                else:
-                    # states with previous connections but no additional splitter
-                    othst_w_prevst.append((el, st.prev_state_splitter))
+    def _inherited_source(self, term: str, terms: list) -> ty.Any:
+        """The first of ``terms`` reached from ``term`` through states that only inherit
+        their previous state, None if there is none"""
+        st = self.other_states[term[1:]][0]
+        while st.other_states and not (st.current_splitter or st.combiner):
+            source = st.prev_state_splitter
+            if source != term and source in terms:
+                return source
+            if not isinstance(source, str) or source[1:] not in st.other_states:
+                return None
+            st = st.other_states[source[1:]][0]
+        return None
 
-        for el in othst_w_prevst:
-            el_nm, el_prevst = el[0][1:], el[1]
-            if not all(isinstance(t, str) for t in ensure_list(el_prevst)):
-                held = set(_state_names(el_prevst)).intersection(
-                    t[1:] for t in othst_w_currst
-                )
-                if held:
-                    raise PydraStateError(
-                        f"node {self.name!r} reads {sorted(held)} directly and through "
-                        f"{el_nm!r}, whose state groups them: read them through "
-                        f"{el_nm!r} or zip them with it"
-                    )
-                continue
-            # checking if the element's previous state is not already included
-            repeated_prev = set(ensure_list(el_prevst)).intersection(othst_w_currst)
-            if repeated_prev:
-                for r_el in repeated_prev:
-                    r_nm = r_el[1:]
-                    # updating self.other_states
-                    self._other_states[r_nm] = (
-                        self.other_states[r_nm][0],
-                        self.other_states[r_nm][1] + self.other_states[el_nm][1],
-                    )
-                new_st = set(ensure_list(el_prevst)) - set(othst_w_currst)
-                if not new_st:
-                    # removing element from the previous_splitter if no new_st
-                    previous_splitters.remove(el[0])
-                else:
-                    # adding elements to self.other_states
-                    for new_el in new_st:
-                        new_nm = new_el[1:]
-                        self._other_states[new_nm] = (
-                            self.other_states[el_nm][0].other_states[new_nm][0],
-                            self.other_states[el_nm][1],
-                        )
-                    # removing el of the splitter and adding new_st instead
-                    ind = previous_splitters.index(el[0])
-                    if ind == len(previous_splitters) - 1:
-                        previous_splitters = previous_splitters[:-1] + list(new_st)
-                    else:
-                        previous_splitters = (
-                            previous_splitters[:ind]
-                            + list(new_st)
-                            + previous_splitters[ind + 1 :]
-                        )
-        # TODO: this part is not tested, needs more work
-        for el in othst_w_currst_prevst:
-            repeated_prev = [t for t in othst_w_currst if t in ensure_list(el[1])]
-            # removing el if it's repeated: in el.other_states and othst_w_currst
-            if repeated_prev:
-                for r_el in repeated_prev:
-                    previous_splitters.remove(r_el)
-        return previous_splitters
+    def _add_state_history(self, previous_splitters):
+        """The outer prev-state terms without those another term's state already holds:
+        a state that only inherits a listed term's state is read at that term's element
+        (`_remove_inherited`), and an ancestor of a listed state whose axes that state
+        keeps is read at the projection of its element (:attr:`projected`)"""
+        terms = self._remove_inherited(previous_splitters)
+        names = [t[1:] for t in terms if isinstance(t, str)]
+        for x in names:
+            x_fields = _axis_fields(self.other_states[x][0])
+            for y in names:
+                if y == x or y in self.projected:
+                    continue
+                y_state = self.other_states[y][0]
+                if x in _ancestors(y_state) and x_fields <= _axis_fields(y_state):
+                    self.projected.append(x)
+                    terms.remove(f"_{x}")
+                    break
+        return terms
 
     def _prevst_current_check(self, splitter_part, check_nested=True):
         """
@@ -1235,6 +1198,15 @@ class State:
 
             # iter_splits using inputs from current state/node
             self._inputs_ind = list(iter_splits(inputs_ind, keys_inp))
+            for name in self.projected:
+                st, fields = self.other_states[name]
+                position = {
+                    tuple(sorted(ind.items())): i
+                    for i, ind in enumerate(st.states_ind_final)
+                }
+                for element, ind in zip(self._inputs_ind, self.states_ind):
+                    i = position[tuple(sorted((k, ind[k]) for k in st.keys_final))]
+                    element.update({f"{self.name}.{f}": i for f in fields})
             # removing elements that are connected to inner splitter
             # TODO - add tests to test_workflow.py (not sure if we want to remove it)
             for el in connected_to_inner:
