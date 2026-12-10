@@ -774,26 +774,32 @@ def _file_entry(name: str, stat: tuple | None) -> tuple | None:
     return None if stat is None else (name, *stat)
 
 
-def _skip_unlisted(path: str, error: OSError) -> None:
-    """Leave a directory that cannot be listed out of the key, as ``os.walk`` does."""
-
-
 def _fileset_stat_key(
     fspaths: ty.Sequence[Path],
 ) -> ty.Tuple[ty.Optional[CacheKey], bool]:
     """The ``(path, mtime, size, inode, ctime)`` key of the files and directories at
     ``fspaths`` (see `fileset_cache_key`) and whether every file's mtime and ctime is
-    older than ``TIMESTAMP_RESOLUTION_NS``. The key is None if a file cannot be opened.
+    older than ``TIMESTAMP_RESOLUTION_NS``. The key is None if a file cannot be opened
+    or a directory cannot be listed.
     """
+    try:
+        return _listed_stat_key(fspaths)
+    except fastio.WalkError:
+        return None, False
+
+
+def _listed_stat_key(
+    fspaths: ty.Sequence[Path],
+) -> ty.Tuple[ty.Optional[CacheKey], bool]:
+    """`_fileset_stat_key`, raising `fastio.WalkError` if a directory cannot be
+    listed."""
     entries: list[tuple | None] = []
     for fspath in fspaths:
         if not fspath.is_dir():
             entries.append(_file_entry(repr(fspath), _file_stat(str(fspath))))
             continue
         entries.append((repr(fspath),))
-        for root, dirs, files in fastio.walk(
-            fspath, _file_stat, on_error=_skip_unlisted
-        ):
+        for root, dirs, files in fastio.walk(fspath, _file_stat):
             rel_root = os.path.relpath(root, fspath)
             entries.extend((os.path.join(rel_root, d),) for d in dirs)
             entries.extend(
@@ -816,8 +822,9 @@ def fileset_cache_key(fspaths: ty.Sequence[Path]) -> ty.Optional[CacheKey]:
     On Windows ``ctime`` is the creation time and the inode can be 0 on network shares;
     the key then rests on mtime and size.
 
-    Returns None, so that the hash is not stored, if a file cannot be opened or any
-    file's mtime or ctime is within ``TIMESTAMP_RESOLUTION_NS`` of now.
+    Returns None, so that the hash is not stored, if a file cannot be opened, a
+    directory cannot be listed or any file's mtime or ctime is within
+    ``TIMESTAMP_RESOLUTION_NS`` of now.
     """
     key, settled = _fileset_stat_key(fspaths)
     return key if settled else None
@@ -840,8 +847,9 @@ def fileset_members(
     """The ``(key, content sha256)`` members of ``fileset`` as ``calculate`` gives them,
     from the in-memory cache, else the persistent cache (RFC 0004 section 6.2: the
     stat-to-digest cache is used for ``file@1``), else computed. Files changed within
-    ``TIMESTAMP_RESOLUTION_NS`` are computed and not stored."""
-    key, settled = _fileset_stat_key(sorted(fileset.fspaths))
+    ``TIMESTAMP_RESOLUTION_NS`` are computed and not stored. Raises `fastio.WalkError`
+    if a directory cannot be listed."""
+    key, settled = _listed_stat_key(sorted(fileset.fspaths))
     if key is None:
         return calculate(fileset)
     hit = _fileset_memory.get(key)
