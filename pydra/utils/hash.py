@@ -37,6 +37,7 @@ import attrs.exceptions
 from fileformats.core.fileset import FileSet, MockMixin
 from fileformats.generic import FsObject
 import fileformats.core.exceptions
+from pydra.utils import fastio
 from pydra.utils.digest import holds_references
 from pydra.utils.general import (
     STDLIB_MODULES,
@@ -755,8 +756,8 @@ if sys.version_info >= (3, 10):
     register_serializer(types.UnionType)(bytes_repr_type)
 
 
-def _file_entry(path: str, name: str) -> tuple | None:
-    """``(name, mtime, size, inode, ctime)`` of the file at ``path``, from ``fstat`` on a
+def _file_stat(path: str) -> tuple | None:
+    """``(mtime, size, inode, ctime)`` of the file at ``path``, from ``fstat`` on a
     descriptor opened on it; None if it cannot be opened."""
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
@@ -766,7 +767,15 @@ def _file_entry(path: str, name: str) -> tuple | None:
         st = os.fstat(fd)
     finally:
         os.close(fd)
-    return (name, st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
+    return (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
+
+
+def _file_entry(name: str, stat: tuple | None) -> tuple | None:
+    return None if stat is None else (name, *stat)
+
+
+def _skip_unlisted(path: str, error: OSError) -> None:
+    """Leave a directory that cannot be listed out of the key, as ``os.walk`` does."""
 
 
 def _fileset_stat_key(
@@ -776,19 +785,19 @@ def _fileset_stat_key(
     ``fspaths`` (see `fileset_cache_key`) and whether every file's mtime and ctime is
     older than ``TIMESTAMP_RESOLUTION_NS``. The key is None if a file cannot be opened.
     """
-    entries: list[tuple] = []
+    entries: list[tuple | None] = []
     for fspath in fspaths:
         if not fspath.is_dir():
-            entries.append(_file_entry(str(fspath), repr(fspath)))
+            entries.append(_file_entry(repr(fspath), _file_stat(str(fspath))))
             continue
         entries.append((repr(fspath),))
-        for root, dirs, files in os.walk(fspath):
-            dirs.sort()
+        for root, dirs, files in fastio.walk(
+            fspath, _file_stat, on_error=_skip_unlisted
+        ):
             rel_root = os.path.relpath(root, fspath)
             entries.extend((os.path.join(rel_root, d),) for d in dirs)
             entries.extend(
-                _file_entry(os.path.join(root, f), os.path.join(rel_root, f))
-                for f in sorted(files)
+                _file_entry(os.path.join(rel_root, f), stat) for f, stat in files
             )
     if any(entry is None for entry in entries):
         return None, False

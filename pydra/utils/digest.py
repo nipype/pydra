@@ -22,6 +22,8 @@ import attrs
 from fileformats.core.exceptions import FormatDefinitionError, FormatRecognitionError
 from fileformats.core.fileset import FileSet, MockMixin
 
+from pydra.utils.fastio import ordered_map
+
 try:
     import numpy as np
     from numpy.lib import format as npformat
@@ -441,15 +443,22 @@ def _fileset_members(value: FileSet, cache: ty.Any = None) -> list[tuple[str, st
 
 
 def _read_fileset_members(value: FileSet) -> list[tuple[str, str]]:
-    members = []
-    for key, chunks in value.byte_chunks(
-        ignore_hidden_files=False, ignore_hidden_dirs=False
-    ):
-        h = hashlib.sha256()
-        for chunk in chunks:
-            h.update(chunk)
-        members.append((_posix_key(key), h.hexdigest()))
-    return members
+    """The ``(key, content sha256)`` of each file of ``value``, in its order, digested
+    in a `pydra.utils.fastio` pool."""
+    return list(
+        ordered_map(
+            _member,
+            value.byte_chunks(ignore_hidden_files=False, ignore_hidden_dirs=False),
+        )
+    )
+
+
+def _member(item: tuple[str, ty.Iterator[bytes]]) -> tuple[str, str]:
+    key, chunks = item
+    h = hashlib.sha256()
+    for chunk in chunks:
+        h.update(chunk)
+    return _posix_key(key), h.hexdigest()
 
 
 def _is_tagged_fileset(value: ty.Any) -> bool:
