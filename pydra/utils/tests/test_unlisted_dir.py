@@ -71,3 +71,24 @@ def test_unlisted_dir_gives_no_key_and_file_digest_raises(tree, tmp_path):
             digest(Directory(tree), hash_mod.Cache(persistent=tmp_path / "c"))
     finally:
         (tree / "locked").chmod(0o700)
+
+
+def test_dir_unlisted_during_read_caches_nothing(tree, tmp_path, monkeypatch):
+    _write_locked(tree, "inner")
+    (tree / "locked").chmod(0o700)
+    byte_chunks = Directory.byte_chunks
+
+    def lock_then_read(self, **kwargs):
+        (tree / "locked").chmod(0)
+        yield from byte_chunks(self, **kwargs)
+
+    location = tmp_path / "members-cache"
+    monkeypatch.setattr(Directory, "byte_chunks", lock_then_read)
+    try:
+        with pytest.raises(hash_mod.FileSetChangedError):
+            digest(Directory(tree), hash_mod.Cache(persistent=location))
+    finally:
+        (tree / "locked").chmod(0o700)
+    monkeypatch.setattr(Directory, "byte_chunks", byte_chunks)
+    assert len(hash_mod._fileset_memory) == 0
+    assert not location.exists() or not any(location.iterdir())
