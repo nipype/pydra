@@ -726,25 +726,69 @@ def test_hash_changes_in_task_inputs_unstable(tmp_path):
         task(cache_root=tmp_path)
 
 
-def test_hash_changes_in_workflow_inputs(tmp_path):
-    @python.define
-    def OutputDirAsOutput(out_dir: Path) -> Directory:
-        (out_dir / "new-file.txt").touch()
-        return out_dir
+@python.define
+def OutputDirAsOutput(out_dir: Path) -> Directory:
+    (out_dir / "new-file.txt").touch()
+    return out_dir
 
-    @workflow.define(outputs=["out_dir"])
-    def Workflow(in_dir: Directory):
-        task = workflow.add(OutputDirAsOutput(out_dir=in_dir), name="task")
-        return task.out
 
+@workflow.define(outputs=["out_dir"])
+def ChangesItsDirectory(in_dir: Directory):
+    task = workflow.add(OutputDirAsOutput(out_dir=in_dir), name="task")
+    return task.out
+
+
+def test_hash_changes_in_workflow_inputs(tmp_path, monkeypatch):
+    """A workflow whose Directory input a node changes through a Path field fails, and a
+    resubmission on the original content runs the workflow again instead of serving it
+    """
     in_dir = tmp_path / "in_dir"
     in_dir.mkdir()
+    # content no other test's directory has: a constructed workflow is reused by content
+    (in_dir / "seed.txt").write_text("sync")
     cache_root = tmp_path / "cache_root"
     cache_root.mkdir()
 
-    wf = Workflow(in_dir=in_dir)
+    wf = ChangesItsDirectory(in_dir=in_dir)
     with pytest.raises(RuntimeError, match="Input field hashes have changed.*"):
         wf(cache_root=cache_root)
+    (in_dir / "new-file.txt").unlink()
+    started = []
+    start = Job._start_workflow
+    monkeypatch.setattr(
+        Job,
+        "_start_workflow",
+        lambda self, lease: started.append(self) or start(self, lease),
+    )
+    wf(cache_root=cache_root)
+    assert len(started) == 1
+
+
+def test_hash_changes_in_workflow_inputs_run_async(tmp_path, monkeypatch):
+    """`run_async` commits a workflow whose Directory input a node changed as errored, so a
+    resubmission on the original content runs it again instead of serving it"""
+    from pydra.compose.workflow import Task as WorkflowTask
+
+    in_dir = tmp_path / "in_dir"
+    in_dir.mkdir()
+    (in_dir / "seed.txt").write_text("async")
+    wf = ChangesItsDirectory(in_dir=in_dir)
+    with Submitter(worker="debug", cache_root=tmp_path / "cache") as sub:
+        with pytest.raises(RuntimeError, match="Input field hashes have changed"):
+            sub.loop.run_until_complete(
+                Job(task=wf, submitter=sub, name="wf").run_async()
+            )
+        (in_dir / "new-file.txt").unlink()
+        ran = []
+        run = WorkflowTask._run_async
+
+        async def counting(self, job, rerun):
+            ran.append(job)
+            await run(self, job, rerun)
+
+        monkeypatch.setattr(WorkflowTask, "_run_async", counting)
+        sub.loop.run_until_complete(Job(task=wf, submitter=sub, name="wf").run_async())
+    assert len(ran) == 1
 
 
 @python.define
