@@ -2983,3 +2983,20 @@ def test_group_by_partitions_the_elements(seed):
     members = [[i for i, p in enumerate(positions) if p == g] for g in range(count)]
     expected = [[a * n + i for i in m] for a in range(max(outer, 1)) for m in members]
     assert list(st.final_combined_ind_mapping.values()) == expected
+
+
+def test_state_diamond_over_one_split_reconnects():
+    """A node reading a split node and two of its readers keeps the one split when its
+    connections are updated again, as the execution graph does (G-31)"""
+    sg = State(name="G", splitter="x")
+    sg.prepare_states(inputs={"G.x": [1, 2, 3]})
+    sc0 = State(name="C0", other_states={"G": (sg, "a")})
+    sc1 = State(name="C1", other_states={"G": (sg, "a")})
+    other = {"G": (sg, "a"), "C0": (sc0, "b"), "C1": (sc1, "c")}
+    sm = State(name="M", other_states=dict(other))
+    assert sm.splitter == "_G"
+    sm.update_connections(new_other_states=dict(other))
+    assert sm.splitter == "_G"
+    for st in (sc0, sc1, sm):
+        st.prepare_states(inputs={"G.x": [1, 2, 3]})
+    assert sm.states_val == [{"G.x": 1}, {"G.x": 2}, {"G.x": 3}]

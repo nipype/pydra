@@ -633,9 +633,17 @@ class State:
             rpn_prev_state = splitter2rpn(
                 prev_state, other_states=self.other_states, state_fields=False
             )
-            for name, (st, inp) in list(self.other_states.items())[::-1]:
-                if f"_{name}" not in rpn_prev_state and st.splitter_final:
-                    prev_state = [f"_{name}", prev_state]
+            missing = [
+                f"_{name}"
+                for name, (st, _) in self.other_states.items()
+                if f"_{name}" not in rpn_prev_state and st.splitter_final
+            ]
+            if missing:
+                # an outer product is associative: one flat list, so a missing state
+                # that repeats the history of another is removed with it
+                prev_state = missing + (
+                    prev_state if isinstance(prev_state, list) else [prev_state]
+                )
         else:
             prev_state = [f"_{name}" for name in self.other_states]
         # TODO: what if prev state is a tuple

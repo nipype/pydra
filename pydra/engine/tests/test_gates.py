@@ -166,7 +166,9 @@ def run_inline(job) -> Result:
         if f.name != "function" and not f.name.startswith("_")
     }
     out = task.function(**inputs)
-    return Result(cache_dir=job.cache_dir, outputs=task.Outputs(out=out), task=task)
+    names = [f.name for f in attrs.fields(task.Outputs) if not f.name.startswith("_")]
+    values = dict(zip(names, out)) if len(names) > 1 else {names[0]: out}
+    return Result(cache_dir=job.cache_dir, outputs=task.Outputs(**values), task=task)
 
 
 def drive(runner, complete=run_inline):
@@ -748,3 +750,79 @@ def test_plan_places_only_gated_on_elements(tmp_path):
     assert d.gated == 2 and d.absent == 0
     ((shown,),) = placer.shown
     assert not shown._gated and shown._propagated_absent is None
+
+
+# -- routes over a split: one element per record ----------------------------------------------------
+
+
+@python.define(outputs=["g0", "g1"])
+def Gates(code: int):
+    """The two gates of a record coded in base 3: 0 False, 1 True, 2 Absent"""
+    value = {0: False, 1: True, 2: Absent(cause="unknown", source="Gates")}
+    return value[code % 3], value[code // 3 % 3]
+
+
+@python.define(outputs=["g0", "g1", "g2"])
+def Fan(x: int):
+    return x, x + 1, x + 2
+
+
+@python.define
+def Sum3(a: int, b: int, c: int) -> int:
+    return a + b + c
+
+
+@workflow.define
+def SplitDiamond(xs: list[int]) -> list[int]:
+    g = workflow.add(Fan().split(x=xs), name="G")
+    c0 = workflow.add(Inc(a=g.g0), name="C0")
+    c1 = workflow.add(Inc(a=g.g1), name="C1")
+    m = workflow.add(Sum3(a=g.g2, b=c0.out, c=c1.out), name="M")
+    return m.out
+
+
+def test_split_diamond_one_element_per_record(submitter):
+    """A diamond over one split node keeps the split: no outer product"""
+    rounds = drive(runner_for(submitter, SplitDiamond(xs=[1, 2, 3])))
+    assert len(dispatched(rounds, "M")) == 3
+    assert submitter(SplitDiamond(xs=[1, 2, 3])).outputs.out == [8, 11, 14]
+
+
+@workflow.define
+def SplitRoute(codes: list[int]) -> list:
+    g = workflow.add(Gates().split(code=codes), name="G")
+    c0 = workflow.add(Inc(a=1), name="C0", when=g.g0)
+    c1 = workflow.add(Dec(a=1), name="C1", when=g.g1, unless=[g.g0])
+    m = workflow.add(
+        select(2)(when_0=g.g0, value_0=c0.out, when_1=g.g1, value_1=c1.out),
+        name="merge",
+    )
+    return m.out
+
+
+def test_split_route_one_element_per_record(submitter):
+    """A 2-case route per record of a split gate node: every node has one element per
+    record, and each record follows the ordered rule"""
+    codes = list(range(9)) * 3  # every (g0, g1) pair, 27 records
+    rounds = drive(runner_for(submitter, SplitRoute(codes=codes)))
+    for name in ("C0", "C1", "merge"):
+        elements = [s.job.state_index for s in settled(rounds, name)]
+        elements += [j.state_index for j in dispatched(rounds, name)]
+        assert sorted(elements) == list(range(len(codes)))
+    out = submitter(SplitRoute(codes=codes)).outputs.out
+    assert len(out) == len(codes)
+    expected = {
+        (True, None): 2,  # case 0 runs
+        (False, True): 0,  # case 1 runs
+        (False, False): "not-routed",
+        ("A", None): "unknown",  # an Absent first gate decides
+        (False, "A"): "unknown",
+    }
+    for code, value in zip(codes, out):
+        g0, g1 = code % 3, code // 3 % 3
+        key = (
+            {0: False, 1: True, 2: "A"}[g0],
+            None if g0 in (1, 2) else {0: False, 1: True, 2: "A"}[g1],
+        )
+        want = expected[key]
+        assert (value.cause if isinstance(value, Absent) else value) == want
