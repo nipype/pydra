@@ -620,26 +620,6 @@ def test_keyed_set_after_definition_on_a_python_task_takes_effect():
     assert Carried(a=1, note="x")._checksum == Carried(a=1, note="y")._checksum
 
 
-def test_hash_changes_with_no_executor_name():
-    import typing as ty
-
-    @python.define
-    def Sum(a: ty.List[int]) -> int:
-        return sum(a)
-
-    for name in ("function", None):
-        task = Sum(a=[1])
-        monkeypatch_name = type(task)._executor_name
-        type(task)._executor_name = name
-        try:
-            task._checksum
-            task.a.append(2)
-            assert task._hash_changes() == ["a"], name
-            assert task._hashes["a"] != task._compute_hashes(exclude="x")[1]["a"]
-        finally:
-            type(task)._executor_name = monkeypatch_name
-
-
 def test_result_record_through_worker_and_async(any_worker, tmp_path):
     from pydra.engine.submitter import Submitter
 
@@ -659,20 +639,3 @@ def test_result_record_through_worker_and_async(any_worker, tmp_path):
     # node has none), so its checksum is not the task's (RFC 0004 section 4.3)
     assert wf_result.record == dict(task_record(Wf(a=3)), nodes={})
     assert record_checksum(wf_result.record) != Wf(a=3)._checksum
-
-
-@python.define
-def WithFile(f: File) -> int:
-    return 1
-
-
-def test_changed_outputs_digest_is_reported(tmp_path, monkeypatch):
-    """A changed key that is not an input field (the ``Outputs`` digest) is reported as
-    a change, not raised as an ``AttributeError``"""
-    path = tmp_path / "x.txt"
-    path.write_text("x")
-    job = Job(name="t", task=WithFile(f=path), submitter=Submitter())
-    job.checksum
-    monkeypatch.setattr(type(job.task), "_hash_changes", lambda self: ["Outputs"])
-    with pytest.raises(RuntimeError, match="Input field hashes have changed"):
-        job._check_for_hash_changes()

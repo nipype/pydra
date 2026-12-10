@@ -17,7 +17,6 @@ from pydra.utils.identity import (
     is_deferred,
     job_record,
     record_checksum,
-    rehashed_in_worker,
 )
 from datetime import datetime
 from fileformats.core import FileSet
@@ -1286,29 +1285,10 @@ class Job(ty.Generic[TaskType]):
                     f"{checksum!r}"
                 )
             return
-        # For tasks whose input fields contain no FileSet types and no values
-        # with custom __bytes_repr__ methods, hashes cannot change during
-        # execution (scalar/pure-Python values are immutable from Pydra's
-        # perspective). Skip the expensive full recomputation in that common case.
-        if not any(
-            rehashed_in_worker(f, getattr(self.task, f.name))
-            for f in get_fields(self.task)
-        ):
-            logger.debug(
-                "Input values and hashes for '%s' %s node:\n%s\n%s",
-                self.name,
-                type(self).__name__,
-                self.task,
-                self.task._hashes,
-            )
-            return
-        hash_changes = self.task._hash_changes()
+        hash_changes = self.task._hash_changes(self.record["inputs"])
         details = ""
         fields = attr.fields_dict(type(self.task))
         for changed in hash_changes:
-            if changed not in fields:  # the digest of the Outputs class
-                details += f"- {changed}: the digest changed\n"
-                continue
             field = fields[changed]
             val = getattr(self.task, changed)
             field_type = type(val)
@@ -1343,7 +1323,7 @@ class Job(ty.Generic[TaskType]):
             self.name,
             type(self).__name__,
             self.task,
-            self.task._hashes,
+            self.record["inputs"],
         )
 
     def _write_notebook(self):

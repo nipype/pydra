@@ -733,7 +733,7 @@ def test_worker_without_source_uses_the_carried_digests(monkeypatch):
         k: v for k, v in submitted.items() if k != clone.task._executor_name
     }
     assert clone.task._hash
-    assert clone.task._hash_changes() == []
+    assert clone.task._hash_changes(clone.record["inputs"]) == []
     assert not walked
     assert PydraIdentityV2().check_key(clone.checksum, PydraIdentityV2().key(clone))
 
@@ -924,7 +924,7 @@ def test_only_file_fields_are_rehashed_in_a_worker(tmp_path, monkeypatch):
         "_class_digest",
         lambda *a, **k: (_ for _ in ()).throw(AssertionError("rehashed a class")),
     )
-    assert clone.task._hash_changes() == []
+    assert clone.task._hash_changes(clone.record["inputs"]) == []
 
 
 # ---------------------------------------------------------------------------
@@ -1164,9 +1164,9 @@ def test_value_that_depends_on_external_state_is_rechecked(kind, tmp_path):
     )
     job.checksum
     clone = cp.loads(cp.dumps(job))
-    assert clone.task._hash_changes() == []
+    assert clone.task._hash_changes(clone.record["inputs"]) == []
     inner.write_text("abc")
-    assert clone.task._hash_changes() == ["v"]
+    assert clone.task._hash_changes(clone.record["inputs"]) == ["v"]
 
 
 def test_plain_values_are_never_recomputed_in_a_worker(monkeypatch, tmp_path):
@@ -1180,7 +1180,7 @@ def test_plain_values_are_never_recomputed_in_a_worker(monkeypatch, tmp_path):
         "_class_digest",
         lambda *a, **k: (_ for _ in ()).throw(AssertionError("rehashed a class")),
     )
-    assert clone.task._hash_changes() == []
+    assert clone.task._hash_changes(clone.record["inputs"]) == []
 
 
 # ---------------------------------------------------------------------------

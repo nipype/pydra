@@ -594,14 +594,20 @@ class Task(ty.Generic[OutputsType]):
             return f"version:{value.__module__}.{value.__qualname__}=={self._version}"
         return value
 
-    def _hash_changes(self):
-        """Detects any changes in the hashed values between the current inputs and the
-        previously calculated values. The executor is not rehashed: its hash is only
-        computed by the process that submits the job."""
-        previous = self._hashes
-        _, new_hashes = self._compute_hashes(exclude=self._executor_name)
-        self._hashes = previous
-        return [k for k, v in new_hashes.items() if v != previous[k]]
+    def _hash_changes(self, recorded: ty.Mapping[str, str]) -> list[str]:
+        """The inputs a worker hashes again (see `pydra.utils.identity.rehashed_in_worker`)
+        whose digest is no longer the one in ``recorded``, the ``inputs`` of the identity
+        record of the job that runs the task"""
+        from pydra.utils.identity import _input_digest, rehashed_in_worker
+
+        cache = Cache(code_hash=self._code_hash)
+        return [
+            field.name
+            for field in get_fields(self)
+            if field.name in recorded
+            and rehashed_in_worker(field, value := getattr(self, field.name))
+            and _input_digest(field.name, value, cache) != recorded[field.name]
+        ]
 
     def _element_checksums(self) -> list[str]:
         """The supplied checksums of the elements of a split task, in state order"""
