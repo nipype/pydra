@@ -315,6 +315,10 @@ def test_a_decoded_job_checks_its_file_against_its_record(tmp_path, change):
             return
         with pytest.raises(RuntimeError, match="(?s)hashes have changed.*- f:"):
             decoded.run()
+        # committed errored: a later submission runs it again, never serves it
+        with pytest.raises(RuntimeError, match="hashes have changed"):
+            _decoded(job, sub.store, f=path, change=change).run()
+        assert path.read_text() == "xxx"
 
 
 def test_a_nested_job_carries_its_element_path(tmp_path):

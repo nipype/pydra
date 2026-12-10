@@ -917,6 +917,7 @@ class Job(ty.Generic[TaskType]):
             try:
                 result.outputs = self.task.Outputs._from_job(self)
                 self._warn_if_outputs_outside_cache_dir(result.outputs, cwd)
+                self._check_for_hash_changes()
             except Exception as exc:
                 error = exc
         if error is not None:
@@ -937,7 +938,6 @@ class Job(ty.Generic[TaskType]):
         """What follows the release of the lease of a workflow job that succeeded"""
         result = self._published(result)
         self.hooks.post_run(self, result)
-        self._check_for_hash_changes()
         self._cached_result = result
 
     def run(self, rerun: bool = False):
@@ -1001,6 +1001,7 @@ class Job(ty.Generic[TaskType]):
                     self._run_task(rerun)
                     result.outputs = self.task.Outputs._from_job(self)
                     self._warn_if_outputs_outside_cache_dir(result.outputs, cwd)
+                    self._check_for_hash_changes()
                 except Exception:
                     etype, eval, etr = sys.exc_info()
                     traceback = format_exception(etype, eval, etr)
@@ -1024,9 +1025,6 @@ class Job(ty.Generic[TaskType]):
                         release_dir(cwd)
         result = self._published(result)
         self.hooks.post_run(self, result)
-        # Check for any changes to the input hashes that have occurred during the execution
-        # of the job
-        self._check_for_hash_changes()
         # Cache the completed result in memory so that callers who immediately
         # call job.result() (e.g. Submitter.__call__) do not need to deserialise
         # it back from disk.
@@ -1087,6 +1085,7 @@ class Job(ty.Generic[TaskType]):
                     await self.task._run_async(self, rerun)
                     result.outputs = self.task.Outputs._from_job(self)
                     self._warn_if_outputs_outside_cache_dir(result.outputs, cwd)
+                    self._check_for_hash_changes()
                 except Exception:
                     etype, eval, etr = sys.exc_info()
                     traceback = format_exception(etype, eval, etr)
@@ -1111,9 +1110,6 @@ class Job(ty.Generic[TaskType]):
                         release_dir(cwd)
         result = self._published(result)
         self.hooks.post_run(self, result)
-        # Check for any changes to the input hashes that have occurred during the execution
-        # of the job
-        self._check_for_hash_changes()
         if self._has_work_dir:
             self._cached_result = result
         return result
