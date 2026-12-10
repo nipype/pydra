@@ -826,3 +826,115 @@ def test_split_route_one_element_per_record(submitter):
         )
         want = expected[key]
         assert (value.cause if isinstance(value, Absent) else value) == want
+
+
+@python.define
+def Add2(a: int, b: int) -> int:
+    return a + b
+
+
+@workflow.define
+def ZipDiamond(xs: list[int], ys: list[int]) -> list[int]:
+    a = workflow.add(Count().split(x=xs), name="A")
+    b = workflow.add(Count().split(x=ys), name="B")
+    p = workflow.add(Add2(a=a.out, b=b.out).split(("_A", "_B")), name="P")
+    c0 = workflow.add(Inc(a=p.out), name="C0")
+    c1 = workflow.add(Inc(a=p.out), name="C1")
+    m = workflow.add(Sum3(a=p.out, b=c0.out, c=c1.out), name="M")
+    return m.out
+
+
+@workflow.define
+def ZipSplitDiamond(xs: list[int], ys: list[int], zs: list[int]) -> list[int]:
+    a = workflow.add(Count().split(x=xs), name="A")
+    b = workflow.add(Count().split(x=ys), name="B")
+    s = workflow.add(Count().split(x=zs), name="S")
+    p = workflow.add(
+        Sum3(a=a.out, b=b.out, c=s.out).split([("_A", "_B"), "_S"]), name="P"
+    )
+    c0 = workflow.add(Inc(a=p.out), name="C0")
+    c1 = workflow.add(Inc(a=p.out), name="C1")
+    m = workflow.add(Sum3(a=p.out, b=c0.out, c=c1.out), name="M")
+    return m.out
+
+
+def elements(rounds, name) -> list:
+    """The state indices of a node's elements, dispatched or settled"""
+    found = [s.job.state_index for s in settled(rounds, name)]
+    return sorted(found + [j.state_index for j in dispatched(rounds, name)])
+
+
+@pytest.mark.parametrize(
+    "task, expected",
+    [
+        (ZipDiamond(xs=[1, 2, 3], ys=[10, 20, 30]), [35, 68, 101]),
+        (
+            ZipSplitDiamond(xs=[1, 2], ys=[10, 20], zs=[100, 200, 300]),
+            [
+                3 * (a + b + z) + 2
+                for a, b in ((1, 10), (2, 20))
+                for z in (100, 200, 300)
+            ],
+        ),
+    ],
+    ids=["zip", "zip-outer-split"],
+)
+def test_diamond_over_zipped_split_one_element_per_record(submitter, task, expected):
+    """A diamond over a node with a zipped or outer upstream state keeps that state"""
+    rounds = drive(runner_for(submitter, task))
+    assert elements(rounds, "M") == list(range(len(expected)))
+    assert submitter(task).outputs.out == expected
+
+
+@workflow.define
+def ZipRoute(xs: list[int], ys: list[int]) -> list:
+    a = workflow.add(Count().split(x=xs), name="A")
+    b = workflow.add(Count().split(x=ys), name="B")
+    code = workflow.add(Add2(a=a.out, b=b.out).split(("_A", "_B")), name="code")
+    g = workflow.add(Gates(code=code.out), name="G")
+    c0 = workflow.add(Inc(a=1), name="C0", when=g.g0)
+    c1 = workflow.add(Dec(a=1), name="C1", when=g.g1, unless=[g.g0])
+    m = workflow.add(
+        select(2)(when_0=g.g0, value_0=c0.out, when_1=g.g1, value_1=c1.out),
+        name="merge",
+    )
+    return m.out
+
+
+def test_route_over_zipped_pair_one_element_per_record(submitter):
+    """A 2-case route whose gate node reads a scalar-zipped pair: one element per
+    record in every node, and each record follows the ordered rule"""
+    codes = list(range(9)) + [1, 3, 5]  # 12 records, every (g0, g1) pair
+    xs, ys = [c % 3 for c in codes], [c - c % 3 for c in codes]
+    rounds = drive(runner_for(submitter, ZipRoute(xs=xs, ys=ys)))
+    for name in ("G", "C0", "C1", "merge"):
+        assert elements(rounds, name) == list(range(len(codes)))
+    out = submitter(ZipRoute(xs=xs, ys=ys)).outputs.out
+    gate = {0: False, 1: True, 2: "A"}
+    for code, value in zip(codes, out):
+        g0, g1 = gate[code % 3], gate[code // 3 % 3]
+        want = (
+            2
+            if g0 is True
+            else (
+                "unknown"
+                if g0 == "A"
+                else (0 if g1 is True else "unknown" if g1 == "A" else "not-routed")
+            )
+        )
+        assert (value.cause if isinstance(value, Absent) else value) == want
+
+
+@workflow.define
+def ZipAndMember(xs: list[int], ys: list[int]) -> list[int]:
+    a = workflow.add(Count().split(x=xs), name="A")
+    b = workflow.add(Count().split(x=ys), name="B")
+    p = workflow.add(Add2(a=a.out, b=b.out).split(("_A", "_B")), name="P")
+    m = workflow.add(Add2(a=p.out, b=a.out), name="M")
+    return m.out
+
+
+def test_reading_a_zip_and_its_member_is_refused(submitter):
+    """A member of a zipped state read again directly has no outer product to fall to"""
+    with pytest.raises(Exception, match=r"reads \['A'\] directly and through 'P'"):
+        submitter(ZipAndMember(xs=[1, 2], ys=[10, 20]))

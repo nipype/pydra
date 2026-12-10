@@ -17,6 +17,14 @@ logger = logging.getLogger("pydra")
 OutputsType = ty.TypeVar("OutputsType")
 
 
+def _state_names(splitter) -> list[str]:
+    """The names of the upstream states a prev-state splitter (``"_name"`` terms in
+    lists and tuples) refers to"""
+    if isinstance(splitter, str):
+        return [splitter[1:]]
+    return [name for part in splitter for name in _state_names(part)]
+
+
 class State:
     """
     A class that specifies a State of all tasks.
@@ -655,27 +663,49 @@ class State:
         return prev_state
 
     def _remove_repeated(self, previous_splitters):
-        """removing states from previous tasks that are repeated"""
-        for el in previous_splitters:
-            if el[1:] not in self.other_states:
+        """The terms of an outer prev-state splitter (a state name, or a scalar or outer
+        group of them), each kept once, after checking that every state they name is
+        connected"""
+        for name in _state_names(previous_splitters):
+            if name not in self.other_states:
                 raise PydraStateError(
-                    f"can't ask for splitter from {el[1:]}, other nodes that are connected: "
+                    f"can't ask for splitter from {name}, other nodes that are connected: "
                     f"{self.other_states}"
                 )
+        kept = []
+        for term in previous_splitters:
+            if term not in kept:
+                kept.append(term)
+        return kept
 
-        repeated = {
-            (el, previous_splitters.count(el))
-            for el in previous_splitters
-            if previous_splitters.count(el) > 1
-        }
-        if repeated:
-            # assuming that I want to remove from right
-            previous_splitters.reverse()
-            for el, cnt in repeated:
-                for ii in range(cnt):
-                    previous_splitters.remove(el)
-            previous_splitters.reverse()
-        return previous_splitters
+    def _remove_inherited(self, previous_splitters):
+        """Drop each term naming a state that only inherits another term's state (no
+        splitter or combiner of its own), adding its fields to that term's when it names
+        one state: both are read at the same element"""
+        terms = list(previous_splitters)
+        changed = True
+        while changed:
+            changed = False
+            for term in terms:
+                if not isinstance(term, str):
+                    continue
+                nm = term[1:]
+                st = self.other_states[nm][0]
+                if st.current_splitter or st.combiner or not st.other_states:
+                    continue
+                source = st.prev_state_splitter
+                if source == term or source not in terms:
+                    continue
+                if isinstance(source, str):
+                    src_nm = source[1:]
+                    self._other_states[src_nm] = (
+                        self.other_states[src_nm][0],
+                        self.other_states[src_nm][1] + self.other_states[nm][1],
+                    )
+                terms.remove(term)
+                changed = True
+                break
+        return terms
 
     def _add_state_history(self, previous_splitters):
         """analysing history of each state from previous states
@@ -688,7 +718,10 @@ class State:
         othst_w_currst_prevst = (
             []
         )  # el from other_states that have both (nm, st.prev_st_spl)
+        previous_splitters = self._remove_inherited(previous_splitters)
         for el in previous_splitters:
+            if not isinstance(el, str):
+                continue  # a scalar or outer group of states is kept as it is
             nm = el[1:]
             st = self.other_states[nm][0]
             if not st.other_states:
@@ -704,6 +737,17 @@ class State:
 
         for el in othst_w_prevst:
             el_nm, el_prevst = el[0][1:], el[1]
+            if not all(isinstance(t, str) for t in ensure_list(el_prevst)):
+                held = set(_state_names(el_prevst)).intersection(
+                    t[1:] for t in othst_w_currst
+                )
+                if held:
+                    raise PydraStateError(
+                        f"node {self.name!r} reads {sorted(held)} directly and through "
+                        f"{el_nm!r}, whose state groups them: read them through "
+                        f"{el_nm!r} or zip them with it"
+                    )
+                continue
             # checking if the element's previous state is not already included
             repeated_prev = set(ensure_list(el_prevst)).intersection(othst_w_currst)
             if repeated_prev:
@@ -738,7 +782,7 @@ class State:
                         )
         # TODO: this part is not tested, needs more work
         for el in othst_w_currst_prevst:
-            repeated_prev = set(ensure_list(el[1])).intersection(othst_w_currst)
+            repeated_prev = [t for t in othst_w_currst if t in ensure_list(el[1])]
             # removing el if it's repeated: in el.other_states and othst_w_currst
             if repeated_prev:
                 for r_el in repeated_prev:
