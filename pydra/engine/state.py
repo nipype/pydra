@@ -740,7 +740,12 @@ class State:
         keeps is read at the projection of its element (:attr:`projected`)"""
         terms = self._remove_inherited(previous_splitters)
         names = [t[1:] for t in terms if isinstance(t, str)]
+        own = set(self.splitter_rpn) if self.splitter else set()
         for x in names:
+            if x in self.aligned or any(
+                f"{self.name}.{f}" in own for f in self.other_states[x][1]
+            ):
+                continue  # read by key, or the source of an inner split
             x_fields = _axis_fields(self.other_states[x][0])
             for y in names:
                 if y == x or y in self.projected:

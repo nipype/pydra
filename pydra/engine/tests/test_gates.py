@@ -1080,3 +1080,33 @@ def test_diamond_over_an_inheriting_chain_reads_one_element(submitter, late):
     """Readers that inherit a split through a chain of nodes are read at its element"""
     out = submitter(ChainDiamond(xs=[1, 2, 3], late=late)).outputs.out
     assert out == [[x, x + 1 if late else x, x + 1, x + 1] for x in (1, 2, 3)]
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_projected_node_is_never_expanded_per_element(submitter, monkeypatch, grouped):
+    """A node with a projected upstream takes the barrier path, which reads every
+    upstream at its full state, or is a typed error when it cannot"""
+    from pydra.engine import runner as runner_mod
+    from pydra.engine.partial import classify
+    from pydra.engine.state import Grouping, PydraStateError
+
+    modes = {}
+
+    def forced(ex):
+        if ex.name == "P":
+            assert classify(ex)[0] == "partial"  # what P is without a projection
+            ex.state.projected = ["B"]
+            if grouped:  # a grouping node cannot be a barrier
+                ex.state.group_by = {"P.unused": Grouping("P.unused", [0])}
+            modes["P"] = classify(ex)
+        return modes["P"] if ex.name == "P" else classify(ex)
+
+    monkeypatch.setattr(runner_mod, "classify", forced)
+    runner = runner_for(submitter, ReadPAPartial(n=2, ys=[10, 20]))
+    drive(runner)
+    mode, detail = modes["P"]
+    if grouped:
+        assert mode == "error" and isinstance(detail, PydraStateError)
+        assert "projection" in str(detail)
+    else:
+        assert mode == "barrier"
