@@ -1,0 +1,90 @@
+"""Generated reader shapes against an independent oracle (`state_oracle`): every shape
+gives the oracle's elements and values, or is refused with a `PydraStateError` whose
+reason is on the allowlist"""
+
+import re
+
+import pytest
+
+from pydra.engine.runner import Failed, GraphRunner
+from pydra.engine.state import PydraStateError
+from pydra.engine.submitter import Submitter
+from pydra.engine.tests import state_oracle as oracle
+
+# why a shape may be refused
+ALLOWED_REFUSALS = {
+    "a keyed operand split over an axis the node does not hold": re.compile(
+        r"pairs its elements with those of '\w+', which is split over an axis the node "
+        r"does not hold exactly once"
+    ),
+    "a partial upstream read through a splitter that cannot be expanded per element": (
+        re.compile(
+            r"reads partial node '\w+' through a splitter that cannot be expanded"
+        )
+    ),
+    "two upstreams sharing a split and each adding axes": re.compile(
+        r"reads '\w+' and '\w+', which share the split .* and each add axes of their own"
+    ),
+    "an inner split over values of unequal lengths outside a partial node": re.compile(
+        r"splits '[\w.]+' over upstream values of unequal lengths"
+    ),
+    "a key-aligned upstream in a node that cannot be expanded per element": re.compile(
+        r"pairs upstream states \[.*\] with a field in a splitter that cannot be expanded"
+    ),
+}
+
+SHAPES = [
+    (chosen, mode, data)
+    for chosen, mode in oracle.shapes()
+    for data in oracle.DATA
+    if oracle.expected(chosen, mode, oracle.DATA[data]) is not None
+]
+
+
+def _flatten(value):
+    if isinstance(value, str):
+        return [value]
+    return [v for item in value for v in _flatten(item)]
+
+
+def _run(task, cache):
+    """The reader's values, sorted, or the `PydraStateError` that refused the shape"""
+    with Submitter(worker="debug", cache_root=cache) as sub:
+        try:
+            runner = GraphRunner(
+                task, sub.store, submitter=sub, on_error="raise_at_end"
+            )
+            while jobs := runner.ready().dispatch:
+                for job in jobs:
+                    try:
+                        result = job.run()
+                    except Exception as exc:
+                        runner.complete(job, Failed(exc))
+                    else:
+                        runner.complete(job, result)
+        except PydraStateError as error:
+            return error
+        if runner.failed:
+            errors = [
+                e for node in runner.exec_graph.nodes for e in node.errored.values()
+            ]
+            assert errors and all(
+                isinstance(e, PydraStateError) for e in errors
+            ), errors
+            return errors[0]
+        wf = runner.workflow
+        out = wf.outputs.out._get_value(workflow=wf, graph=runner.exec_graph)
+        return sorted(_flatten(out))
+
+
+@pytest.mark.parametrize(
+    "chosen, mode, data", SHAPES, ids=["-".join((*c, m, d)) for c, m, d in SHAPES]
+)
+def test_shape_matches_oracle_or_is_refused(chosen, mode, data, tmp_path):
+    rs = oracle.DATA[data]
+    task = oracle.build(chosen, mode, "Sweep_" + "_".join(chosen) + "_" + mode)(r=rs)
+    got = _run(task, tmp_path / "cache")
+    if isinstance(got, PydraStateError):
+        assert any(p.search(str(got)) for p in ALLOWED_REFUSALS.values()), str(got)
+    else:
+        assert got == oracle.expected(chosen, mode, rs)

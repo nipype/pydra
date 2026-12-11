@@ -181,7 +181,7 @@ def Sibling(x: list[int]):
     a = workflow.add(L().split("x", x=x), name="A")
     b1 = workflow.add(Mul(y=1).split("x", x=a.out), name="B1")
     b2 = workflow.add(Mul(y=1000).split("x", x=a.out), name="B2")
-    c = workflow.add(Add(x=b1.out, d=b2.out), name="C")
+    c = workflow.add(Add(x=b1.out, d=b2.out).split(["_B1", "_B2"]), name="C")
     return c.out
 
 
@@ -890,8 +890,6 @@ BARRIER_SHAPES = {
     1: (ZipStatic(x=[1, 2], y=[1, 2, 3, 4, 5, 6]), "B", "do not have same shape"),
     3: (UserNdim(x=[1, 2]), "B", BARRIER_VALUES[3]),
     4: (DownCombAx(x=[1, 2]), "C", BARRIER_VALUES[4]),
-    5: (SameSrc(x=[1, 2]), "B", "unsupported operand"),
-    6: (AmbigComb(x=[1, 2]), "C", "KeyError"),
 }
 
 
@@ -928,8 +926,22 @@ def test_barrier_shape_waits(shape, submitter):
 def test_barrier_shape_errors_unchanged(tmp_path):
     with pytest.raises(Exception, match="do not have same shape"):
         run_wf(ZipStatic(x=[1, 2], y=[1, 2, 3, 4, 5, 6]), "debug", tmp_path / "1")
-    with pytest.raises(Exception, match="unsupported operand"):
-        run_wf(SameSrc(x=[1, 2]), "debug", tmp_path / "2")
+
+
+def test_reader_of_the_inner_source_reads_its_element(submitter):
+    """Shape 5: ``d`` reads ``SumL(A)``, which inherits the inner source ``A``, at each
+    item's element of ``A``"""
+    runner = runner_for(submitter, SameSrc(x=[1, 2]))
+    drain(runner)
+    assert runner.done and not runner.failed
+    assert outputs(runner) == [7, 8, 9, 14, 16, 18]
+
+
+def test_two_inner_splits_over_one_source_without_a_splitter_are_refused():
+    """Shape 6: ``B1`` and ``B2`` each split ``A``'s items, so they share ``A`` and add
+    an axis each; reading both needs a splitter that says how"""
+    with pytest.raises(PydraStateError, match="'B1' and 'B2', which share the split"):
+        Workflow.construct(AmbigComb(x=[1, 2]))
 
 
 def test_barrier_reader_of_ragged_partial_node_raises(submitter):
@@ -1640,17 +1652,23 @@ def test_zip_same_axes_other_order_stays_barrier(tmp_path, monkeypatch):
     )
 
 
-SiblingProduct = _keyed(lambda b, e, **_: Add(x=b.out, d=e.out), "SiblingProduct")
+SiblingProduct = _keyed(
+    lambda b, e, **_: Add(x=b.out, d=e.out).split(["_B", "_E"]), "SiblingProduct"
+)
+SiblingDefault = _keyed(lambda b, e, **_: Add(x=b.out, d=e.out), "SiblingDefault")
 
 
-def test_default_product_unchanged(submitter):
-    """With no splitter two sibling element nodes multiply: 5 x 5 keys"""
+def test_explicit_product_of_sibling_element_nodes(submitter):
+    """``["_B", "_E"]`` multiplies two sibling element nodes: 5 x 5 keys; without a
+    splitter they share the record split and each add an axis, which is refused"""
     runner = runner_for(submitter, SiblingProduct(r=DATA["ragged"]))
     drain(runner)
     assert runner.done and not runner.failed
     keys = list(runner.exec_graph["Z"]._tasks)
     expected = list(_elements(DATA["ragged"]))
     assert keys == [kb + ke for kb in expected for ke in expected]
+    with pytest.raises(PydraStateError, match="'B' and 'E', which share the split"):
+        Workflow.construct(SiblingDefault(r=DATA["ragged"]))
 
 
 @pytest.mark.parametrize(
@@ -2125,7 +2143,10 @@ def test_group_axis_is_a_split_field(submitter):
     }
     zipped = submitter(_two_groupings(("_ga", "_gb"))(rows=ROWS)).outputs.out
     assert zipped == ["t:b+t:d|t:b+t:d", "t:a+t:c|t:a+t:c"]
-    product = submitter(_two_groupings(None)(rows=ROWS)).outputs.out
+    # two nodes grouping one field by equal positions hold one axis: they pair
+    paired = submitter(_two_groupings(None)(rows=ROWS)).outputs.out
+    assert paired == zipped
+    product = submitter(_two_groupings(["_ga", "_gb"])(rows=ROWS)).outputs.out
     assert len(product) == 4
 
 
@@ -2528,3 +2549,31 @@ def test_record_sibling_of_an_inner_split_source_is_read_at_its_record(data, sub
     assert runner.done and not runner.failed
     expected = _elements(rows)
     assert _z(runner) == {(k, i): v + 1000 * rows[k] for (k, i), v in expected.items()}
+
+
+RecordOverItems = _keyed(
+    lambda a, rec, **_: Add(d=rec.out).split("x", x=a.out), "RecordOverItems"
+)
+RecordAndSideOverItems = _keyed(
+    lambda a, rec, s, **_: Add3(d=s.out, y=rec.out).split("x", x=a.out),
+    "RecordAndSideOverItems",
+)
+
+
+@pytest.mark.parametrize("data", DATA)
+@pytest.mark.parametrize(
+    "wf, extra",
+    [(RecordOverItems, lambda r: r), (RecordAndSideOverItems, lambda r: 1001 * r)],
+    ids=["record", "record-and-side"],
+)
+def test_record_root_beside_an_inner_split_is_read_at_its_record(
+    wf, extra, data, submitter
+):
+    """``Add(d=R).split("x", x=A)``: the record split itself, and a sibling with it, are
+    read at each item's record, as ``split(("_R", "x"), ...)`` writes it"""
+    rows = DATA[data]
+    runner = runner_for(submitter, wf(r=rows))
+    drain(runner)
+    assert runner.done and not runner.failed
+    expected = _elements(rows)
+    assert _z(runner) == {(k, i): v + extra(rows[k]) for (k, i), v in expected.items()}

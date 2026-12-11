@@ -33,6 +33,15 @@ def _axis_fields(state: "State") -> set[str]:
     return {t for t in state.splitter_rpn_final if t not in (".", "*")}
 
 
+def _prev_names(splitter) -> list[str]:
+    """The upstream states (``"_name"`` terms) a user's splitter names"""
+    if not splitter:
+        return []
+    if isinstance(splitter, str):
+        return [splitter[1:]] if splitter.startswith("_") else []
+    return [name for part in splitter for name in _prev_names(part)]
+
+
 def _state_names(splitter) -> list[str]:
     """The names of the upstream states a prev-state splitter (``"_name"`` terms in
     lists and tuples) refers to"""
@@ -142,8 +151,12 @@ class State:
         }
         self.grouped = {f: g.axis for f, g in self.group_by.items()}
         self.aligned = []
+        # upstream states aligned by the node's inner split, recomputed on each connection
+        self._inner_aligned: list[str] = []
         # upstream states read at the projection of another upstream's element
         self.projected: list[str] = []
+        # the upstream states the user's splitter names
+        self.named = set(_prev_names(splitter))
         self.other_states = other_states
         self.splitter = splitter
         # temporary combiner
@@ -571,7 +584,10 @@ class State:
         and the current part of the splitter(i.e., the current state).
         If the prev-state splitter is not provided the splitter has to be completed.
         """
+        self.aligned = [a for a in self.aligned if a not in self._inner_aligned]
+        self._inner_aligned = []
         self._extract_aligned()
+        self._align_to_inner_split()
         self.projected = []
         if self.splitter:
             # if splitter is string, have to check if this is prev-state
@@ -656,7 +672,7 @@ class State:
         prev_state :  :obj:`str`, or :obj:`list`, or :obj:`tuple`, optional
             the prev-state part of the splitter, that has to be completed
         """
-        explicit = set(_state_names(prev_state)) if prev_state else set()
+        explicit = self.named
         if prev_state:
             rpn_prev_state = splitter2rpn(
                 prev_state, other_states=self.other_states, state_fields=False
@@ -695,6 +711,30 @@ class State:
             if term not in kept:
                 kept.append(term)
         return kept
+
+    def _inner_sources(self) -> list[str]:
+        """The upstream states whose outputs the node's own splitter splits"""
+        own = set(self.splitter_rpn) if self.splitter else set()
+        return [
+            n
+            for n, (_, fields) in self.other_states.items()
+            if any(f"{self.name}.{f}" in own for f in fields)
+        ]
+
+    def _align_to_inner_split(self):
+        """Key-align (:attr:`aligned`) every upstream the splitter does not name that
+        traces back to the split an inner-split source holds: it is read at the
+        source's element"""
+        if not self.other_states:
+            return
+        inner = self._inner_sources()
+        tops = {self._apex(f"_{u}")[0] for u in inner}
+        for t, (st, _) in self.other_states.items():
+            if t in self.named or t in self.aligned or t in inner:
+                continue
+            if tops & (_ancestors(st) | {t}):
+                self.aligned.append(t)
+                self._inner_aligned.append(t)
 
     def _apex(self, term: str) -> tuple[str, list[str]]:
         """The state ``term`` inherits element for element, through states with no
@@ -744,40 +784,26 @@ class State:
         splitter names is projected only through an upstream it does not name and its
         descendants. A sibling of an inner-split source is key-aligned with it
         (:attr:`aligned`); key-aligned upstreams and inner-split sources are kept"""
-        own = set(self.splitter_rpn) if self.splitter else set()
-        inner = {
-            n
-            for n, (_, fields) in self.other_states.items()
-            if any(f"{self.name}.{f}" in own for f in fields)
-        }
-        # a sibling of an inner-split source is read at the source's element, by key
-        for t in previous_splitters:
-            if not isinstance(t, str) or t[1:] in explicit or t[1:] in inner:
-                continue
-            top, chain = self._apex(t)
-            if t[1:] not in self.aligned and any(
-                u not in chain and self._apex(f"_{u}")[0] == top for u in inner
-            ):
-                self.aligned.append(t[1:])
-        fixed = inner | set(self.aligned)
+        fixed = set(self._inner_sources()) | set(self.aligned)
         terms = self._remove_inherited(previous_splitters, explicit, fixed)
         names = [t[1:] for t in terms if isinstance(t, str) and t[1:] not in fixed]
+        axes = {n: _axis_fields(self.other_states[n][0]) for n in names}
         for x in names:
-            x_fields = _axis_fields(self.other_states[x][0])
-            top = self._apex(f"_{x}")[0]
             for y in names:
-                if y == x or y in self.projected:
+                if y == x or y in self.projected or {x, y} <= explicit:
                     continue
-                y_state = self.other_states[y][0]
-                held = _ancestors(y_state)
-                if x in explicit and y in explicit:
-                    continue
-                if (x in held or (x not in explicit and top in held)) and (
-                    x_fields <= _axis_fields(y_state)
-                ):
+                if axes[x] <= axes[y]:
                     self.projected.append(x)
                     terms.remove(f"_{x}")
                     break
+        rest = [n for n in names if n not in self.projected]
+        for x, y in itertools.combinations(rest, 2):
+            if not {x, y} <= explicit and (shared := axes[x] & axes[y]):
+                raise PydraStateError(
+                    f"Node {self.name!r} reads {x!r} and {y!r}, which share the split "
+                    f"{sorted(shared)} and each add axes of their own: read one through "
+                    "a node that holds both, or name both in an outer splitter"
+                )
         return terms
 
     def _prevst_current_check(self, splitter_part, check_nested=True):
@@ -1192,6 +1218,8 @@ class State:
             keys_inp_prev = []
             inputs_ind_prev = []
             connected_to_inner = []
+            # fields of an inner-split source that it does not split, read at its element
+            read_at_element = []
             for ii, el in enumerate(self.prev_state_splitter_rpn_compact):
                 if el in ["*", "."]:
                     continue
@@ -1201,17 +1229,21 @@ class State:
                     connected_to_inner += [
                         el for el in st.splitter_rpn_final if el not in [".", "*"]
                     ]
+                    plain = [f for f in inp_l if f not in self.splitter_rpn]
+                    if plain:
+                        read_at_element.append((st, plain))
                 else:  # previous states that are not connected to inner splitter
                     st_ind = range(len(st.states_ind_final))
+                    # every field read from the state takes the same index
+                    fields_ind = list(op["."](*[st_ind] * len(inp_l)))
                     if inputs_ind_prev:
                         # in case the prev-state part has scalar parts (not very well tested)
                         if self.prev_state_splitter_rpn_compact[ii + 1] == ".":
-                            inputs_ind_prev = op["."](inputs_ind_prev, st_ind)
+                            inputs_ind_prev = op["."](inputs_ind_prev, fields_ind)
                         else:
-                            inputs_ind_prev = op["*"](inputs_ind_prev, st_ind)
+                            inputs_ind_prev = op["*"](inputs_ind_prev, fields_ind)
                     else:
-                        # TODO: more tests needed
-                        inputs_ind_prev = op["."](*[st_ind] * len(inp_l))
+                        inputs_ind_prev = fields_ind
                     keys_inp_prev += inp_l
             keys_inp = keys_inp_prev + keys_inp
 
@@ -1226,15 +1258,21 @@ class State:
 
             # iter_splits using inputs from current state/node
             self._inputs_ind = list(iter_splits(inputs_ind, keys_inp))
-            for name in self.projected:
-                st, fields = self.other_states[name]
+            projections = [
+                (
+                    self.other_states[n][0],
+                    [f"{self.name}.{f}" for f in self.other_states[n][1]],
+                )
+                for n in self.projected
+            ] + read_at_element
+            for st, fields in projections:
                 position = {
                     tuple(sorted(ind.items())): i
                     for i, ind in enumerate(st.states_ind_final)
                 }
                 for element, ind in zip(self._inputs_ind, self.states_ind):
                     i = position[tuple(sorted((k, ind[k]) for k in st.keys_final))]
-                    element.update({f"{self.name}.{f}": i for f in fields})
+                    element.update({f: i for f in fields})
             # removing elements that are connected to inner splitter
             # TODO - add tests to test_workflow.py (not sure if we want to remove it)
             for el in connected_to_inner:
