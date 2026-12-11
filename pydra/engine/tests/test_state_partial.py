@@ -2511,3 +2511,20 @@ def test_item_node_and_record_sibling_pair_by_record(data, submitter):
     values = sorted(_z(runner).values())
     expected = sorted(v + 1 + 1000 * rows[k] for (k, _), v in _elements(rows).items())
     assert values == expected
+
+
+SideOverItems = _keyed(
+    lambda a, s, **_: Add(d=s.out).split("x", x=a.out), "SideOverItems"
+)
+
+
+@pytest.mark.parametrize("data", DATA)
+def test_record_sibling_of_an_inner_split_source_is_read_at_its_record(data, submitter):
+    """``Add(d=S).split("x", x=A)``: S and A are siblings over R, so each item reads its
+    own record's side value, as ``split(("_S", "x"), ...)`` writes it"""
+    rows = DATA[data]
+    runner = runner_for(submitter, SideOverItems(r=rows))
+    drain(runner)
+    assert runner.done and not runner.failed
+    expected = _elements(rows)
+    assert _z(runner) == {(k, i): v + 1000 * rows[k] for (k, i), v in expected.items()}

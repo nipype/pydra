@@ -712,8 +712,7 @@ class State:
     def _remove_inherited(self, previous_splitters, explicit, fixed):
         """Drop each term whose state shares its apex (`_apex`) with another term's, adding
         its fields to that term's: both are read at the same element. A term the
-        splitter names (``explicit``) is dropped only for a term on its own chain; a
-        ``fixed`` upstream is never dropped"""
+        splitter names (``explicit``) or a ``fixed`` upstream is never dropped"""
         terms = list(previous_splitters)
         apex = {t: self._apex(t) for t in terms if isinstance(t, str)}
         order = list(apex)
@@ -724,10 +723,7 @@ class State:
             same = [
                 u
                 for u in order
-                if u != t
-                and u in terms
-                and apex[u][0] == top
-                and (t[1:] not in explicit or u[1:] in chain)
+                if u != t and u in terms and apex[u][0] == top and t[1:] not in explicit
             ]
             if not same:
                 continue
@@ -745,14 +741,25 @@ class State:
         terms sharing an apex are read at one element (`_remove_inherited`), and an
         upstream whose apex is an ancestor of a listed state that keeps its axes is read
         at the projection of that state's element (:attr:`projected`); an upstream the
-        splitter names is projected only through its descendants. Key-aligned upstreams
-        and the sources of an inner split are kept"""
+        splitter names is projected only through an upstream it does not name and its
+        descendants. A sibling of an inner-split source is key-aligned with it
+        (:attr:`aligned`); key-aligned upstreams and inner-split sources are kept"""
         own = set(self.splitter_rpn) if self.splitter else set()
-        fixed = {
+        inner = {
             n
             for n, (_, fields) in self.other_states.items()
-            if n in self.aligned or any(f"{self.name}.{f}" in own for f in fields)
+            if any(f"{self.name}.{f}" in own for f in fields)
         }
+        # a sibling of an inner-split source is read at the source's element, by key
+        for t in previous_splitters:
+            if not isinstance(t, str) or t[1:] in explicit or t[1:] in inner:
+                continue
+            top, chain = self._apex(t)
+            if t[1:] not in self.aligned and any(
+                u not in chain and self._apex(f"_{u}")[0] == top for u in inner
+            ):
+                self.aligned.append(t[1:])
+        fixed = inner | set(self.aligned)
         terms = self._remove_inherited(previous_splitters, explicit, fixed)
         names = [t[1:] for t in terms if isinstance(t, str) and t[1:] not in fixed]
         for x in names:
@@ -763,6 +770,8 @@ class State:
                     continue
                 y_state = self.other_states[y][0]
                 held = _ancestors(y_state)
+                if x in explicit and y in explicit:
+                    continue
                 if (x in held or (x not in explicit and top in held)) and (
                     x_fields <= _axis_fields(y_state)
                 ):

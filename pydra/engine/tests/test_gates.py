@@ -1203,3 +1203,18 @@ def test_explicit_outer_of_siblings_crosses(submitter, n):
     xs = _records(n)
     out = submitter(Siblings(xs=xs, shape="explicit")).outputs.out
     assert out == [[x + 1, 2 * z, 0] for x in xs for z in xs]
+
+
+@workflow.define
+def OuterWithAncestor(xs: list[int]) -> list:
+    r = workflow.add(Count().split(x=xs), name="R")
+    s = workflow.add(Inc(a=r.out), name="S")
+    m = workflow.add(Tup(p=s.out, q=r.out).split(["_S", "_R"]), name="M")
+    return m.out
+
+
+@pytest.mark.parametrize("n", RECORDS)
+def test_explicit_outer_of_a_node_and_its_ancestor_crosses(submitter, n):
+    xs = _records(n)
+    out = submitter(OuterWithAncestor(xs=xs)).outputs.out
+    assert out == [[x + 1, z, 0] for x in xs for z in xs]
