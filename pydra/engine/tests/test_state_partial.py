@@ -2490,3 +2490,24 @@ def test_partial_groups_match_the_oracle(seed, submitter, tmp_path):
         )
 
     _against_oracle(make, n, positions, submitter, tmp_path)
+
+
+SideSibling = _keyed(lambda b, s, **_: Add(x=b.out, d=s.out), "SideSibling")
+
+
+@pytest.mark.parametrize("data", DATA)
+def test_item_node_and_record_sibling_pair_by_record(data, submitter):
+    """``Add(B, S)``: each item of a record reads that record's side value, never
+    another record's; a ragged record set is refused, never crossed"""
+    rows = DATA[data]
+    runner = runner_for(submitter, SideSibling(r=rows))
+    drain(runner)
+    z = runner.exec_graph["Z"]
+    if data == "ragged":
+        assert runner.done and runner.failed
+        assert isinstance(z.errored[None], PydraStateError)
+        return
+    assert runner.done and not runner.failed
+    values = sorted(_z(runner).values())
+    expected = sorted(v + 1 + 1000 * rows[k] for (k, _), v in _elements(rows).items())
+    assert values == expected

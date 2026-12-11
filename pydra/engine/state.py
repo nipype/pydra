@@ -656,6 +656,7 @@ class State:
         prev_state :  :obj:`str`, or :obj:`list`, or :obj:`tuple`, optional
             the prev-state part of the splitter, that has to be completed
         """
+        explicit = set(_state_names(prev_state)) if prev_state else set()
         if prev_state:
             rpn_prev_state = splitter2rpn(
                 prev_state, other_states=self.other_states, state_fields=False
@@ -674,7 +675,7 @@ class State:
         # TODO: what if prev state is a tuple
         if isinstance(prev_state, list):
             prev_state = self._remove_repeated(prev_state)
-            prev_state = self._add_state_history(ensure_list(prev_state))
+            prev_state = self._add_state_history(ensure_list(prev_state), explicit)
         if len(prev_state) == 1:
             prev_state = prev_state[0]
         return prev_state
@@ -695,63 +696,76 @@ class State:
                 kept.append(term)
         return kept
 
-    def _remove_inherited(self, previous_splitters):
-        """Drop each term naming a state that only inherits, through states with no
-        splitter or combiner of their own, another term's state, adding its fields to
-        that term's when it names one state: both are read at the same element"""
-        terms = list(previous_splitters)
-        changed = True
-        while changed:
-            changed = False
-            for term in terms:
-                if not isinstance(term, str):
-                    continue
-                source = self._inherited_source(term, terms)
-                if source is None:
-                    continue
-                if isinstance(source, str):
-                    nm, src_nm = term[1:], source[1:]
-                    self._other_states[src_nm] = (
-                        self.other_states[src_nm][0],
-                        self.other_states[src_nm][1] + self.other_states[nm][1],
-                    )
-                terms.remove(term)
-                changed = True
-                break
-        return terms
-
-    def _inherited_source(self, term: str, terms: list) -> ty.Any:
-        """The first of ``terms`` reached from ``term`` through states that only inherit
-        their previous state, None if there is none"""
-        st = self.other_states[term[1:]][0]
+    def _apex(self, term: str) -> tuple[str, list[str]]:
+        """The state ``term`` inherits element for element, through states with no
+        splitter or combiner of their own, and the names of the states on the way"""
+        name, st, chain = term[1:], self.other_states[term[1:]][0], []
         while st.other_states and not (st.current_splitter or st.combiner):
             source = st.prev_state_splitter
-            if source != term and source in terms:
-                return source
             if not isinstance(source, str) or source[1:] not in st.other_states:
-                return None
-            st = st.other_states[source[1:]][0]
-        return None
+                break
+            name = source[1:]
+            chain.append(name)
+            st = st.other_states[name][0]
+        return name, chain
 
-    def _add_state_history(self, previous_splitters):
+    def _remove_inherited(self, previous_splitters, explicit, fixed):
+        """Drop each term whose state shares its apex (`_apex`) with another term's, adding
+        its fields to that term's: both are read at the same element. A term the
+        splitter names (``explicit``) is dropped only for a term on its own chain; a
+        ``fixed`` upstream is never dropped"""
+        terms = list(previous_splitters)
+        apex = {t: self._apex(t) for t in terms if isinstance(t, str)}
+        order = list(apex)
+        for t in sorted(order, key=lambda t: (-len(apex[t][1]), -order.index(t))):
+            if t[1:] in fixed:
+                continue
+            top, chain = apex[t]
+            same = [
+                u
+                for u in order
+                if u != t
+                and u in terms
+                and apex[u][0] == top
+                and (t[1:] not in explicit or u[1:] in chain)
+            ]
+            if not same:
+                continue
+            keep = min(same, key=lambda u: len(apex[u][1]))
+            nm, src_nm = t[1:], keep[1:]
+            self._other_states[src_nm] = (
+                self.other_states[src_nm][0],
+                self.other_states[src_nm][1] + self.other_states[nm][1],
+            )
+            terms.remove(t)
+        return terms
+
+    def _add_state_history(self, previous_splitters, explicit=()):
         """The outer prev-state terms without those another term's state already holds:
-        a state that only inherits a listed term's state is read at that term's element
-        (`_remove_inherited`), and an ancestor of a listed state whose axes that state
-        keeps is read at the projection of its element (:attr:`projected`)"""
-        terms = self._remove_inherited(previous_splitters)
-        names = [t[1:] for t in terms if isinstance(t, str)]
+        terms sharing an apex are read at one element (`_remove_inherited`), and an
+        upstream whose apex is an ancestor of a listed state that keeps its axes is read
+        at the projection of that state's element (:attr:`projected`); an upstream the
+        splitter names is projected only through its descendants. Key-aligned upstreams
+        and the sources of an inner split are kept"""
         own = set(self.splitter_rpn) if self.splitter else set()
+        fixed = {
+            n
+            for n, (_, fields) in self.other_states.items()
+            if n in self.aligned or any(f"{self.name}.{f}" in own for f in fields)
+        }
+        terms = self._remove_inherited(previous_splitters, explicit, fixed)
+        names = [t[1:] for t in terms if isinstance(t, str) and t[1:] not in fixed]
         for x in names:
-            if x in self.aligned or any(
-                f"{self.name}.{f}" in own for f in self.other_states[x][1]
-            ):
-                continue  # read by key, or the source of an inner split
             x_fields = _axis_fields(self.other_states[x][0])
+            top = self._apex(f"_{x}")[0]
             for y in names:
                 if y == x or y in self.projected:
                     continue
                 y_state = self.other_states[y][0]
-                if x in _ancestors(y_state) and x_fields <= _axis_fields(y_state):
+                held = _ancestors(y_state)
+                if (x in held or (x not in explicit and top in held)) and (
+                    x_fields <= _axis_fields(y_state)
+                ):
                     self.projected.append(x)
                     terms.remove(f"_{x}")
                     break

@@ -1110,3 +1110,96 @@ def test_projected_node_is_never_expanded_per_element(submitter, monkeypatch, gr
         assert "projection" in str(detail)
     else:
         assert mode == "barrier"
+
+
+# -- siblings: inputs tracing back to one split through nodes that only inherit share its
+# index ---------------------------------------------------------------------------------------------
+
+
+@python.define
+def Double2(a: int) -> int:
+    return 2 * a
+
+
+@python.define
+def Mul(a: int, y: int) -> int:
+    return a * y
+
+
+@workflow.define
+def Siblings(xs: list[int], shape: str = "two", ys: list[int] = ()) -> list:
+    r = workflow.add(Count().split(x=xs), name="R")
+    s = workflow.add(Inc(a=r.out), name="S")
+    if shape == "chain":
+        t = workflow.add(Double2(a=workflow.add(Inc(a=r.out), name="I").out), name="T")
+    elif shape == "own":
+        t = workflow.add(Mul(a=r.out).split(["_R", "y"], y=ys), name="T")
+    else:
+        t = workflow.add(Double2(a=r.out), name="T")
+    if shape == "three":
+        u = workflow.add(Dec(a=r.out), name="U")
+        m = workflow.add(Tup(p=s.out, q=t.out, r=u.out), name="M")
+    elif shape == "explicit":
+        m = workflow.add(Tup(p=s.out, q=t.out).split(["_S", "_T"]), name="M")
+    else:
+        m = workflow.add(Tup(p=s.out, q=t.out), name="M")
+    return m.out
+
+
+@workflow.define
+def Independent(xs: list[int], ys: list[int]) -> list:
+    r = workflow.add(Count().split(x=xs), name="R")
+    q = workflow.add(Count().split(x=ys), name="Q")
+    s = workflow.add(Inc(a=r.out), name="S")
+    t = workflow.add(Double2(a=q.out), name="T")
+    m = workflow.add(Tup(p=s.out, q=t.out), name="M")
+    return m.out
+
+
+RECORDS = [3, 12]
+
+
+def _records(n):
+    return [10 * (i + 1) for i in range(n)]
+
+
+@pytest.mark.parametrize("n", RECORDS)
+def test_siblings_share_their_split(submitter, n):
+    xs = _records(n)
+    out = submitter(Siblings(xs=xs)).outputs.out
+    assert out == [[x + 1, 2 * x, 0] for x in xs]
+
+
+@pytest.mark.parametrize("n", RECORDS)
+def test_three_siblings_share_their_split(submitter, n):
+    xs = _records(n)
+    out = submitter(Siblings(xs=xs, shape="three")).outputs.out
+    assert out == [[x + 1, 2 * x, x - 1] for x in xs]
+
+
+@pytest.mark.parametrize("n", RECORDS)
+def test_siblings_through_chains_of_different_length(submitter, n):
+    xs = _records(n)
+    out = submitter(Siblings(xs=xs, shape="chain")).outputs.out
+    assert out == [[x + 1, 2 * (x + 1), 0] for x in xs]
+
+
+@pytest.mark.parametrize("n", RECORDS)
+def test_sibling_with_its_own_split_is_projected(submitter, n):
+    xs, ys = _records(n), [2, 3]
+    out = submitter(Siblings(xs=xs, shape="own", ys=ys)).outputs.out
+    assert out == [[x + 1, x * y, 0] for x in xs for y in ys]
+
+
+@pytest.mark.parametrize("n", RECORDS)
+def test_independent_splits_still_cross(submitter, n):
+    xs, ys = _records(n), [1, 2]
+    out = submitter(Independent(xs=xs, ys=ys)).outputs.out
+    assert out == [[x + 1, 2 * y, 0] for x in xs for y in ys]
+
+
+@pytest.mark.parametrize("n", RECORDS)
+def test_explicit_outer_of_siblings_crosses(submitter, n):
+    xs = _records(n)
+    out = submitter(Siblings(xs=xs, shape="explicit")).outputs.out
+    assert out == [[x + 1, 2 * z, 0] for x in xs for z in xs]
