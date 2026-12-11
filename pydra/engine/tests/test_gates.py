@@ -1274,3 +1274,30 @@ def test_keyed_operand_not_sharing_the_source_split_is_refused_at_construction()
 
     with pytest.raises(PydraStateError, match="pairs its elements with those of 'Q'"):
         Workflow.construct(KeyedIndependent(xs=[2, 3], qs=[7, 8]))
+
+
+@pytest.mark.parametrize(
+    "chosen, mode, zip_advised",
+    [
+        (("B", "BK"), "plain", True),
+        (("G", "PRQ"), "plain", False),
+        (("R", "Q", "G"), "zipsub", False),
+    ],
+    ids=["same-source items", "different axes", "zip group"],
+)
+def test_overlap_refusal_advises_a_zip_only_over_one_sources_items(
+    chosen, mode, zip_advised
+):
+    """The zip pairs two upstreams only when each adds the items of one source; else
+    the advice is the outer splitter or a node holding both"""
+    from pydra.engine.state import PydraStateError
+    from pydra.engine.tests import state_oracle as oracle
+
+    task = oracle.build(chosen, mode, "Advice_" + "_".join(chosen))(r=[3, 13])
+    with pytest.raises(PydraStateError, match="without either holding") as error:
+        Workflow.construct(task)
+    message = str(error.value)
+    assert ("zip them" in message) is zip_advised
+    assert "outer splitter" in message and "node that holds both" in message
+    if zip_advised:
+        assert "('_B', '_BK')" in message

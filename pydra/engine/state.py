@@ -770,6 +770,16 @@ class State:
                     "split over an axis the node does not hold exactly once"
                 )
 
+    def _items_of_one_source(self, x: str, y: str, shared: set) -> bool:
+        """Whether the axes ``x`` and ``y`` add beyond ``shared`` each split the items of
+        one source, so a zip pairs them item by item"""
+        sx, sy = self.other_states[x][0], self.other_states[y][0]
+        extra_x, extra_y = _axis_fields(sx) - shared, _axis_fields(sy) - shared
+        return bool(extra_x and extra_y) and any(
+            extra_x <= _item_axes(x, sx, u) and extra_y <= _item_axes(y, sy, u)
+            for u in _ancestors(sx) & _ancestors(sy)
+        )
+
     def _pairs_alike(self, x: str, y: ty.Any, x_axes: set, y_axes: set) -> bool:
         """Whether every element of ``y`` (a state's name or a group term) has the element
         of ``x`` its keys name: always when ``x`` pairs no fields by position, else when
@@ -867,12 +877,16 @@ class State:
             other = axes[y] if isinstance(y, str) else groups[y]
             if not {x, y} <= explicit and (shared := axes[x] & other):
                 y_term = "_" + y if isinstance(y, str) else y
+                pair = (
+                    f"zip them, {('_' + x, y_term)}, to pair their items, "
+                    if isinstance(y, str) and self._items_of_one_source(x, y, shared)
+                    else ""
+                )
                 raise PydraStateError(
                     f"Node {self.name!r} reads {x!r} and {y!r}, which share the split "
-                    f"{sorted(shared)} without either holding the other's elements: zip "
-                    f"them, {('_' + x, y_term)}, to pair their elements, name both in an "
-                    f"outer splitter, {['_' + x, y_term]}, to cross them, or read one "
-                    "through a node that holds both"
+                    f"{sorted(shared)} without either holding the other's elements: "
+                    f"{pair}name both in an outer splitter, {['_' + x, y_term]}, to "
+                    "cross them, or read both through a node that holds both"
                 )
         return terms
 
