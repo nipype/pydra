@@ -28,6 +28,29 @@ def _ancestors(state: "State") -> set[str]:
     return names
 
 
+def _item_axes(name: str, state: "State", source: str) -> set[str]:
+    """The fields by which ``state`` (named ``name``) or a state upstream of it splits
+    the items of ``source``'s output"""
+    axes, stack, seen = set(), [(name, state)], set()
+    while stack:
+        n, st = stack.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        own = set(st.splitter_rpn) if st.splitter else set()
+        if source in st.other_states:
+            axes |= {
+                f"{n}.{f}" for f in st.other_states[source][1] if f"{n}.{f}" in own
+            }
+        stack.extend((u, ust) for u, (ust, _) in st.other_states.items())
+    return axes
+
+
+def _ties(state: "State") -> bool:
+    """Whether ``state`` pairs split fields by position (a scalar splitter)"""
+    return "." in state.splitter_rpn_final
+
+
 def _axis_fields(state: "State") -> set[str]:
     """The split fields of ``state``'s elements, after its combiner"""
     return {t for t in state.splitter_rpn_final if t not in (".", "*")}
@@ -735,6 +758,35 @@ class State:
             if tops & (_ancestors(st) | {t}):
                 self.aligned.append(t)
                 self._inner_aligned.append(t)
+        for t in self.aligned if inner else ():
+            st = self.other_states[t][0]
+            if not any(
+                _axis_fields(st)
+                <= _axis_fields(self.other_states[u][0]) | _item_axes(t, st, u)
+                for u in inner
+            ):
+                raise PydraStateError(
+                    f"Node {self.name!r} pairs its elements with those of {t!r}, which is "
+                    "split over an axis the node does not hold exactly once"
+                )
+
+    def _pairs_alike(self, x: str, y: ty.Any, x_axes: set, y_axes: set) -> bool:
+        """Whether every element of ``y`` (a state's name or a group term) has the element
+        of ``x`` its keys name: always when ``x`` pairs no fields by position, else when
+        ``y`` pairs them the same way"""
+        rpn = self.other_states[x][0].splitter_rpn_final
+        if "." not in rpn:
+            return True
+        if isinstance(y, str):
+            return rpn == self.other_states[y][0].splitter_rpn_final
+        return (
+            isinstance(y, tuple)
+            and "*" not in rpn
+            and x_axes == y_axes
+            and all(
+                isinstance(m, str) and not _ties(self.other_states[m[1:]][0]) for m in y
+            )
+        )
 
     def _apex(self, term: str) -> tuple[str, list[str]]:
         """The state ``term`` inherits element for element, through states with no
@@ -788,21 +840,39 @@ class State:
         terms = self._remove_inherited(previous_splitters, explicit, fixed)
         names = [t[1:] for t in terms if isinstance(t, str) and t[1:] not in fixed]
         axes = {n: _axis_fields(self.other_states[n][0]) for n in names}
+        # a group term (a scalar or outer group of states) holds the axes of its states
+        groups = {
+            g: set().union(*(_axis_fields(self.other_states[n][0]) for n in members))
+            for g in terms
+            if not isinstance(g, str) and (members := _state_names(g))
+        }
         for x in names:
-            for y in names:
-                if y == x or y in self.projected or {x, y} <= explicit:
-                    continue
-                if axes[x] <= axes[y]:
+            for y in [*names, *groups]:
+                if isinstance(y, str):
+                    if y == x or y in self.projected or {x, y} <= explicit:
+                        continue
+                    held = axes[y]
+                else:
+                    if x in explicit:
+                        continue
+                    held = groups[y]
+                if axes[x] <= held and self._pairs_alike(x, y, axes[x], held):
                     self.projected.append(x)
                     terms.remove(f"_{x}")
                     break
         rest = [n for n in names if n not in self.projected]
-        for x, y in itertools.combinations(rest, 2):
-            if not {x, y} <= explicit and (shared := axes[x] & axes[y]):
+        pairs = list(itertools.combinations(rest, 2))
+        pairs += [(x, g) for x in rest for g in groups if x not in explicit]
+        for x, y in pairs:
+            other = axes[y] if isinstance(y, str) else groups[y]
+            if not {x, y} <= explicit and (shared := axes[x] & other):
+                y_term = "_" + y if isinstance(y, str) else y
                 raise PydraStateError(
                     f"Node {self.name!r} reads {x!r} and {y!r}, which share the split "
-                    f"{sorted(shared)} and each add axes of their own: read one through "
-                    "a node that holds both, or name both in an outer splitter"
+                    f"{sorted(shared)} without either holding the other's elements: zip "
+                    f"them, {('_' + x, y_term)}, to pair their elements, name both in an "
+                    f"outer splitter, {['_' + x, y_term]}, to cross them, or read one "
+                    "through a node that holds both"
                 )
         return terms
 
@@ -1220,8 +1290,17 @@ class State:
             connected_to_inner = []
             # fields of an inner-split source that it does not split, read at its element
             read_at_element = []
-            for ii, el in enumerate(self.prev_state_splitter_rpn_compact):
+            # the prev-state terms evaluated as RPN: each operand is the indices of its
+            # elements and the fields that read it, or None for an inner-split source
+            stack = []
+            for el in self.prev_state_splitter_rpn_compact:
                 if el in ["*", "."]:
+                    right, left = stack.pop(), stack.pop()
+                    if left is None or right is None:
+                        stack.append(left if right is None else right)
+                    else:
+                        values = list(op[el](left[0], right[0]))
+                        stack.append((values, left[1] + right[1]))
                     continue
                 st, inp_l = self.other_states[el[1:]]
                 inp_l = [f"{self.name}.{inp}" for inp in inp_l]
@@ -1232,19 +1311,13 @@ class State:
                     plain = [f for f in inp_l if f not in self.splitter_rpn]
                     if plain:
                         read_at_element.append((st, plain))
-                else:  # previous states that are not connected to inner splitter
+                    stack.append(None)
+                else:
                     st_ind = range(len(st.states_ind_final))
                     # every field read from the state takes the same index
-                    fields_ind = list(op["."](*[st_ind] * len(inp_l)))
-                    if inputs_ind_prev:
-                        # in case the prev-state part has scalar parts (not very well tested)
-                        if self.prev_state_splitter_rpn_compact[ii + 1] == ".":
-                            inputs_ind_prev = op["."](inputs_ind_prev, fields_ind)
-                        else:
-                            inputs_ind_prev = op["*"](inputs_ind_prev, fields_ind)
-                    else:
-                        inputs_ind_prev = fields_ind
-                    keys_inp_prev += inp_l
+                    stack.append((list(op["."](*[st_ind] * len(inp_l))), inp_l))
+            if stack and stack[-1] is not None:
+                inputs_ind_prev, keys_inp_prev = stack[-1]
             keys_inp = keys_inp_prev + keys_inp
 
             if inputs_ind and inputs_ind_prev:

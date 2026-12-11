@@ -1218,3 +1218,59 @@ def test_explicit_outer_of_a_node_and_its_ancestor_crosses(submitter, n):
     xs = _records(n)
     out = submitter(OuterWithAncestor(xs=xs)).outputs.out
     assert out == [[x + 1, z, 0] for x in xs for z in xs]
+
+
+# -- an upstream the splitter does not name, beside a named splitter, is read at the
+# shared record ----------------------------------------------------------------------------------
+
+
+@python.define
+def Small(a: int) -> bool:
+    return a < 25
+
+
+@workflow.define
+def ZipWithUnnamed(xs: list[int], gate: bool = False) -> list:
+    r = workflow.add(Count().split(x=xs), name="records")
+    x = workflow.add(Inc(a=r.out), name="X")
+    y = workflow.add(Double2(a=r.out), name="Y")
+    if gate:
+        g = workflow.add(Small(a=r.out), name="G")
+        h = Tup(p=r.out, q=x.out).split(("_X", "_records"))
+        m = workflow.add(h, name="M", when=g.out)
+    else:
+        h = Tup(p=r.out, q=x.out, r=y.out).split(("_X", "_records"))
+        m = workflow.add(h, name="M")
+    return m.out
+
+
+@pytest.mark.parametrize("n", RECORDS)
+def test_unnamed_sibling_beside_a_named_zip_reads_its_record(submitter, n):
+    xs = _records(n)
+    out = submitter(ZipWithUnnamed(xs=xs)).outputs.out
+    assert out == [[x, x + 1, 2 * x] for x in xs]
+
+
+@pytest.mark.parametrize("n", RECORDS)
+def test_gate_from_a_mapped_node_beside_a_named_zip(submitter, n):
+    xs = _records(n)
+    out = submitter(ZipWithUnnamed(xs=xs, gate=True)).outputs.out
+    assert [o if isinstance(o, list) else o.cause for o in out] == [
+        [x, x + 1, 0] if x < 25 else "not-routed" for x in xs
+    ]
+
+
+@workflow.define
+def KeyedIndependent(xs: list[int], qs: list[int]) -> list:
+    r = workflow.add(Count().split(x=xs), name="R")
+    a = workflow.add(Items(n=r.out), name="A")
+    q = workflow.add(Count().split(x=qs), name="Q")
+    m = workflow.add(Tup(p=q.out).split(("_Q", "q"), q=a.out), name="M")
+    return m.out
+
+
+def test_keyed_operand_not_sharing_the_source_split_is_refused_at_construction():
+    from pydra.engine.state import PydraStateError
+
+    with pytest.raises(PydraStateError, match="pairs its elements with those of 'Q'"):
+        Workflow.construct(KeyedIndependent(xs=[2, 3], qs=[7, 8]))

@@ -1914,10 +1914,17 @@ def PairTied(r: list[int]):
     return z.out
 
 
+def test_pairing_with_an_operand_over_another_axis_is_refused_at_construction():
+    """``("_B2", "x")`` with ``x`` over another source's items: refused by the graph
+    alone, before any upstream runs"""
+    with pytest.raises(PydraStateError, match="pairs its elements with those of 'B2'"):
+        Workflow.construct(PairOtherAxis(r=DATA["rect"]))
+
+
 @pytest.mark.parametrize(
     "wf",
-    [PairStatic, PairOtherList, PairOtherAxis, PairTied],
-    ids=["static", "list", "axis", "tied"],
+    [PairStatic, PairOtherList, PairTied],
+    ids=["static", "list", "tied"],
 )
 def test_unalignable_pairing_is_a_node_error(wf, submitter):
     """Pairing upstream states with a static field, or with a split over an output the

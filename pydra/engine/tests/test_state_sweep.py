@@ -6,6 +6,7 @@ import re
 
 import pytest
 
+from pydra.engine.absent import Absent
 from pydra.engine.runner import Failed, GraphRunner
 from pydra.engine.state import PydraStateError
 from pydra.engine.submitter import Submitter
@@ -22,8 +23,8 @@ ALLOWED_REFUSALS = {
             r"reads partial node '\w+' through a splitter that cannot be expanded"
         )
     ),
-    "two upstreams sharing a split and each adding axes": re.compile(
-        r"reads '\w+' and '\w+', which share the split .* and each add axes of their own"
+    "two upstreams sharing a split, neither holding the other's elements": re.compile(
+        r"reads '\w+' and .+?, which share the split .* without either holding"
     ),
     "an inner split over values of unequal lengths outside a partial node": re.compile(
         r"splits '[\w.]+' over upstream values of unequal lengths"
@@ -44,6 +45,8 @@ SHAPES = [
 def _flatten(value):
     if isinstance(value, str):
         return [value]
+    if isinstance(value, Absent):
+        return ["ABSENT"]
     return [v for item in value for v in _flatten(item)]
 
 
@@ -84,7 +87,9 @@ def test_shape_matches_oracle_or_is_refused(chosen, mode, data, tmp_path):
     rs = oracle.DATA[data]
     task = oracle.build(chosen, mode, "Sweep_" + "_".join(chosen) + "_" + mode)(r=rs)
     got = _run(task, tmp_path / "cache")
+    want = oracle.expected(chosen, mode, rs)
     if isinstance(got, PydraStateError):
         assert any(p.search(str(got)) for p in ALLOWED_REFUSALS.values()), str(got)
     else:
-        assert got == oracle.expected(chosen, mode, rs)
+        assert want != oracle.REFUSE, "a request the oracle refuses ran"
+        assert got == want

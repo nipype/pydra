@@ -290,13 +290,12 @@ class Node(ty.Generic[OutputType]):
                 # variables that are part of inner splitters should be treated as a containers
                 if node.state and f"{node.name}.{val._field}" in node.state.splitter:
                     node.state._inner_container_ndim[f"{node.name}.{val._field}"] = 1
-                # adding task_name: (task.state, [a field from the connection]
+                # the upstream's state and the inputs of this node that read it, named
+                # as the execution graph names them
                 if node.name not in upstream_states:
-                    upstream_states[node.name] = (node.state, [val._field])
+                    upstream_states[node.name] = (node.state, [inpt_name])
                 else:
-                    # if the task already exist in other_state,
-                    # additional field name should be added to the list of fields
-                    upstream_states[node.name][1].append(val._field)
+                    upstream_states[node.name][1].append(inpt_name)
         return upstream_states
 
         # else:

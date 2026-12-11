@@ -44,6 +44,11 @@ def Items(r: int) -> list[int]:
 
 
 @python.define
+def Small(x: int) -> bool:
+    return x < 10
+
+
+@python.define
 def Len(x: list[int]) -> int:
     return len(x)
 
@@ -167,12 +172,38 @@ UPSTREAMS.update(
             lambda n, rs: workflow.add(Len(x=n["AL"].out), name="ALD"),
             _same("AL", len),
         ),
+        "ZRQ": (
+            ("R", "Q"),
+            lambda n, rs: workflow.add(
+                Add(x=n["R"].out, d=n["Q"].out).split(("_R", "_Q")), name="ZRQ"
+            ),
+            lambda el, rs: [
+                ({**c, **c2}, v + w) for (c, v), (c2, w) in zip(el["R"], el["Q"])
+            ],
+        ),
+        "PRQ": (
+            ("R", "Q"),
+            lambda n, rs: workflow.add(Add(x=n["R"].out, d=n["Q"].out), name="PRQ"),
+            lambda el, rs: [
+                ({**c, **c2}, v + w) for c, v in el["R"] for c2, w in el["Q"]
+            ],
+        ),
+        "GT": (
+            ("R",),
+            lambda n, rs: workflow.add(Small(x=n["R"].out), name="GT"),
+            _same("R", lambda v: v < 10),
+        ),
     }
 )
 
+# an outcome the oracle requires to be refused
+REFUSE = "refuse"
+
 # the inner-split modes, by the source whose items the reader splits
 SOURCES = {"inner": "A", "innerkey": "A", "innerL": "AL", "innerLkey": "AL"}
-MODES = ("plain", "outer", "zip", *SOURCES)
+MODES = ("plain", "outer", "zip", "zipsub", "gate", "gatezip", *SOURCES)
+# the modes of three inputs (two-input shapes take every mode)
+MODES_OF_THREE = ("plain", "zipsub", "gate", "gatezip", "inner")
 
 
 def _closure(names):
@@ -212,23 +243,62 @@ def _join(base, inputs):
     return rows
 
 
-def expected(chosen: tuple, mode: str, rs: list) -> list[str] | None:
-    """The reader's values, as ``Collect`` formats them, sorted; None if the shape is not
-    a valid request (a zip of inputs of different lengths)"""
+def _zip(inputs):
+    """Position pairs of equal-length inputs, their coordinates merged; None if the
+    lengths differ"""
+    if len({len(e) for e in inputs}) != 1:
+        return None
+    rows = []
+    for combo in zip(*inputs):
+        coords = {}
+        for c, _ in combo:
+            coords.update(c)
+        rows.append((coords, tuple(v for _, v in combo)))
+    return rows
+
+
+def expected(chosen: tuple, mode: str, rs: list) -> list[str] | str | None:
+    """The reader's values, as ``Collect`` formats them (a gated-off element as
+    ``ABSENT``), sorted; `REFUSE` if the request has no meaning to give (a key whose
+    operand does not share the inner-split source's split); None if the shape is not a
+    valid request (a zip of inputs of different lengths)"""
     source = SOURCES.get(mode)
-    el = elements(list(chosen) + ([source] if source else []), rs)
+    gate = mode.startswith("gate")
+    el = elements(
+        list(chosen) + ([source] if source else []) + (["GT"] if gate else []), rs
+    )
     inputs = [el[n] for n in chosen]
-    if mode == "plain":
-        rows = [(vals, None) for _, vals in _join([({}, ())], inputs)]
+    if mode in ("zipsub", "gatezip"):
+        named = 2 if mode == "zipsub" else len(chosen)
+        zipped = _zip(inputs[:named])
+        if zipped is None:
+            return None
+        rows = _join(zipped, inputs[named:])
+    elif mode in ("plain", "gate"):
+        rows = _join([({}, ())], inputs)
+    if mode in ("zipsub", "gatezip", "plain", "gate"):
+        if gate:
+            rows = [
+                (vals if on else None, None)
+                for c, vals in rows
+                for c2, on in el["GT"]
+                if all(c[k] == c2[k] for k in c.keys() & c2.keys())
+            ]
+        else:
+            rows = [(vals, None) for _, vals in rows]
     elif mode == "outer":
         rows = [
             (tuple(v for _, v in combo), None) for combo in itertools.product(*inputs)
         ]
     elif mode == "zip":
-        if len({len(e) for e in inputs}) != 1:
+        zipped = _zip(inputs)
+        if zipped is None:
             return None
-        rows = [(tuple(v for _, v in combo), None) for combo in zip(*inputs)]
-    else:
+        rows = [(vals, None) for _, vals in zipped]
+    elif mode in SOURCES:
+        held = set(el[source][0][0]) | {f"{source}[]"}
+        if mode.endswith("key") and not set(el[chosen[0]][0][0]) <= held:
+            return REFUSE
         base = [
             ({**c, f"{source}[]": k}, (), it)
             for c, v in el[source]
@@ -241,6 +311,9 @@ def expected(chosen: tuple, mode: str, rs: list) -> list[str] | None:
         rows = joined
     out = []
     for vals, x in rows:
+        if vals is None:
+            out.append("ABSENT")
+            continue
         padded = list(vals) + [None] * (3 - len(vals))
         out.append(f"{padded[0]}|{padded[1]}|{padded[2]}|{x}")
     return sorted(out)
@@ -250,7 +323,13 @@ def valid(chosen: tuple, mode: str) -> bool:
     """Whether a shape is a request the sweep makes"""
     if len(set(chosen)) != len(chosen):
         return False
-    if mode in ("outer", "zip") and len(chosen) < 2:
+    if mode in ("outer", "zip", "gatezip") and len(chosen) < 2:
+        return False
+    if mode == "zipsub" and len(chosen) != 3:
+        return False
+    if mode.startswith("gate") and "GT" in chosen:
+        return False
+    if len(chosen) == 3 and mode not in MODES_OF_THREE:
         return False
     return True
 
@@ -261,19 +340,23 @@ def build(chosen: tuple, mode: str, name: str):
     def construct(r: list[int]) -> ty.Any:
         nodes = {}
         source = SOURCES.get(mode)
-        for n in _closure(list(chosen) + ([source] if source else [])):
+        gate = mode.startswith("gate")
+        extra = ([source] if source else []) + (["GT"] if gate else [])
+        for n in _closure(list(chosen) + extra):
             nodes[n] = UPSTREAMS[n][1](nodes, r)
         kwargs = dict(zip("abc", (nodes[n].out for n in chosen)))
         reader = Collect(**kwargs)
         if mode == "outer":
             reader = reader.split([f"_{n}" for n in chosen])
-        elif mode == "zip":
+        elif mode in ("zip", "gatezip"):
             reader = reader.split(tuple(f"_{n}" for n in chosen))
+        elif mode == "zipsub":
+            reader = reader.split(tuple(f"_{n}" for n in chosen[:2]))
         elif mode.endswith("key"):
             reader = reader.split((f"_{chosen[0]}", "x"), x=nodes[source].out)
         elif source:
             reader = reader.split("x", x=nodes[source].out)
-        m = workflow.add(reader, name="M")
+        m = workflow.add(reader, name="M", when=nodes["GT"].out if gate else None)
         return m.out
 
     return workflow.define(construct, name=name, outputs=["out"])
