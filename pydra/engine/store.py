@@ -10,7 +10,7 @@ import sys
 import typing as ty
 import warnings
 from pathlib import Path
-from pydra.engine.context import RECORD, RECORDED_FIELDS
+from pydra.engine.context import RECORD, slotted
 from pydra.engine.lease import DirectoryLease, Lease, LeaseLost, LeaseSettings
 from pydra.utils.storage import CLOCK_PREFIX, PROBE_PREFIX
 from pydra.engine.result import Result, load_result, record_error, save
@@ -230,27 +230,36 @@ def _minor(version: str) -> list[str]:
 
 
 class ExactReuse:
-    """Reuses only results recorded in an equal context, every part of which is known.
-    A result recorded in an equal context shares the current one's slot, so it is
-    found without consulting the policy."""
+    """Reuses only results recorded in a context equal in what names its slot
+    (`~pydra.engine.context.slotted`), every part of which is known. Such a result
+    shares the current one's slot, so it is found without consulting the policy."""
 
     def accept(self, stored: Context, current: Context, task: "Task | None") -> bool:
-        return _known(stored) and dict(stored) == dict(current)
+        return _known(stored) and slotted(stored) == slotted(current)
 
 
 class ConsistentReuse:
     """Reuses results recorded under the same Python major.minor and implementation,
-    the same platform and environment, and the same versions of the distributions the
-    task reaches (``packages``), all of them known. The full Python version and the
-    other installed distributions (``installed``) may differ."""
+    the same platform and environment, the same versions of the distributions the
+    task reaches (``packages``), all of them known, and the same ``tools`` (executable,
+    found, digest). The full
+    Python version and the other installed distributions (``installed``) may differ."""
 
-    EQUAL = ("record", "implementation", "platform", "environment", "packages")
+    EQUAL = (
+        "record",
+        "implementation",
+        "platform",
+        "environment",
+        "packages",
+        "tools",
+    )
 
     def accept(self, stored: Context, current: Context, task: "Task | None") -> bool:
+        stored_slot, current_slot = slotted(stored), slotted(current)
         return (
             _known(stored)
             and _known(current)
-            and all(stored[k] == current[k] for k in self.EQUAL)
+            and all(stored_slot.get(k) == current_slot.get(k) for k in self.EQUAL)
             and _minor(stored["python"]) == _minor(current["python"])
         )
 
@@ -365,8 +374,9 @@ def lease_still_held(lease: Lease) -> bool:
 
 def context_key(context: Context) -> str:
     """The name of the slot holding results recorded in ``context``."""
-    slotted = {k: v for k, v in context.items() if k not in RECORDED_FIELDS}
-    return hashlib.sha256(json.dumps(slotted, sort_keys=True).encode()).hexdigest()[:16]
+    return hashlib.sha256(
+        json.dumps(slotted(context), sort_keys=True).encode()
+    ).hexdigest()[:16]
 
 
 @ty.runtime_checkable

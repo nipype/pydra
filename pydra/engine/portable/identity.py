@@ -8,7 +8,7 @@ import typing as ty
 
 import attrs
 
-from pydra.engine.context import RECORDED_FIELDS, job_context
+from pydra.engine.context import RECORDED_FIELDS, job_context, slotted
 from pydra.utils.digest import jcs
 from pydra.utils.identity import IDENTITY_SCHEME, record_checksum
 
@@ -115,8 +115,7 @@ class PydraIdentityV1:
         )
 
     def fingerprint(self, context: Context) -> str:
-        slotted = {k: v for k, v in context.items() if k not in self.recorded_only}
-        return hashlib.sha256(jcs(slotted)).hexdigest()
+        return hashlib.sha256(jcs(slotted(context, self.recorded_only))).hexdigest()
 
 
 @attrs.frozen
