@@ -561,6 +561,33 @@ def test_generation_allocation_race(tmp_path, monkeypatch):
     assert len(attempts) == 40 == len(set(attempts))
 
 
+def test_a_put_interrupted_before_its_slot_is_claimable_after_a_regrouped_put(
+    tmp_path, monkeypatch
+):
+    """A put that failed after its generations but before its slot leaves a ticket that
+    holds its jobs; a later put that groups them differently is told to follow that
+    ticket, and that ticket is given its slot, so a worker claims it."""
+    pool = _pool(tmp_path)
+    alone = _ticket("a", jobs=1)
+    together = Ticket(queue="cpu", node="wf/node", jobs=(*alone.jobs, _job("b")))
+    ensure = PoolRoot._ensure_slot
+    failures = [OSError(errno.ENOSPC, "full")]
+
+    def full_once(self, *args):
+        if failures:
+            raise failures.pop()
+        return ensure(self, *args)
+
+    monkeypatch.setattr(PoolRoot, "_ensure_slot", full_once)
+    with pytest.raises(OSError):
+        pool.put("cpu", alone)
+    with pytest.raises(JobHeld) as held:
+        pool.put("cpu", together)
+    claim = pool.claim("cpu")
+    assert claim is not None and claim.digest == held.value.ticket
+    _finish(claim)
+
+
 def test_move_never_unheld(tmp_path, monkeypatch):
     """A move killed after each of its five steps: a coordinator reading the index always finds a
     ticket holding each job, and puts nothing twice. A move killed between its generations and its

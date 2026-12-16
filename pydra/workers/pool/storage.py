@@ -808,21 +808,22 @@ class PoolRoot:
         if ticket.queue != queue:
             raise ValueError(f"a ticket of queue {ticket.queue!r} is put on {queue!r}")
         q = self.queue(queue)
-        held: dict[JobKey, str] = {}
+        held: dict[JobKey, tuple[str, dict]] = {}
         jobs = []
         for job in ticket.jobs:
             newest = self.newest(*job.key)
             holder = self._holder(newest, job.key)
             if holder is not None:
-                held[job.key] = holder
+                held[job.key] = holder, newest[1]
                 jobs.append(attrs.evolve(job, attempt=newest[1]["attempt"]))
             else:
                 g = newest[0] + 1 if newest else 0
                 jobs.append(attrs.evolve(job, attempt=f"{self.pool_id}.{g}"))
         candidate = attrs.evolve(ticket, jobs=jobs)
         digest = candidate.digest
-        for job, holder in held.items():
+        for job, (holder, record) in held.items():
             if holder != digest:
+                self._repair(record)  # an interrupted put may have left it no slot
                 raise JobHeld(job, holder)
         _create(q.tickets, f"{digest}.json", candidate.canonical())
         for job in candidate.jobs:
@@ -1510,7 +1511,8 @@ class PoolRoot:
         return claim
 
     def _repair(self, record: dict) -> None:
-        """Give the ticket a generation names its slot, if a move died before writing it."""
+        """Give the ticket a generation names its slot, if a put or a move died before
+        writing it."""
         q = self._by_label(record.get("queue", ""))
         digest = record.get("ticket", "")
         if q is None or not FINGERPRINT.fullmatch(digest):
