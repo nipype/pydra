@@ -72,7 +72,8 @@ the spec already says everything that decides the result, annotate the field
 ``Annotated[T, ProvidedBy(name, keyed=False)]`` (or declare it ``python.arg(provided=name,
 provider_keyed=False)``): the record still says that the field is provided, so the task never
 shares a result with its unprovided version, but not by whom, and the provider still loads and
-keeps the state.
+keeps the state. Such a record shows its provided fields in the clear, for example
+``"provided": {"model": ""}``; a task whose providers are all keyed records them by digest.
 
 
 Describe the workers
