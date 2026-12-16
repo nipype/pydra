@@ -1047,7 +1047,8 @@ def test_outcomes_wait_for_the_expected_count(tmp_path, monkeypatch):
 
 def test_claim_stats_flat_on_a_large_live_segment(tmp_path, monkeypatch):
     """A claim on a segment of many taken, resolved slots stats no listed name: a cold claim costs
-    the same stats at 30 and 300 slots; and a queue whose residency is held is not walked.
+    the same stats at 30 and 300 slots; and the tickets of a held residency are passed over without
+    an attempt to take their claims (a queue may carry several residencies, so it is walked).
     """
 
     def stats(root: Path, tickets: int) -> int:
@@ -1080,14 +1081,14 @@ def test_claim_stats_flat_on_a_large_live_segment(tmp_path, monkeypatch):
     ticket = _ticket("h", residency=({"kind": "provider", "name": "m"},))
     for i in range(5):
         pool.put("cpu", _ticket(f"h{i}", residency=ticket.residency))
-    assert pool.claim("cpu") is not None  # learns the queue's residency
+    assert pool.claim("cpu") is not None
     pool.hold("cpu", 1, ticket.residency_label)
-    walked = []
-    real_target = PoolRoot._target
+    taken = []
+    real_take = PoolRoot._take
     monkeypatch.setattr(
-        PoolRoot, "_target", lambda self, *a: walked.append(a) or real_target(self, *a)
+        PoolRoot, "_take", lambda self, *a: taken.append(a) or real_take(self, *a)
     )
-    assert pool.claim("cpu", epoch=1) is None and walked == []
+    assert pool.claim("cpu", epoch=1) is None and taken == []
 
 
 def test_half_done_move_repaired_after_collect(tmp_path, monkeypatch):
@@ -1242,3 +1243,19 @@ def test_a_ticket_is_published_after_its_jobs_generations(tmp_path, monkeypatch)
     monkeypatch.setattr(storage, "_create", published)
     pool.put("cpu", _ticket("a", jobs=2))
     assert seen == [True, True]
+
+
+def test_release_holds_restarts_the_fault_count(tmp_path):
+    """A lifted hold starts its residency's count of infrastructure faults again, so the next
+    fault does not hold it at once"""
+    pool = _pool(tmp_path)
+    epoch = pool.take_epoch()
+    label = "a" * 64
+    for n in range(3):
+        assert pool.infrastructure_fault("cpu", epoch, label, {}) == n + 1
+    pool.hold("cpu", epoch, label)
+    other = "b" * 64
+    pool.infrastructure_fault("cpu", epoch, other, {})
+    assert pool.release_holds("cpu", label) == 1
+    assert pool.infrastructure_fault("cpu", epoch, label, {}) == 1
+    assert pool.infrastructure_fault("cpu", epoch, other, {}) == 2
