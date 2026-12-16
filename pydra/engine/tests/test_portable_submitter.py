@@ -6,10 +6,12 @@ process (through `_committed.json`, then the job's own address)."""
 import asyncio
 import functools
 import os
+import re
 import stat
 import sys
 import threading
 import typing as ty
+import warnings
 from pathlib import Path
 
 import cloudpickle
@@ -208,7 +210,63 @@ def test_a_group_writable_cache_root_names_the_way_on(tmp_path):
     with pytest.raises(StoreUnavailable) as info:
         Submitter(worker="debug", cache_root=root)
     message = str(info.value)
-    assert f"chmod 700 {root.resolve()}" in message and 'trust="trusted"' in message
+    assert str(root.resolve()) in message and "0o775" in message
+    assert f"chmod 700 {root.resolve()}" in message and 'trust="shared"' in message
+
+
+def _pickle_cache(root: Path) -> Path:
+    with Submitter(worker="debug", cache_root=root, store="pickle") as sub:
+        sub(Add1(x=1))
+    return root
+
+
+def test_an_existing_pickle_cache_root_keeps_its_store_with_a_warning(tmp_path):
+    root = _pickle_cache(tmp_path / "old")
+    with pytest.warns(FutureWarning, match="PickleStore cache"):
+        sub = Submitter(worker="debug", cache_root=root)
+    with sub:
+        from pydra.engine.store import PickleStore
+
+        assert isinstance(sub.store, PickleStore)
+        assert sub(Add1(x=1)).outputs.out == 2
+
+
+def test_a_pickle_cache_in_readonly_caches_keeps_the_pickle_store(tmp_path):
+    old = _pickle_cache(tmp_path / "old")
+    with pytest.warns(FutureWarning, match=re.escape(str(old.resolve()))):
+        sub = Submitter(
+            worker="debug", cache_root=tmp_path / "new", readonly_caches=[old]
+        )
+    with sub:
+        from pydra.engine.store import PickleStore
+
+        assert isinstance(sub.store, PickleStore)
+
+
+def test_a_named_store_never_falls_back(tmp_path):
+    from pydra.engine.portable.layout import LegacyLayout
+
+    root = _pickle_cache(tmp_path / "old")
+    with pytest.raises(LegacyLayout):
+        Submitter(worker="debug", cache_root=root, store="portable")
+
+
+def test_the_old_default_cache_is_named_when_the_new_default_is_used(
+    tmp_path, monkeypatch
+):
+    old = tmp_path / "run-cache"
+    monkeypatch.setattr("pydra.engine.submitter.default_run_cache_root", lambda: old)
+    monkeypatch.setattr(
+        "pydra.engine.submitter.default_store_root", lambda: tmp_path / "store"
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        Submitter(worker="debug").close()  # no old cache: no warning
+    _pickle_cache(old)
+    with pytest.warns(FutureWarning, match=re.escape(str(old))):
+        sub = Submitter(worker="debug")
+    with sub:
+        assert isinstance(sub.store, PortableStore)
 
 
 def test_top_level_calls_leave_no_work_directories(tmp_path):

@@ -170,7 +170,9 @@ class Submitter:
         once it is older than ``stale_after`` (see
         :class:`~pydra.engine.lease.LeaseSettings`), whichever host left it
     store : "portable", "pickle" or ResultStore, optional
-        Where jobs run and their results are kept: ``"portable"`` (the default) a
+        Where jobs run and their results are kept: ``"portable"`` (the default, except
+        that an existing PickleStore ``cache_root`` or read-only cache keeps
+        ``"pickle"`` with a `FutureWarning`) a
         :class:`~pydra.engine.portable.store.PortableStore` over ``cache_root``, opened
         ``private`` with ``pickle=True``, reading ``readonly_caches``; ``"pickle"`` a
         :class:`~pydra.engine.store.PickleStore` over ``cache_root`` and
@@ -259,7 +261,7 @@ class Submitter:
         max_concurrent: int | float = float("inf"),
         propagate_rerun: bool = True,
         clean_stale_locks: bool | None = None,
-        store: "ResultStore | str | None" = "portable",
+        store: "ResultStore | str | None" = None,
         reuse: str | ReusePolicy | None = None,
         on_error: OnError | None = None,
         telemetry: bool = True,
@@ -294,7 +296,7 @@ class Submitter:
             messenger_args=messenger_args,
         )
         if store is None:
-            store = "portable"
+            store = _default_store(cache_root, readonly_caches)
         if isinstance(store, str) and store not in self.STORE_NAMES:
             raise ValueError(
                 f"'store' must be one of {self.STORE_NAMES} or a store object, "
@@ -845,6 +847,41 @@ class Submitter:
             self._cache_root = Path(self._cache_root).resolve()
 
 
+def _default_store(
+    cache_root: "os.PathLike | None", readonly_caches: "list | None"
+) -> str:
+    """The store of a `Submitter` given no ``store``: ``"pickle"`` over an existing
+    PickleStore cache, with a `FutureWarning`, otherwise ``"portable"``."""
+    from pydra.engine.portable.layout import is_pickle_cache
+    from pydra.engine.portable.trust import Root
+    from pydra.utils.general import ensure_list
+
+    roots = [] if cache_root is None else [Path(cache_root)]
+    roots += [
+        Path(ro) for ro in ensure_list(readonly_caches) if not isinstance(ro, Root)
+    ]
+    legacy = [str(root.resolve()) for root in roots if is_pickle_cache(root)]
+    if legacy:
+        warnings.warn(
+            f"{', '.join(legacy)} is a PickleStore cache, so this Submitter keeps "
+            'store="pickle"; the default will become store="portable", which refuses it. '
+            'Pass store="pickle" to keep this store, or migrate the cache',
+            FutureWarning,
+            stacklevel=3,
+        )
+        return "pickle"
+    old = default_run_cache_root()
+    if cache_root is None and is_pickle_cache(old):
+        warnings.warn(
+            f"the default cache is now {default_store_root()}; results in the old default "
+            f'{old} are not reused. Pass cache_root={str(old)!r} and store="pickle" to '
+            "keep using them",
+            FutureWarning,
+            stacklevel=3,
+        )
+    return "portable"
+
+
 def _make_private_dir(path: Path) -> None:
     """Make ``path``, a portable root the submitter opens ``private``, ``0o700`` whatever the
     umask (under ``umask 002`` a directory is otherwise group-writable, which ``private``
@@ -874,9 +911,9 @@ def _check_private(root: Path) -> None:
         errno.EACCES,
         f"the cache_root {str(root)!r} is not private (owner uid {st.st_uid}, mode "
         f"{stat.S_IMODE(st.st_mode):#o}), so it may not hold pickles: if it is yours, run "
-        f"`chmod 700 {root}`; if everyone who can write it is trusted, pass "
-        f'store=PortableStore({str(root)!r}, trust="trusted"); or give a cache_root that '
-        "does not exist yet, which the submitter makes 0o700",
+        f"`chmod 700 {root}`; for a cache shared by a group, pass "
+        f'store=PortableStore({str(root)!r}, trust="shared", work_dir=<a private '
+        "directory>)",
     )
 
 
