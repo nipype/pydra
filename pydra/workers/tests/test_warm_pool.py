@@ -444,6 +444,39 @@ class Recording:
 # -- tickets and placement -----------------------------------------------------------------------
 
 
+def test_local_substrate_sets_class_env_over_inherited(tmp_path, monkeypatch):
+    """A local worker's environment is this process's with the class's ``env`` over it, and
+    ``CUDA_VISIBLE_DEVICES`` from its devices."""
+    from pydra.workers.pool import substrate as substrate_module
+    from pydra.workers.pool.substrate import Attachment, LocalSubstrate
+
+    started = []
+
+    class Spy:
+        pid = 1
+
+        def __init__(self, argv, env, **kwargs):
+            started.append(env)
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(substrate_module.subprocess, "Popen", Spy)
+    monkeypatch.setenv("KEPT", "inherited")
+    monkeypatch.setenv("SHADOWED", "inherited")
+    root = tmp_path / "pool"
+    (root / "private").mkdir(parents=True)
+    sub = LocalSubstrate(devices=[3])
+    sub.attach(Attachment(root, root / "s.json", pool_settings=_settings()))
+    env = {"SHADOWED": "class", "ADDED": "class"}
+    sub.start(_class(env=env), 1)
+    sub.start(_class("gpu", device="cuda", env=env), 1)
+    for got in started:
+        assert got["KEPT"] == "inherited"
+        assert got["SHADOWED"] == got["ADDED"] == "class"
+    assert started[1]["CUDA_VISIBLE_DEVICES"] == "3"
+
+
 def test_round_of_100_becomes_tickets_of_quantum(tmp_path, tasks, pools):
     """A 100-element round of one node becomes two tickets of 50 jobs on one queue, cut in node order,
     each a JSON document naming every job's payload (never a pickle)."""
