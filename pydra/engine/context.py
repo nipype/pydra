@@ -467,6 +467,21 @@ tree, ``MODULEPATH`` and dependency modules. Recorded like `REPOSITORY_FIELD`.""
 RECORDED_FIELDS = frozenset({REPOSITORY_FIELD, FACTS_FIELD})
 """The context fields that are recorded only: not compared, not part of a slot's name"""
 
+TOOL_KEYS = ("executable", "found", "sha256")
+"""What a recorded tool is; its ``path`` and ``owner`` are recorded only"""
+
+
+def slotted(
+    context: ty.Mapping[str, ty.Any],
+    recorded_only: ty.AbstractSet[str] = RECORDED_FIELDS,
+) -> dict[str, ty.Any]:
+    """The part of `context` that names its slot and is compared: the fields not in
+    `recorded_only`, each tool by its `TOOL_KEYS`"""
+    kept = {k: v for k, v in context.items() if k not in recorded_only}
+    if kept.get("tools"):
+        kept["tools"] = [{k: tool.get(k) for k in TOOL_KEYS} for tool in kept["tools"]]
+    return kept
+
 
 OWNER_TIMEOUT = 2.0
 """Seconds each package-manager query for a tool's owner may take: a local database
@@ -635,7 +650,8 @@ def job_context(
       the `code_digest` of each by ``module.qualname==version``, which the version
       stands for (see `pydra.engine.store.check_declared_code`);
     * ``tools``: where the submitting host resolves the tools a native shell task runs,
-      with the file's digest and owning package (`job_tools`); recorded, not keyed;
+      with the file's digest and owning package (`job_tools`); not keyed, and only its
+      `TOOL_KEYS` name the slot and are compared (`slotted`);
     * ``unknown``: present when any of ``packages`` is unknown, or the job's tool version
       is unresolved (`pydra.engine.job.Job.context`), set to a value unique to this
       process, so the result is reused by no other process.

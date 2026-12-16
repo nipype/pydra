@@ -258,3 +258,27 @@ def _native():
     from pydra.environments.native import Native
 
     return Native()
+
+
+@pytest.mark.parametrize(
+    "other,same",
+    [
+        (_tool(owner=None), True),
+        (_tool(path="/bin/echo"), True),
+        (_tool(sha256="b" * 64), False),
+        (_tool(found=False), False),
+    ],
+)
+def test_a_tools_path_and_owner_do_not_move_its_slot(other, same):
+    """The slot and exact reuse follow what a tool is, never where it was found or who
+    owns it, so a timed-out owner lookup does not split slots"""
+    from pydra.engine.portable.identity import PydraIdentityV2
+    from pydra.engine.store import ExactReuse, context_key
+
+    stored = job_context(shell.define("echo <x:str>")(x="1"), _native())
+    stored = {**stored, "tools": [_tool()]}
+    current = {**stored, "tools": [other]}
+    identity = PydraIdentityV2()
+    assert (identity.fingerprint(stored) == identity.fingerprint(current)) is same
+    assert (context_key(stored) == context_key(current)) is same
+    assert ExactReuse().accept(stored, current, None) is same

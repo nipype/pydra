@@ -10,7 +10,7 @@ import sys
 import typing as ty
 import warnings
 from pathlib import Path
-from pydra.engine.context import RECORD, RECORDED_FIELDS
+from pydra.engine.context import RECORD, slotted
 from pydra.engine.lease import DirectoryLease, Lease, LeaseLost, LeaseSettings
 from pydra.utils.storage import CLOCK_PREFIX, PROBE_PREFIX
 from pydra.engine.result import Result, load_result, record_error, save
@@ -230,12 +230,12 @@ def _minor(version: str) -> list[str]:
 
 
 class ExactReuse:
-    """Reuses only results recorded in an equal context, every part of which is known.
-    A result recorded in an equal context shares the current one's slot, so it is
-    found without consulting the policy."""
+    """Reuses only results recorded in a context equal in what names its slot
+    (`~pydra.engine.context.slotted`), every part of which is known. Such a result
+    shares the current one's slot, so it is found without consulting the policy."""
 
     def accept(self, stored: Context, current: Context, task: "Task | None") -> bool:
-        return _known(stored) and dict(stored) == dict(current)
+        return _known(stored) and slotted(stored) == slotted(current)
 
 
 class ConsistentReuse:
@@ -251,25 +251,17 @@ class ConsistentReuse:
         "platform",
         "environment",
         "packages",
+        "tools",
     )
-    # what a recorded tool is; its ``path`` and ``owner`` are recorded only
-    TOOL_KEYS = ("executable", "found", "sha256")
 
     def accept(self, stored: Context, current: Context, task: "Task | None") -> bool:
+        stored_slot, current_slot = slotted(stored), slotted(current)
         return (
             _known(stored)
             and _known(current)
-            and all(stored[k] == current[k] for k in self.EQUAL)
-            and self._tools(stored) == self._tools(current)
+            and all(stored_slot.get(k) == current_slot.get(k) for k in self.EQUAL)
             and _minor(stored["python"]) == _minor(current["python"])
         )
-
-    @classmethod
-    def _tools(cls, context: Context) -> list[tuple]:
-        return [
-            tuple(tool.get(k) for k in cls.TOOL_KEYS)
-            for tool in context.get("tools") or ()
-        ]
 
 
 class AnyReuse:
@@ -382,8 +374,9 @@ def lease_still_held(lease: Lease) -> bool:
 
 def context_key(context: Context) -> str:
     """The name of the slot holding results recorded in ``context``."""
-    slotted = {k: v for k, v in context.items() if k not in RECORDED_FIELDS}
-    return hashlib.sha256(json.dumps(slotted, sort_keys=True).encode()).hexdigest()[:16]
+    return hashlib.sha256(
+        json.dumps(slotted(context), sort_keys=True).encode()
+    ).hexdigest()[:16]
 
 
 @ty.runtime_checkable
