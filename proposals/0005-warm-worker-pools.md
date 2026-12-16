@@ -1702,6 +1702,53 @@ as the executor does: `code@1`, the callable's name and version under a declared
 otherwise (RFC 0004, amendment of 2026-12-09). The checksum of every task that declares `batched=`
 moves once; no other key moves, and no pool fact enters a key.
 
+## Amendment (2026-12-16): unkeyed providers, the resident budget, the directory lease and review fixes (sections 3.1, 4.2, 4.3, 5.1, 5.3, 6, 9)
+
+**Unkeyed providers (§3.1).** `ProvidedBy(name, keyed=False)`, or
+`arg(provided=name, provider_keyed=False)`, keys that a field is provided but not by whom. Its
+record entry is `""` (RFC 0004 §3.1), so renaming the provider does not re-key, and the task still
+never shares a result with its unprovided version. The spec stays keyed. Use it when the spec names
+everything that decides the result. An empty provider name is refused.
+
+**Where the resident budget comes from (§3.1, §4.3).** `set_process_budget(Footprint | None)` bounds
+the process's `ResidentSet`. A pool worker sets it at start from its class's grant less what it
+held before any state: `mem` less the host baseline, and `gpu_mem / workers_per_device` less the
+device baseline. `Submitter(resident_budget=)` bounds the submitter's own set. It is refused with a
+worker that does not run jobs in the submitter's process (cf, Slurm, SGE), whose sets are their
+processes'.
+
+**Charging what a load measured (§3.1).** `ResidentSet.get` calls the provider's `measure` once,
+right after the load, and charges its figures, falling back to the declared footprint for any it
+leaves out. A measure that raises or returns something other than a `Footprint` closes the loaded
+state and raises `MeasureFailed`. Entries are evicted only on a miss, before and after a load,
+never while in use, and `release` no longer evicts.
+
+**The directory form of a lease (§5.3).** `DirectoryLease.under(directory, name, settings)` takes a
+named lease under an open, descriptor-backed directory (POSIX). Its on-disk form and protocol are a
+path lease's, so the two exclude each other while the directory keeps its path. Each take works
+through a handle of its own, no operation follows a symlink, and it keeps working after the
+directory is renamed. A path lease at the old path then no longer excludes it. It is beaten by its
+own thread. The pool's coordinator, worker and claim leases stay path leases. For both forms,
+anything that is not a directory where a token directory should be is cleared without being
+followed, and `mode` sets the lease directories' mode.
+
+**Review fixes.**
+- *A deadline cleared after it fired (§5.3).* `BeaterClient.deadline(token_dir, None)` returns
+  whether the directory had already expired. A worker whose call ended just before its deadline
+  then treats the call as expired, acknowledges it so the beater does not kill it, and recycles.
+  The beater's `expired` outcome stands.
+- *A put that failed before its slot (§5.1).* A ticket whose put wrote its generations but not its
+  slot holds its jobs while no worker can claim it. A later put that is told to follow it repairs
+  its slot first.
+- *Lifting a hold (§6).* `release_holds` also removes the lifted residencies' infrastructure-fault
+  records, so their count starts again, and a live coordinator drops a hold whose mark was lifted
+  at its next poll.
+- *Calibration (§3.3, §9).* A memory fit is kept until its residency's sample files change, and
+  uses the newest `max_samples` warm samples (default 500). The sampled cold re-check runs in the
+  coordinator's process on its host's CPU, so a pool whose classes are not all cpu refuses
+  `recheck_fraction > 0`. Running the re-check on a fresh worker of the job's class is future work.
+- *Field names (§3.1, §4.4).* An input named `Provided` or `Batched` is keyed (RFC 0004).
+
 ## 13. Changes in revisions
 
 The decisions taken while implementing revision 4 are folded into the sections they
