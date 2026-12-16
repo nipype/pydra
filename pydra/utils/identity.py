@@ -207,8 +207,8 @@ def _executor_is_code(task: "Task") -> bool:
 def library_values(task: "Task") -> list[str]:
     """The distributions that own the library types of the input values of ``task``, as
     sorted ``dist:{dist}=={identity}`` strings (RFC 0004 section 4.1). A type of the standard
-    library or the engine, of user code, or of no single distribution (the context records it
-    as unknown) is left out."""
+    library or the engine, of user code, of no single distribution (the context records it
+    as unknown), or with an unversioned registered digest is left out."""
     from pydra.engine.context import _value_modules
 
     modules: set[str] = set()
