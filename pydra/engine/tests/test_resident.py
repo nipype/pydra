@@ -365,3 +365,16 @@ def test_failing_close_on_release_does_not_fail_release():
     rs.get(_key("y"), lambda: "y", **kw)  # over budget while both are busy
     rs.release(_key("x"))  # x is evicted and its close raises: logged, not raised
     assert rs.keys() == [_key("y")]
+
+
+@python.define
+def ProvidedNamed(Provided: int, model: Provided[dict, "toy"]) -> int:
+    return Provided
+
+
+def test_an_input_named_like_the_provided_digest_is_keyed():
+    from pydra.utils.identity import task_record
+
+    one, two = ProvidedNamed(Provided=1, model={}), ProvidedNamed(Provided=2, model={})
+    assert one._checksum != two._checksum
+    assert "Provided" in task_record(one)["inputs"]

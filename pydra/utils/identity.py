@@ -68,8 +68,9 @@ TEMPLATE_PREFIX = "template:"
 # section 4.3); a record holding it at any depth is never served whole
 DEFERRED = "deferred"
 
-# The digest of the providers of a task's provided fields, under a name no field has
-PROVIDED_KEY = "Provided"
+# The digest of the providers of a task's provided fields, under a name no field can
+# have (it is not an identifier)
+PROVIDED_KEY = "task:provided"
 
 # The attributes of a field that shape the command line, besides its type (RFC 0004
 # section 5.1). Documentation (``help``) is left out, and so is everything that does not
