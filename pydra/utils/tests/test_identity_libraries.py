@@ -514,3 +514,14 @@ def test_record_equal_on_editable_and_index_install(
     unversioned_editable = records()
     libs.install()
     assert unversioned_editable == records()
+
+
+def test_unversioned_type_leaves_the_context_packages(libs, registry):
+    """The owner of an unversioned type is not in the context's ``packages`` either, so an
+    upgrade of it moves neither the checksum nor the slot"""
+    import fakelib
+
+    task = python.define(libs.user.g)(x=fakelib.Thing())
+    assert "fakelib" in context.reached_modules(task)
+    register_digest(fakelib.Thing, lambda _: THING_DIGEST, versioned=False)
+    assert "fakelib" not in context.reached_modules(task)

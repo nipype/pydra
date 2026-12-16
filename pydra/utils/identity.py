@@ -214,7 +214,7 @@ def library_values(task: "Task") -> list[str]:
     modules: set[str] = set()
     for field in get_fields(task):
         if field.name != task._executor_name:
-            _value_modules(getattr(task, field.name), modules, skip_unversioned=True)
+            _value_modules(getattr(task, field.name), modules)
     owners = {
         o
         for m in modules

@@ -272,9 +272,10 @@ Registering typed digests
 the digest of exactly one type, at any depth of an input value. The distribution that owns
 the type is keyed beside it in the record's ``task.values``, as for any library type. A
 type whose digest already identifies its value, whatever package version computed it, is
-registered with ``versioned=False``: its distribution is left out of ``task.values``, and
-the values it holds are not looked at for others, so a value of it has one checksum
-whether its package is installed from an index or editable from a checkout. Bump ``<n>``
+registered with ``versioned=False``: its distribution is left out of ``task.values`` and of
+the context's ``packages``, and the values it holds are not looked at for others, so a
+value of it has one checksum and one slot whether its package is installed from an index
+or editable from a checkout, and across its upgrades. Bump ``<n>``
 when what ``fn`` computes changes.
 
 .. code-block:: python
