@@ -33,7 +33,12 @@ from pydra.utils.storage import (
     require_lease_storage,
     storage_now,
 )
-from pydra.utils.storagedir import IS_WINDOWS, StorageDir, WrongKindError
+from pydra.utils.storagedir import (
+    IS_WINDOWS,
+    StorageDir,
+    WrongKindError,
+    _check_mode,
+)
 
 logger = logging.getLogger("pydra")
 
@@ -190,7 +195,8 @@ class Lease(ty.Protocol):
             None if the lease is held now (release it with ``__exit__``), otherwise the
             seconds to wait before the next call. The first call of a wait starts its
             bounds; a later call continues the same wait, and raises `LeaseTimeout`
-            (leaving the lease untaken) once a bound has passed.
+            (leaving the lease untaken) once a bound has passed. A wait given up before
+            it ends is closed with ``__exit__``, which frees what it holds.
         """
 
 
@@ -432,8 +438,13 @@ class _PathFiles:
             os.mkdir(path)
             return
         os.mkdir(path, mode)
-        if not IS_WINDOWS:
-            os.chmod(path, mode)
+        if IS_WINDOWS:
+            return
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
 
     def rmdir(self, path: Path) -> None:
         os.rmdir(path)
@@ -567,7 +578,11 @@ class _DirectoryFiles:
                 json.dump(record, f)
 
     def make_parent(self, lockfile: Path) -> None:
-        pass  # the open directory is the parent
+        """The open directory is the parent, so a lease directory that cannot be made in
+        it for want of a parent means it was removed: that is not made again"""
+        raise FileNotFoundError(
+            errno.ENOENT, "the lease's directory was removed", str(self.base)
+        )
 
     def require_storage(self, lockfile: Path) -> None:
         require_lease_storage(self.directory)
@@ -593,13 +608,30 @@ class _Heartbeat(threading.Thread):
         self.stopped = threading.Event()
         # the take's operations, closed by this thread when the release did not wait for it
         self.close_on_exit: _LeaseFiles | None = None
+        self._ended = False
+        self._handing = threading.Lock()
 
     def run(self):
         try:
             self._beat()
         finally:
-            if self.close_on_exit is not None:
-                self.close_on_exit.close()
+            with self._handing:
+                self._ended = True
+                files = self.close_on_exit
+            if files is not None:
+                files.close()
+
+    def hand_over(self, files: _LeaseFiles) -> bool:
+        """Have this heartbeat close ``files`` when it ends; False if it has ended, and the
+        caller closes them"""
+        with self._handing:
+            if self._ended:
+                return False
+            self.close_on_exit = files
+            return True
+
+    def _lose(self, why: str) -> None:
+        self.lease._lose(why, token=self.token_dir.name)
 
     def _beat(self):
         settings = self.lease.settings
@@ -614,13 +646,13 @@ class _Heartbeat(threading.Thread):
                 self.files.mkdir(self.token_dir / f"beat-{beat + 1}")
             except Exception as err:
                 if not isinstance(err, OSError):
-                    self.lease._lose(f"its heartbeat failed ({err!r})")
+                    self._lose(f"its heartbeat failed ({err!r})")
                     return
                 if err.errno == errno.ENOENT or err.errno == _ESTALE:
-                    self.lease._lose("its holder directory was removed")
+                    self._lose("its holder directory was removed")
                     return
                 if time.monotonic() - last_ok > settings.stale_after:
-                    self.lease._lose(f"it could not be renewed for too long ({err})")
+                    self._lose(f"it could not be renewed for too long ({err})")
                     return
                 logger.debug(
                     "Could not renew the lease %s (%s); trying again in %.1fs",
@@ -701,7 +733,8 @@ class DirectoryLease:
     refuses with `LeaseLost` when it does not.
 
     A lease that guards no job, such as a worker pool's claim, worker or coordinator
-    lease, is made by `DirectoryLease.at` and has no checksum.
+    lease, is made by `DirectoryLease.at` (a path) or `DirectoryLease.under` (a name under
+    an open directory) and has no checksum.
 
     Parameters
     ----------
@@ -710,7 +743,8 @@ class DirectoryLease:
     cache_dir : Path | None
         The directory the job runs in; None for a named lease.
     lockfile : Path
-        The lease directory.
+        The lease directory. Under an open ``directory`` it is the path the directory had
+        when the lease was made; the lease follows the directory, not that path.
     settings : LeaseSettings
         How the lease beats, ages and waits.
     clock : callable, optional
@@ -730,12 +764,8 @@ class DirectoryLease:
         that makes a lease per attempt still reaches the bound.
     directory : StorageDir, optional
         The open directory ``lockfile`` is directly in, descriptor-backed (POSIX; a
-        path-backed one raises `PlatformUnsupported`). While taken, the lease works
-        through a handle of its own, closed at release, so closing ``directory`` does not
-        affect it. Every operation, the storage
-        probe included, goes through that handle and follows no symlink, and the lease
-        keeps working after the directory's path is renamed. Such a lease is beaten by its
-        own thread. None: ``lockfile`` is a path.
+        path-backed one raises `PlatformUnsupported`); see `DirectoryLease.under`. None:
+        ``lockfile`` is a path.
     mode : int, optional
         The mode the lease and token directories are made with, whatever the umask;
         None: the default mode under the umask.
@@ -776,8 +806,12 @@ class DirectoryLease:
     _waiting: bool = attrs.field(default=False, init=False, repr=False)
     _files: _LeaseFiles = attrs.field(default=_PATH_FILES, init=False, repr=False)
     _idle: _LeaseFiles = attrs.field(default=_PATH_FILES, init=False, repr=False)
+    # guards ``_token`` against a loss a heartbeat reports for an earlier take
+    _state: threading.Lock = attrs.field(factory=threading.Lock, init=False, repr=False)
 
     def __attrs_post_init__(self) -> None:
+        if self.mode is not None:
+            _check_mode("mode", self.mode)
         if self.directory is None:
             return
         if not isinstance(self.directory, StorageDir):
@@ -813,7 +847,6 @@ class DirectoryLease:
         monotonic: ty.Callable[[], float] = time.monotonic,
         sleep: ty.Callable[[float], None] = time.sleep,
         refused_since: float | None = None,
-        directory: StorageDir | None = None,
         mode: int | None = None,
     ) -> "DirectoryLease":
         """A named lease: the lease directory ``lockfile``, guarding no job.
@@ -821,11 +854,7 @@ class DirectoryLease:
         Parameters
         ----------
         lockfile : Path or str
-            The lease directory; with ``directory``, its name there (one path component).
-        directory : StorageDir, optional
-            See `DirectoryLease`.
-        mode : int, optional
-            See `DirectoryLease`.
+            The lease directory.
         settings : LeaseSettings
             How the lease beats, ages and waits.
         beat : "thread" or "external"
@@ -834,15 +863,9 @@ class DirectoryLease:
             See `DirectoryLease`.
         refused_since : float, optional
             See `DirectoryLease`.
+        mode : int, optional
+            See `DirectoryLease`.
         """
-        if directory is not None:
-            name = os.fspath(lockfile)
-            if Path(name).name != name or name in ("", ".", ".."):
-                raise ValueError(
-                    f"{name!r} is not one path component: a lease under an open "
-                    "directory is named by one"
-                )
-            lockfile = Path(directory.path) / name
         return cls(
             None,
             None,
@@ -852,6 +875,66 @@ class DirectoryLease:
             monotonic=monotonic,
             sleep=sleep,
             beat=beat,
+            refused_since=refused_since,
+            mode=mode,
+        )
+
+    @classmethod
+    def under(
+        cls,
+        directory: StorageDir,
+        name: str,
+        settings: LeaseSettings,
+        *,
+        clock: ty.Callable[[], float] | None = None,
+        monotonic: ty.Callable[[], float] = time.monotonic,
+        sleep: ty.Callable[[float], None] = time.sleep,
+        refused_since: float | None = None,
+        mode: int | None = None,
+    ) -> "DirectoryLease":
+        """A named lease ``name`` under the open ``directory`` (POSIX), guarding no job.
+
+        Its on-disk form and protocol are a path lease's, so the two exclude each other
+        while the directory keeps its path. It differs in that:
+
+        * each take works through a handle of the directory of its own, closed at
+          release, so closing ``directory`` does not affect a taken lease; `holder` of a
+          lease not taken reads through ``directory``;
+        * no operation, the storage probe included, follows a symlink;
+        * it keeps working after the directory is renamed, when a path lease at the old
+          path no longer excludes it;
+        * it is beaten by its own thread, never by a `LeaseBeater`.
+
+        Parameters
+        ----------
+        directory : StorageDir
+            A descriptor-backed open directory (a path-backed one raises
+            `PlatformUnsupported`).
+        name : str
+            The lease directory's name in ``directory``: one path component.
+        settings : LeaseSettings
+            How the lease beats, ages and waits.
+        clock, monotonic, sleep : callable, optional
+            See `DirectoryLease`.
+        refused_since : float, optional
+            See `DirectoryLease`.
+        mode : int, optional
+            See `DirectoryLease`.
+        """
+        name = os.fspath(name)
+        if Path(name).name != name or name in ("", ".", ".."):
+            raise ValueError(
+                f"{name!r} is not one path component: a lease under an open directory is "
+                "named by one"
+            )
+        return cls(
+            None,
+            None,
+            Path(directory.path) / name,
+            settings=settings,
+            clock=clock,
+            monotonic=monotonic,
+            sleep=sleep,
             refused_since=refused_since,
             directory=directory,
             mode=mode,
@@ -877,7 +960,9 @@ class DirectoryLease:
         return self.lockfile / self._token
 
     def holder(self) -> dict | None:
-        """The record of the process holding the lease, None if none can be read."""
+        """The record of the process holding the lease, None if none can be read. A lease
+        under an open directory that is not taken reads through that directory, which must
+        be open."""
         try:
             return self._read_holder()[0]
         except PermissionError as err:
@@ -922,7 +1007,9 @@ class DirectoryLease:
             if files is not self._idle:
                 files.close()
             raise
-        self.broke, self.lost, self._last_seen = [], None, (None, None)
+        with self._state:
+            self.lost = None
+        self.broke, self._last_seen = [], (None, None)
         self._newest_seen, self._refused = None, None
         self._delay = self.settings.poll_min
         self._unreadable_since = None
@@ -987,7 +1074,8 @@ class DirectoryLease:
                 **record,
             }
         self._files.write_json(token_dir / HOLDER_FILE, record)
-        self._token = token
+        with self._state:
+            self._token = token
         if self.beat == "thread":
             self._heartbeat = _Heartbeat(self, token_dir)
             self._heartbeat.start()
@@ -1084,6 +1172,12 @@ class DirectoryLease:
             return True
         gone = self.lockfile / f"gone-{uuid.uuid4().hex}"
         try:
+            kind = self._files.lstat(self.lockfile / claimed).st_mode
+        except OSError:
+            return False  # another process took it over first
+        if not stat.S_ISDIR(kind):
+            return self._clear_entry(claimed, gone)
+        try:
             had_contents = bool(self._files.listdir(self.lockfile / claimed))
         except OSError:
             had_contents = False
@@ -1135,6 +1229,21 @@ class DirectoryLease:
         except OSError:
             return False  # not emptied yet, or a new holder made its token meanwhile
         logger.debug("Removed the released remains in %s", self.lockfile)
+        return True
+
+    def _clear_entry(self, entry: str, gone: Path) -> bool:
+        """Remove ``entry``, which is not a directory (a symlink or a file where a holder's
+        token directory should be), without following it: renamed aside and unlinked, so
+        no claim or removal goes through it; whether it was removed."""
+        try:
+            self._files.rename(self.lockfile / entry, gone)
+        except OSError:
+            return False  # another process took it over first
+        with contextlib.suppress(OSError):
+            self._files.unlink(gone)
+        with contextlib.suppress(OSError):
+            self._files.rmdir(self.lockfile)
+        logger.debug("Cleared %s, which is not a directory", self.lockfile / entry)
         return True
 
     def _judge_legacy(self, st: os.stat_result) -> bool:
@@ -1357,8 +1466,13 @@ class DirectoryLease:
 
     # Releasing
 
-    def _lose(self, why: str) -> None:
-        self.lost = why
+    def _lose(self, why: str, token: str | None = None) -> None:
+        """Mark the lease lost; a loss reported for ``token`` is ignored once that is not
+        the lease's current token (a heartbeat outliving its release)"""
+        with self._state:
+            if token is not None and token != self._token:
+                return
+            self.lost = why
         logger.warning(
             "The lease %s was taken over while held (%s); the job it guards may run "
             "twice",
@@ -1388,15 +1502,15 @@ class DirectoryLease:
             yield from self._release_token(heartbeat)
         finally:
             files, self._files = self._files, self._idle
-            if files is not self._idle:
-                if heartbeat is not None and heartbeat.is_alive():
-                    heartbeat.close_on_exit = files
-                else:
-                    files.close()
+            if files is not self._idle and (
+                heartbeat is None or not heartbeat.hand_over(files)
+            ):
+                files.close()
 
     def _release_token(self, heartbeat: "_Heartbeat | None") -> ty.Iterator[float]:
         """Stop ``heartbeat`` and release the token, as `_releasing` says."""
-        token, self._token = self._token, None
+        with self._state:
+            token, self._token = self._token, None
         if heartbeat is not None:
             heartbeat.stopped.set()
             heartbeat.join(self.settings.renew_interval)
@@ -1435,7 +1549,7 @@ class DirectoryLease:
         """One pass of the wait of ``__enter__``: None once the lease is held, otherwise
         the seconds before the next attempt. The first call of a wait runs
         ``_prepare``, which sets its bounds; later calls keep them. `LeaseTimeout` ends
-        the wait."""
+        the wait; ``__exit__`` ends one given up."""
         if not self._waiting:
             self._prepare()
             self._waiting = True
