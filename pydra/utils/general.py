@@ -17,7 +17,6 @@ import ast
 import tempfile
 import importlib
 import types
-import sysconfig
 import platformdirs
 import builtins
 import pkgutil
@@ -277,11 +276,9 @@ def in_stdlib(obj: types.FunctionType | type) -> str | bool:
 
 
 def _stdlib_modules() -> frozenset[str]:
-    """List all standard library modules."""
-    std_lib_modules = set(sys.builtin_module_names)
-    std_lib_path = sysconfig.get_path("stdlib")
-    std_lib_modules.update(m[1] for m in pkgutil.iter_modules([std_lib_path]))
-    return frozenset(std_lib_modules)
+    """The top-level standard library modules: those the interpreter lists, which
+    include extensions in ``lib-dynload``, and its built-in ones."""
+    return frozenset(sys.stdlib_module_names) | frozenset(sys.builtin_module_names)
 
 
 STDLIB_MODULES: frozenset[str] = _stdlib_modules()
