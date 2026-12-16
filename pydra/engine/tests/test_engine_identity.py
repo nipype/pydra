@@ -162,7 +162,8 @@ def _vendor(dest: Path) -> Path:
     )
     (dest / PACKAGE / "__init__.py").write_text("")
     for path in tree.rglob("*.py"):
-        path.write_text(REWRITE.sub(f"{PACKAGE}.pydra", path.read_text()))
+        source = path.read_text(encoding="utf-8")
+        path.write_text(REWRITE.sub(f"{PACKAGE}.pydra", source), encoding="utf-8")
     return tree
 
 
