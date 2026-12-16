@@ -787,7 +787,7 @@ class PoolRoot:
         return ticket
 
     def put(self, queue: str, ticket: Ticket) -> str:
-        """Put ``ticket`` on ``queue``: the ticket file, a generation per job, then its slot.
+        """Put ``ticket`` on ``queue``: a generation per job, the ticket file, then its slot.
 
         Each job's attempt is that of its next generation. A put is idempotent: jobs already held by
         the very ticket this put would write (an earlier put of the same work, or one interrupted)
@@ -825,10 +825,11 @@ class PoolRoot:
             if holder != digest:
                 self._repair(record)  # an interrupted put may have left it no slot
                 raise JobHeld(job, holder)
-        _create(q.tickets, f"{digest}.json", candidate.canonical())
         for job in candidate.jobs:
             if job.key not in held:
                 self._allocate(job.key, ticket=digest, queue=q.label, cause="put")
+        # published only once its jobs' generations name it, so a taker finds them held
+        _create(q.tickets, f"{digest}.json", candidate.canonical())
         self._ensure_slot(q, digest, len(candidate.jobs))
         return digest
 

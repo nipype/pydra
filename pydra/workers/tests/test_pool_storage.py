@@ -1157,3 +1157,28 @@ def test_a_record_being_replaced_is_read_again_on_windows(
     else:
         with pytest.raises(PermissionError):
             pool_storage._read(d, "rec")
+
+
+def test_a_ticket_is_published_after_its_jobs_generations(tmp_path, monkeypatch):
+    """The moment a ticket appears, each of its jobs already has a generation naming it,
+    so a taker that claims it at once can withdraw any of its jobs"""
+    from pydra.workers.pool import storage
+
+    pool = _pool(tmp_path)
+    seen = []
+    create = storage._create
+
+    def published(d, name, data, guard=None):
+        outcome = create(d, name, data, guard)
+        if name.endswith(".json") and Path(d.path).name == "tickets":
+            digest = name[: -len(".json")]
+            claim = pool.take("cpu", digest)
+            for job in claim.ticket.jobs:
+                seen.append(pool.follow(*job.key) == digest)
+            claim.withdraw(claim.ticket.jobs[0], "refused")
+            claim.release()
+        return outcome
+
+    monkeypatch.setattr(storage, "_create", published)
+    pool.put("cpu", _ticket("a", jobs=2))
+    assert seen == [True, True]
