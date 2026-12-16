@@ -115,7 +115,8 @@ class ToyFormat:
         doc = json.loads(self._bytes(entry, "result.json"))
         return tree.key_digest(doc["key"]), ""
 
-    def read(self, entry, checksum, fingerprint, task, trust, *, root):
+    def read(self, entry, checksum, fingerprint, task, trust, *, root, outputs=None):
+        named = outputs
         foreign = [n for n in entry.names() if not _MEMBERS.fullmatch(n)]
         if foreign:
             raise EntryFormatUnknown(f"{foreign[0]} is not a member")
@@ -128,6 +129,8 @@ class ToyFormat:
             raise MisfiledEntry("the key does not digest to the checksum")
         outputs = {}
         for name, value in doc["outputs"].items():
+            if named is not None and name not in named:
+                continue
             if isinstance(value, dict):
                 blob = self._bytes(entry, value["npy"] + ".npy")
                 if hashlib.sha256(blob).hexdigest() != value["npy"]:
