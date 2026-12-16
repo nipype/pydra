@@ -125,6 +125,11 @@ ALLOWED: dict[tuple[str, str, str], str] = {
     ("workers/pool/pool.py", "obj", "__module__"): "an object of any type",
     ("workers/pool/pool.py", "obj", "__qualname__"): "an object of any type",
     (
+        "workers/pool/pool.py",
+        "store",
+        "committed",
+    ): "a ResultStore need not read committed records; by_reference requires it",
+    (
         "workers/pool/samples.py",
         "info",
         "peak_wset",
