@@ -1797,3 +1797,14 @@ def test_a_record_that_fails_to_encode_leaves_nothing_behind(tmp_path, monkeypat
 def test_measured_fit_has_no_headroom_of_its_own():
     with pytest.raises(TypeError):
         MeasuredFit(DirectoryCalibration("unused"))
+
+
+def test_a_recheck_is_refused_for_a_class_that_is_not_cpu(tmp_path, pools):
+    """A re-check runs on the coordinator's CPU, so a pool with a GPU class refuses it"""
+    gpu = WorkerClass("h", "cuda", gpus=1, gpu_type="h100", gpu_mem=80 * G)
+    sub = Submitter(cache_root=tmp_path / "store", worker="debug")
+    with pytest.raises(ValueError, match="coordinator's CPU"):
+        _warm(tmp_path, pools, sub, [gpu], settings=_settings(recheck_fraction=0.5))
+    _warm(
+        tmp_path / "zero", pools, sub, [gpu], settings=_settings(recheck_fraction=0.0)
+    )

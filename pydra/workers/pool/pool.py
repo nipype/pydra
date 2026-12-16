@@ -403,6 +403,13 @@ class WarmPool:
         self.faults = faults
         self.classify = classify
         self.settings = settings
+        not_cpu = [c.name for c in self.classes if c.device != "cpu"]
+        if settings.recheck_fraction > 0 and not_cpu:
+            raise ValueError(
+                f"recheck_fraction={settings.recheck_fraction} with classes {not_cpu} that are "
+                "not cpu: a re-check runs on the coordinator's CPU, so it would compare another "
+                "device's results; give those classes a pool with recheck_fraction=0"
+            )
         self.codec = codec
         self._report: ty.Callable[["Job", "Outcome"], None] | None = None
         self._lock = threading.RLock()
