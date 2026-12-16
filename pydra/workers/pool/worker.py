@@ -927,7 +927,11 @@ class Worker:
             self.pool.call_done(self.token, seq)
             if deadline is not None and not call.expired:
                 with contextlib.suppress(BeaterDead, ValueError):
-                    self.client.deadline(token_dir, None)
+                    if self.client.deadline(token_dir, None):
+                        # it passed as the call ended: the beater wrote the outcomes
+                        call.expired = True
+                        self.recycle = self.recycle or "a call passed its deadline"
+                        self._ack_expired(token_dir)
         if call.abandoned or (self.stop.is_set() and call.error is not None):
             group["stop"] = True
             return "stopped"

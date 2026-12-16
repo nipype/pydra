@@ -1560,3 +1560,32 @@ def test_load_infrastructure_faults_are_bounded(pool, tasks):
         assert "3 infrastructure faults" in o["fault"]["message"]
         assert "load" in o["fault"]["message"]
     assert [kind for kind, _ in tasks.LOADS] == ["broken"] * 3
+
+
+def test_a_deadline_that_fired_as_the_call_ended_is_an_expired_call(
+    pool, tasks, monkeypatch
+):
+    """The beater's deadline passed after the call returned but before the worker cleared
+    it: the clear reports it, so the worker settles nothing, acknowledges the expiry (the
+    beater does not kill it) and recycles"""
+    from pydra.engine.lease import BeaterClient
+    from pydra.utils.resources import ComputeResources
+    from pydra.workers.pool.worker import EXIT_RECYCLE
+
+    acked = []
+    deadline, ack = BeaterClient.deadline, BeaterClient.ack_expired
+
+    def fired_when_cleared(client, token_dir, at, payload=None):
+        set_ = deadline(client, token_dir, at, payload)
+        return True if at is None else set_
+
+    def recorded(client, token_dir):
+        acked.append(token_dir)
+        return ack(client, token_dir)
+
+    monkeypatch.setattr(BeaterClient, "deadline", fired_when_cleared)
+    monkeypatch.setattr(BeaterClient, "ack_expired", recorded)
+    pool.put([pool.job(tasks.Echo(x=1), "late", resources=ComputeResources(time=600))])
+    _, code = _run(pool)
+    assert code == EXIT_RECYCLE and len(acked) == 1
+    assert "done" not in pool.kinds()
