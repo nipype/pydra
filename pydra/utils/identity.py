@@ -208,13 +208,11 @@ def library_values(task: "Task") -> list[str]:
     """The distributions that own the library types of the input values of ``task``, as
     sorted ``dist:{dist}=={identity}`` strings (RFC 0004 section 4.1). A type of the standard
     library or the engine, of user code, of no single distribution (the context records it
-    as unknown), or with an unversioned registered digest is left out."""
-    from pydra.engine.context import _value_modules
+    as unknown), or with an unversioned registered digest is left out, as are the values of
+    unkeyed inputs."""
+    from pydra.engine.context import input_value_modules
 
-    modules: set[str] = set()
-    for field in get_fields(task):
-        if field.name != task._executor_name:
-            _value_modules(getattr(task, field.name), modules)
+    modules = input_value_modules(task)
     owners = {
         o
         for m in modules

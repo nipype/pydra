@@ -269,6 +269,34 @@ the contents of a file should only need to be hashed once unless it is modified.
     has lapsed since it was last modified, and may be recalculated in some rare cases.
 
 
+Inputs left out of the checksum
+-------------------------------
+
+An input of a Python task declared ``python.arg(keyed=False)`` is passed to the function
+as any input is, and is carried with the job to the worker that runs it, but it is left out
+of the identity record: its digest is not in ``inputs`` and its type adds nothing to
+``task.values`` or to the context's ``packages``. Jobs that differ only in it have one
+checksum and one slot, so one of them runs and the others take its result. Declaring it is
+the author's assertion that the value cannot change the result, such as a placement hint or
+a logging setting; a value that can change the result must stay keyed. A task cannot be
+split over an unkeyed input: that raises :class:`~pydra.compose.base.UnkeyedInputError`.
+
+Only Python tasks accept unkeyed inputs. Defining a shell or a workflow task with any input
+declared ``keyed=False``, whatever field class declares it, raises
+:class:`~pydra.compose.base.UnkeyedInputError`: a shell input reaches the command line or an
+output template, and a workflow input feeds the keyed inputs of its nodes, so either would
+change the result without changing the checksum. A workflow passes such a value to a Python
+node that declares it unkeyed, and the workflow's own input stays keyed. The checksum of a
+shell or workflow task reads every input whatever its field says, so a field changed after
+the task is defined cannot unkey it either.
+
+.. code-block:: python
+
+    @python.define(inputs={"log_level": python.arg(type=str, keyed=False)})
+    def Fit(data: list, log_level: str = "info") -> float:
+        ...
+
+
 Registering typed digests
 -------------------------
 

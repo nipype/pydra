@@ -13,6 +13,7 @@ from pydra.utils.typing import (
     strip_annotated,
 )
 from pydra.utils.general import get_fields, wrap_text
+from pydra.utils.hash import hash_if_set_field
 import attrs
 
 if ty.TYPE_CHECKING:
@@ -205,6 +206,17 @@ def _strip_type(type_: ty.Any, self: "Field") -> ty.Any:
     return strip_annotated(type_)
 
 
+class UnkeyedInputError(ValueError):
+    """An input declared ``keyed=False`` on a kind of task whose inputs can change the
+    result through a path the checksum would not see."""
+
+
+def is_keyed(task: "Task | type[Task]", field: "Field") -> bool:
+    """Whether ``field``'s value enters the checksum of ``task``: always, unless the kind
+    of task accepts unkeyed inputs (a Python task) and ``field`` is declared unkeyed"""
+    return task._unkeyed_refusal is not None or getattr(field, "keyed", True)
+
+
 @attrs.define(kw_only=True)
 class Field:
     """Base class for input and output fields to tasks
@@ -238,9 +250,9 @@ class Field:
     """
 
     name: str | None = None
-    # Hashed with the field only when set (see `pydra.utils.hash`), so the hash of a field
-    # that is not provided is as it was
-    provided: str | None = attrs.field(default=None, metadata={"hash_if_set": True})
+    # Hashed with the field only when not its default (see `pydra.utils.hash`), so the hash
+    # of a field that is not provided is as it was
+    provided: str | None = hash_if_set_field(None)
     type: ty.Type[ty.Any] = attrs.field(
         validator=is_type,
         default=ty.Any,
@@ -374,6 +386,12 @@ class Arg(Field):
         without its absent elements, ``"fill"`` replaces each with ``fill``
     fill: object, optional
         The value an ``Absent`` is replaced with under ``absent="fill"``
+    keyed: bool, optional
+        Whether the value enters the job's checksum, by default True. An unkeyed input is
+        carried with the job to the function and left out of the identity record, so jobs
+        that differ only in it share one checksum and one result. Only a Python task
+        accepts an unkeyed input; any other kind of task raises `UnkeyedInputError` when
+        it is defined
     """
 
     allowed_values: frozenset = attrs.field(factory=frozenset, converter=frozenset)
@@ -388,6 +406,7 @@ class Arg(Field):
         ),
     )
     fill: ty.Any = attrs.field(default=Unfilled.NO_FILL)
+    keyed: bool = hash_if_set_field(True)
 
     @fill.validator
     def _fill_needs_its_mode(self, _attribute, value) -> None:

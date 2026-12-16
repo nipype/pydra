@@ -436,6 +436,7 @@ class WorkflowTask(base.Task[WorkflowOutputsType]):
     _loop = None
 
     RESERVED_FIELD_NAMES = base.Task.RESERVED_FIELD_NAMES + ("construct",)
+    _unkeyed_refusal = "a workflow input feeds the keyed inputs of its nodes"
 
     def _run(self, job: "Job[WorkflowTask]", rerun: bool) -> None:
         """Run the workflow."""
