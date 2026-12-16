@@ -99,13 +99,37 @@ jobs as JSON in the ticket.
 Leases and liveness
 -------------------
 
-Every exclusion is a named ``DirectoryLease`` (``DirectoryLease.at``): the coordinator's lease per
+Every exclusion is a named ``DirectoryLease`` (``DirectoryLease.at``, a path lease): the coordinator's lease per
 epoch, each worker's lease and each ticket's claim. A lease is taken by ``mkdir`` and kept alive by
 a heartbeat that makes and removes an entry in the holder's token directory every
 ``renew_fraction * stale_after`` seconds. Another process takes it over once the newest mark in it
 is older than ``stale_after`` on the storage clock; takeover renames the holder's token directory,
 so of several takers exactly one succeeds, and a holder that was taken over learns it at its next
 heartbeat or when it calls ``prove()``.
+
+A named lease may also be taken under an open directory, with
+``DirectoryLease.under(storage_dir, "name.lease", settings, mode=0o750)``, where ``storage_dir``
+is a descriptor-backed :class:`~pydra.utils.storagedir.StorageDir`. Its on-disk form and protocol
+are a path lease's, so the two exclude each other while the directory keeps its path. It differs
+in that:
+
+* each take works through a handle of the directory of its own, closed at release, so closing
+  ``storage_dir`` does not affect a taken lease; ``holder()`` of a lease not taken reads through
+  ``storage_dir``, which must be open;
+* no operation, the storage probe included, follows a symlink: a symlink at the lease's name is
+  judged as a stale legacy lock, and a symlinked ``holder.json`` reads as unreadable, which
+  defers takeover to ``max_honoured_stale_after``;
+* it keeps working after the directory is renamed; a path lease at the old path then no longer
+  excludes it;
+* it is beaten by its own thread, never by a ``LeaseBeater``;
+* it needs POSIX: a path-backed ``StorageDir``, as on Windows, is refused with
+  ``PlatformUnsupported``;
+* a take after the directory was removed raises ``FileNotFoundError``.
+
+For both forms, ``mode`` gives the lease and token directories that mode whatever the umask, and
+anything that is not a directory where a holder's token directory should be (a file or a
+symlink) is cleared as stale remains without being followed. A wait started with ``try_take()``
+and given up is closed with ``__exit__``.
 
 ``pool.json`` records the four staleness fields of the pool's ``LeaseSettings`` (``stale_after``,
 ``renew_fraction``, ``attribute_delay``, ``timeout``); a process whose settings differ in any of

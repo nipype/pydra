@@ -235,18 +235,7 @@ def _inode_name(st: os.stat_result) -> str:
 
 def _remove_tree(parent: StorageDir, name: str) -> None:
     """Remove the directory ``name`` and everything in it, never following a symlink."""
-    with parent.child(name) as d:
-        if not IS_WINDOWS:
-            st = d.fstat()
-            if st.st_uid == os.geteuid() and st.st_mode & 0o700 != 0o700:
-                with contextlib.suppress(OSError):
-                    d.set_mode(stat.S_IMODE(st.st_mode) | 0o700)
-        for e in list(d.scandir()):
-            if e.is_dir():
-                _remove_tree(d, e.name)
-            else:
-                _unlink(d, e.name)
-    _retrying(parent.rmdir, name)
+    parent.remove_tree(name, _retrying)
 
 
 SHARING_RETRY = Backoff(first=0.05, cap=0.2, attempts=4)

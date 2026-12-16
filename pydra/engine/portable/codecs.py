@@ -376,16 +376,6 @@ class Encoder(FormWalker):
         return {"$fileset": tag, "files": listing}
 
 
-def _remove_tree(parent: StorageDir, name: str) -> None:
-    with parent.child(name) as d:
-        for entry in list(d.scandir()):
-            if entry.is_dir():
-                _remove_tree(d, entry.name)
-            else:
-                d.unlink(entry.name)
-    parent.rmdir(name)
-
-
 def _merge_set(files: StorageDir, scratch: str, set_hex: str) -> None:
     """Make ``files/<scratch>`` the set directory ``files/<set_hex>``. When an equal set is
     already there (the name is the digest of keys and contents, not of the file names), each
@@ -403,7 +393,7 @@ def _merge_set(files: StorageDir, scratch: str, set_hex: str) -> None:
                 tree.rename(e.name, target, e.name)
         if target.policy.durability == "member":
             target.sync()
-    _remove_tree(files, scratch)
+    files.remove_tree(scratch)
 
 
 # -- decoding ----------------------------------------------------------------------------
