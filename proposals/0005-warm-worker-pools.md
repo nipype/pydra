@@ -1334,7 +1334,7 @@ measure it and their results are added here (§11).
   the class (`pool_unfit_test.py`). → §3.3, §6.
 - **Typed grants and QOS**: four coordinators filled a partition's per-user submit limit of 4; every worker
   `sbatch` was refused; the class was broken after 7 starts with a message naming the profile values (job
-  28564896). GPU workers on a preemptable partition sat in the scheduler for hours; one worker per class on
+  28564896). GPU workers on a preemptible partition sat in the scheduler for hours; one worker per class on
   a capped partition was the workaround. → §4.5 (`can_start`; failed starts hold, they do not fail jobs;
   latency is unbounded when no worker is granted).
 
