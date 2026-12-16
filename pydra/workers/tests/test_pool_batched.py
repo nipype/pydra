@@ -1261,3 +1261,20 @@ def test_a_batched_call_is_calibrated_once(tasks, tmp_path):
     for _ in range(3):  # the call's three jobs settle with the call's one sample
         Worker._calibrate(worker, sample)
     assert recorded == [sample]
+
+
+def _many_batched(Batched, x):
+    return [b + v for b, v in zip(Batched, x)]
+
+
+def test_an_input_named_like_the_batched_digest_is_keyed():
+    from pydra.compose import python
+    from pydra.utils.identity import task_record
+
+    @python.define(batched=_many_batched)
+    def AddBatched(Batched: int, x: int) -> int:
+        return Batched + x
+
+    one, two = AddBatched(Batched=1, x=2), AddBatched(Batched=100, x=2)
+    assert one._checksum != two._checksum
+    assert "Batched" in task_record(one)["inputs"]
