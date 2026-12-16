@@ -715,8 +715,9 @@ def test_one_worker_per_gpu_local(tmp_path, tasks, pools, fake_nvidia_smi):
     assert len(substrate.handles) == 2
     assert sorted(h.devices for h in substrate.handles) == [("0",), ("1",)]
     assert substrate.can_start(gpu) is not True or not substrate.live()
+    # the run may end before the second worker writes its ready mark; it is still running
+    _wait(lambda: len(_ready_marks(pool.root)) == 2, "both workers' ready marks")
     ready = _ready_marks(pool.root)
-    assert len(ready) == 2
     assert all(len(r["hardware"]["gpus"]) == 1 for r in ready)
 
 
