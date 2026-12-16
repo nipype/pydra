@@ -739,7 +739,7 @@ def _counting_unpickle(monkeypatch):
     return unpickled
 
 
-@pytest.mark.parametrize("verdict", [Verdict.SKIP, Verdict.REFUSE])
+@pytest.mark.parametrize("verdict", [Verdict.SKIP, Verdict.REFUSE, Verdict.REPLACE])
 def test_a_legacy_candidate_the_hook_rejects_is_never_read_or_published(
     tmp_path, monkeypatch, verdict
 ):
