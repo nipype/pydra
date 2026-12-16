@@ -130,7 +130,7 @@ class ExecutorWorker(Worker):
     @property
     def in_process(self) -> bool:
         """Whether the executor runs each job in the caller's thread (its ``inline``)."""
-        return bool(getattr(self.executor, "inline", False))
+        return self.executor is not None and self.executor.inline
 
     def __getstate__(self) -> dict[str, ty.Any]:
         """The executor stays in the submitting process."""
