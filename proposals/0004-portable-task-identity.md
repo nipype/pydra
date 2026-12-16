@@ -1022,3 +1022,56 @@ callable. It is now `code@1:<digest>` of the callable in the form the task's exe
 Another body under the same name and version keeps the record, and another version moves it. The
 checksum of every task that declares `batched=` moves once, since the tag changes even where the
 digest does not; no other record changes.
+
+## Amendment (2026-12-16): what the key leaves out, and the context with it (sections 3.1, 3.2 and 4.1)
+
+These changes are implemented in #1122, #1123, #1124, #1130, #1131 and #1132, and in fixes to #1078
+and #1085 from their review. Each says whether checksums move.
+
+- **Unversioned registered digests (#1122, §4.1).** `register_digest(tp, fn, versioned=False)`
+  registers a digest that identifies its value whatever package version computed it. The
+  distribution owning `tp` is then left out of `task.values` and out of the context's
+  `packages`, at any depth, and the values a `tp` holds are not walked for other library types.
+  A value of `tp` therefore has one checksum and one slot across installs and upgrades of its
+  package. Checksums: unchanged for types registered with the default, `versioned=True`.
+- **Overrides and tier of a versioned task that reaches no library code (#1123, #1131, §3.1).**
+  When a task has a declared `version` and its walk records no reference (`task.refs` empty),
+  `walk` records no package overrides and the default tier, `"user"`, whatever
+  `PYDRA_USER_PACKAGES`, `PYDRA_CODE_HASH` or `code_hash=` say. They decide nothing that is
+  hashed there. The example record of §3.1 and "Defaults that do not change" describe the other
+  tasks. Checksums: such a task re-keys once where either variable is set, and is then one key
+  under every setting. `task.code` still carries the tier whenever the code reaches a global
+  other than a builtin.
+- **Unkeyed inputs (#1124, §3.2).** A Python task's input declared `python.arg(keyed=False)` is
+  carried with the job and left out of the record's `inputs` and `task.values`. Its value's type
+  does not reach the context's `packages` either, so jobs that differ only in it have one
+  checksum and one slot, and one runs while the others take its result. A task cannot be split
+  over an unkeyed input (`UnkeyedInputError`), because every element would take one element's
+  result. Shell and workflow tasks refuse unkeyed inputs. Checksums: unchanged for tasks that
+  declare none.
+- **Engine identity of a vendored pydra (#1130, §4.1).** A copy of pydra vendored in another
+  package may declare `pydra: <version>@<commit>` and pydra's requirements in a generated
+  `utils/_engine.py`. Its modules are then recorded under that identity, not under the vendoring
+  distribution. If an installed pydra is reached beside the declared one, `pydra` is recorded as
+  unknown, so the result is reused by no other process. Checksums: unchanged. Only the context of
+  a vendored copy changes.
+- **Unkeyed providers recorded in the clear (#1132, §3.1).** Once a task has a provider declared
+  unkeyed (RFC 0005 §3.1), `task.provided` is the mapping of provided fields to provider names,
+  with `""` for each unkeyed one, rather than its `py@1` digest. An empty provider name is
+  refused. Checksums: unchanged for tasks whose providers are all keyed.
+- **Inputs named like a task-level digest.** The digests of a task's providers and of its
+  batched callable are kept apart from the per-field digests, under names no field can have. An
+  input named `Provided` or `Batched` is now keyed. Before, it was silently dropped. Checksums:
+  only tasks with such an input move.
+- **Class attributes as defined (§4.2).** `class@1` leaves out the value of an attribute that
+  the class body assigns a literal, since its `ast@1` code already carries it, so mutating such
+  an attribute at run time (an instance counter) does not move the checksum. A computed
+  attribute is hashed as it was at the class's first digest in the process, so a mutation made
+  before that digest is hashed and one made after it is not.
+  `__pydra_unhashed__ = ("name", ...)` leaves named attributes out, and naming one the class
+  does not define is an error. A class pickled by value carries the names of its literal
+  attributes with its encoding. Checksums: classes with literal attributes move once.
+- **What names a slot (§3.2, with RFC 0003).** A recorded tool's `path` and `owner` are recorded
+  only. The slot and both reuse policies compare each tool by `executable`, `found` and
+  `sha256`, and `ExactReuse` compares no recorded-only field. Checksums: unchanged. Slot names
+  of native shell tasks move once.
