@@ -831,30 +831,42 @@ def test_the_cap_of_a_batching_executor_spans_nested_workflows(tmp_path):
     assert worker.peak <= 2 and sum(worker.calls) == 12
 
 
-@pytest.mark.parametrize("worker", ["debug", "cf"])
-def test_max_concurrent_leaves_a_worker_without_a_scheduler_uncapped(
-    tmp_path, monkeypatch, worker
-):
-    """``max_concurrent`` bounds a scheduler worker's submissions only: a local worker is
-    handed every ready job at once"""
-    limits, handed = [], []
-    real = GraphRunner.ready
+class LocalWorker(base.Worker):
+    """An asynchronous worker without a scheduler; records how many jobs it runs at once"""
 
-    def ready(self, limit=None):
-        limits.append(limit)
-        rnd = real(self, limit)
-        handed.append(len(rnd.dispatch))
-        return rnd
+    _plugin_name = "local-worker"
 
-    monkeypatch.setattr(GraphRunner, "ready", ready)
-    extra = {"n_procs": 2} if worker == "cf" else {}
-    with Submitter(
-        worker=worker, cache_root=tmp_path, max_concurrent=1, **extra
-    ) as sub:
+    def __init__(self):
+        super().__init__()
+        self.running = 0
+        self.peak = 0
+
+    async def run(self, job, rerun=False):
+        self.running += 1
+        self.peak = max(self.peak, self.running)
+        for _ in range(10):  # let any other job the executor started run alongside
+            await asyncio.sleep(0)
+        result = job.run(rerun=rerun)
+        self.running -= 1
+        return result
+
+
+@pytest.mark.timeout(60, method="thread")
+def test_max_concurrent_caps_a_worker_without_a_scheduler(tmp_path):
+    """A local worker runs at most ``max_concurrent`` jobs at once"""
+    worker = LocalWorker()
+    with Submitter(worker=worker, cache_root=tmp_path, max_concurrent=2) as sub:
         result = sub(Split6(xs=list(range(6))))
-    assert not result.errored
-    assert limits and set(limits) == {None}
-    assert max(handed) == 6
+    assert not result.errored and result.outputs.out == [1, 2, 3, 4, 5, 6]
+    assert worker.peak == 2
+
+
+@pytest.mark.timeout(60, method="thread")
+def test_an_uncapped_worker_without_a_scheduler_runs_every_ready_job(tmp_path):
+    worker = LocalWorker()
+    with Submitter(worker=worker, cache_root=tmp_path) as sub:
+        result = sub(Split6(xs=list(range(6))))
+    assert not result.errored and worker.peak == 6
 
 
 class HoldsJobs(base.Worker):

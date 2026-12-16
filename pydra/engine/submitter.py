@@ -141,12 +141,11 @@ class Submitter:
         to them with code execution as the reading user: only list caches whose
         writers you trust
     max_concurrent: int | float, optional
-        The most jobs each scheduler worker (slurm, sge) has submitted or queued at once,
-        to stay within the scheduler's job limits; by default float("inf") (no cap). A
-        scheduler job counts once, and each task of an array counts once, as the
-        scheduler counts it. It does not limit other workers, warm pools or the jobs of
-        a batched call: their concurrency is the worker's own (``n_procs``, a pool's
-        workers per device and batch size)
+        The most jobs each worker runs at once, by default float("inf") (no cap). For a
+        scheduler worker (slurm, sge) it is the most submitted or queued at once, each
+        scheduler job and each task of an array counted once, as the scheduler counts
+        it. It does not limit warm pools or the jobs of a batched call: their
+        concurrency is the pool's own (workers per device and batch size)
     audit_flags : AuditFlag, optional
         Configure provenance tracking. available flags: :class:`~pydra.utils.messenger.AuditFlag`
         Default is no provenance tracking.
