@@ -1,6 +1,7 @@
 """Generic object hashing dispatch"""
 
 import builtins
+import contextlib
 import dataclasses
 import json
 import sys
@@ -63,13 +64,15 @@ class _LRUCache:
         self._lock = threading.Lock()
 
     def get(self, key: ty.Hashable) -> ty.Any:
-        """The value of `key`, or None if it is not held"""
+        """The value of `key`, or None if it is not held. One lookup finds it: a key
+        holding a weak reference may stop comparing equal, when its referent is
+        collected, between two lookups"""
         with self._lock:
-            try:
-                self._items.move_to_end(key)
-            except KeyError:
-                return None
-            return self._items[key]
+            value = self._items.get(key)
+            if value is not None:
+                with contextlib.suppress(KeyError):
+                    self._items.move_to_end(key)
+            return value
 
     def put(self, key: ty.Hashable, value: ty.Any) -> None:
         with self._lock:

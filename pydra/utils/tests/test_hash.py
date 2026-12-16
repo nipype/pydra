@@ -2192,3 +2192,40 @@ def test_by_value_function_hashed_first_keeps_its_hash_in_another_process(
             env={**os.environ, "PYTHONHASHSEED": "random"},
         )
         assert result.stdout.decode().strip() == expected
+
+
+def test_a_cache_key_whose_referent_is_collected_during_the_lookup_is_a_hit_or_a_miss():
+    """A key holding a weak reference stops comparing equal once its referent is
+    collected; a lookup that sees the referent die midway returns what it found, never
+    raises"""
+    import gc
+    import weakref
+
+    from pydra.utils.hash import _LRUCache
+
+    class Code:
+        pass
+
+    held = [Code()]
+
+    class Key:
+        """Compares by its referent; the first comparison collects the referent"""
+
+        def __init__(self, ref):
+            self.ref = ref
+
+        def __hash__(self):
+            return 1
+
+        def __eq__(self, other):
+            alive = self.ref() is not None and self.ref() is other.ref()
+            if held:
+                held.clear()
+                gc.collect()
+            return alive
+
+    cache = _LRUCache(4)
+    cache.put(Key(weakref.ref(held[0])), "stamp")
+    key = Key(weakref.ref(held[0]))
+    found = cache.get(key)  # outside an assert, which would keep the referent alive
+    assert found in ("stamp", None)
