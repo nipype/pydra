@@ -9,7 +9,7 @@ from pydra.engine.absent import Absent
 from pydra.engine.runner import Failed, GraphRunner
 from pydra.engine.submitter import Submitter
 from pydra.engine.workflow import Workflow
-from pydra.engine.state import PydraStateError
+from pydra.engine.state import PydraStateError, group_axis
 from pydra.engine.tests.test_readiness import BadInput
 
 
@@ -1911,3 +1911,286 @@ def test_unalignable_pairing_is_a_node_error(wf, submitter):
     assert z.mode == "error" and not z.tasks
     (entry,) = [e for e in runner.entries if e.job_name == "Z"]
     assert entry.phase == "resolution" and "PydraStateError" in entry.exception_type
+
+
+# ----------------------------------------------------------------------------------
+# A combiner that groups a split field (``combine(..., by=)``)
+
+ROWS = list("abcd")
+BY = [1, 0, 1, 0]  # group 0 holds rows 1 and 3, group 1 rows 0 and 2
+MEMBERS = [[i for i, p in enumerate(BY) if p == g] for g in range(2)]
+
+
+@python.define
+def Title(x: str) -> str:
+    return f"t:{x}"
+
+
+@python.define
+def TitleFailB(x: str) -> str:
+    if x == "b":
+        raise ValueError("row b failed")
+    return f"t:{x}"
+
+
+@python.define
+def TitleAbsentB(x: str) -> str:
+    return Absent(cause="no-b", source="TitleAbsentB") if x == "b" else f"t:{x}"
+
+
+@python.define
+def Same(x: str) -> str:
+    return x
+
+
+@python.define
+def SameL(x: list[str]) -> list[str]:
+    return x
+
+
+@python.define
+def Join(values: list[str]) -> str:
+    return "+".join(values)
+
+
+@python.define(inputs={"values": python.arg(type=list[str], absent="accept")})
+def JoinAccept(values) -> str:
+    return "+".join("-" if isinstance(v, Absent) else v for v in values)
+
+
+@python.define(inputs={"values": python.arg(type=list[str], absent="drop")})
+def JoinDrop(values) -> str:
+    return "+".join(values)
+
+
+@python.define
+def JoinNested(values: list[list[str]]) -> str:
+    return "+".join(v for vs in values for v in vs)
+
+
+@python.define
+def Pair(a: str, b: str) -> str:
+    return f"{a}|{b}"
+
+
+def _over(title, join, by):
+    """rec -> a copy grouped by ``by`` -> one reader per group"""
+
+    def build(rows: list[str]):
+        rec = workflow.add(title().split("x", x=rows), name="rec")
+        if by is None:
+            g = workflow.add(Same(x=rec.out).combine("rec.x"), name="g")
+        else:
+            g = workflow.add(
+                Same(x=rec.out).combine("rec.x", by={"rec.x": by}), name="g"
+            )
+        j = workflow.add(join(values=g.out), name="j")
+        return j.out
+
+    build.__name__ = f"Over_{title.__name__}_{join.__name__}_{by is not None}"
+    return workflow.define(build)
+
+
+Over = _over(Title, Join, BY)
+OverFail = _over(TitleFailB, Join, BY)
+OverAbsent = {j: _over(TitleAbsentB, j, BY) for j in (Join, JoinAccept, JoinDrop)}
+Gathered = {j: _over(TitleAbsentB, j, None) for j in (Join, JoinAccept, JoinDrop)}
+
+
+def _ran(runner, name):
+    """Each successful element of node ``name`` by state index"""
+    node = runner.exec_graph[name]
+    return {
+        k: runner.store.read_result(j).outputs.out
+        for k, j in node._tasks.items()
+        if j is not None and k in node.successful
+    }
+
+
+def test_group_by_reader_reads_each_group_in_element_order(submitter):
+    runner = runner_for(submitter, Over(rows=ROWS))
+    held = drain(runner, keep=lambda j: j.name == "j")
+    assert sorted(j.state_index for j in held) == [0, 1]
+    for job in held:
+        assert _reads(runner, job) == {
+            "values": [("g", i) for i in MEMBERS[job.state_index]]
+        }
+        finish(runner, job)
+    drain(runner)
+    assert runner.done and not runner.failed
+    assert outputs(runner) == ["t:b+t:d", "t:a+t:c"]
+    assert runner.exec_graph["g"].mode == "static"
+
+
+def test_group_released_when_its_members_finish(submitter):
+    """the rows of group 1 are held back: group 0's reader runs meanwhile"""
+    runner = runner_for(submitter, Over(rows=ROWS))
+    held = drain(runner, keep=lambda j: j.name == "rec" and j.state_index in MEMBERS[1])
+    assert _ran(runner, "j") == {0: "t:b+t:d"}
+    for job in held:
+        finish(runner, job)
+    drain(runner)
+    assert _ran(runner, "j") == {0: "t:b+t:d", 1: "t:a+t:c"}
+
+
+def test_failed_member_fails_only_its_group(submitter):
+    runner = runner_for(submitter, OverFail(rows=ROWS))
+    assert _unrunnable_of(runner, "j") == [0]
+    assert runner.done and runner.failed and runner.stuck() is None
+    assert _ran(runner, "j") == {1: "t:a+t:c"}
+
+
+@pytest.mark.parametrize("join", [Join, JoinAccept, JoinDrop])
+def test_absent_member_follows_the_readers_mode(join, submitter):
+    """group g reads as the whole-combined read of the rows of g alone"""
+
+    def plain(o):
+        return o.cause if isinstance(o, Absent) else o
+
+    out = submitter(OverAbsent[join](rows=ROWS)).outputs.out
+    oracle = [
+        submitter(Gathered[join](rows=[ROWS[i] for i in m])).outputs.out
+        for m in MEMBERS
+    ]
+    assert [plain(o) for o in out] == [plain(o) for o in oracle]
+
+
+AXIS = group_axis("rec.x", BY)
+SESSIONS = [0, 1, 2, 0, 1, 2]
+S_AXIS = group_axis("rec.x", SESSIONS)
+
+
+@workflow.define
+def WholeOfGroups(rows: list[str]):
+    rec = workflow.add(Title().split("x", x=rows), name="rec")
+    g = workflow.add(Same(x=rec.out).combine("rec.x", by={"rec.x": BY}), name="g")
+    j = workflow.add(Join(values=g.out).combine(AXIS), name="j")
+    return j.out
+
+
+@workflow.define
+def GroupsOfGroups(rows: list[str]):
+    rec = workflow.add(Title().split("x", x=rows), name="rec")
+    g = workflow.add(Same(x=rec.out).combine("rec.x", by={"rec.x": SESSIONS}), name="g")
+    h = workflow.add(SameL(x=g.out).combine(S_AXIS, by={S_AXIS: [1, 0, 1]}), name="h")
+    j = workflow.add(JoinNested(values=h.out), name="j")
+    return j.out
+
+
+@workflow.define
+def SplitBelowGroups(rows: list[str]):
+    rec = workflow.add(Title().split("x", x=rows), name="rec")
+    g = workflow.add(Same(x=rec.out).combine("rec.x", by={"rec.x": BY}), name="g")
+    m = workflow.add(SameL(x=g.out), name="m")
+    k = workflow.add(Same().split("x", x=m.out), name="k")
+    return k.out
+
+
+def _two_groupings(splitter):
+    def build(rows: list[str]):
+        rec = workflow.add(Title().split("x", x=rows), name="rec")
+        ga = workflow.add(Same(x=rec.out).combine("rec.x", by={"rec.x": BY}), name="ga")
+        gb = workflow.add(Same(x=rec.out).combine("rec.x", by={"rec.x": BY}), name="gb")
+        if splitter:
+            pair = PairL(a=ga.out, b=gb.out).split(splitter)
+        else:
+            pair = PairL(a=ga.out, b=gb.out)
+        z = workflow.add(pair, name="z")
+        return z.out
+
+    build.__name__ = f"TwoGroupings_{bool(splitter)}"
+    return workflow.define(build)
+
+
+@python.define
+def PairL(a: list[str], b: list[str]) -> str:
+    return "+".join(a) + "|" + "+".join(b)
+
+
+def test_group_axis_is_a_split_field(submitter):
+    assert submitter(WholeOfGroups(rows=ROWS)).outputs.out == ["t:b+t:d", "t:a+t:c"]
+    rows6 = [str(i) for i in range(6)]
+    assert submitter(GroupsOfGroups(rows=rows6)).outputs.out == [
+        "t:1+t:4",
+        "t:0+t:3+t:2+t:5",
+    ]
+    runner = runner_for(submitter, SplitBelowGroups(rows=ROWS))
+    drain(runner)
+    assert runner.exec_graph["k"].mode == "partial"
+    assert _ran(runner, "k") == {
+        (0, 0): "t:b",
+        (0, 1): "t:d",
+        (1, 0): "t:a",
+        (1, 1): "t:c",
+    }
+    zipped = submitter(_two_groupings(("_ga", "_gb"))(rows=ROWS)).outputs.out
+    assert zipped == ["t:b+t:d|t:b+t:d", "t:a+t:c|t:a+t:c"]
+    product = submitter(_two_groupings(None)(rows=ROWS)).outputs.out
+    assert len(product) == 4
+
+
+def _group_with_source(n_rows, by):
+    def build(rows: list[str]):
+        rec = workflow.add(Title().split("x", x=rows), name="rec")
+        g = workflow.add(Same(x=rec.out).combine("rec.x", by={"rec.x": by}), name="g")
+        j = workflow.add(Join(values=g.out), name="j")
+        z = workflow.add(Pair(a=j.out, b=rec.out).split(("_j", "_rec")), name="z")
+        return z.out
+
+    build.__name__ = f"GroupWithSource{n_rows}"
+    return workflow.define(build)(rows=ROWS[:n_rows])
+
+
+@pytest.mark.parametrize("n_rows, by", [(4, BY), (2, [1, 0])], ids=["4-in-2", "2-in-2"])
+def test_scalar_splitter_over_a_group_and_its_source_is_refused(n_rows, by, submitter):
+    runner = runner_for(submitter, _group_with_source(n_rows, by))
+    drain(runner)
+    assert runner.done and runner.failed
+    z = runner.exec_graph["z"]
+    assert isinstance(z.errored[None], PydraStateError), z.errored
+    assert "lineage" in str(z.errored[None])
+
+
+# the checksum of ``Title().split(x=ROWS).combine("x")`` at the commit before grouping
+UNGROUPED_CHECKSUM = "8488934da29ca5c96e329e0c60883f68"
+
+
+def test_group_by_leaves_checksums(submitter):
+    from pydra.utils.hash import hash_function
+
+    plain = Title().split(x=ROWS).combine("x")
+    grouped = Title().split(x=ROWS).combine("x", by={"x": BY})
+    other = Title().split(x=ROWS).combine("x", by={"x": [0, 1, 1, 0]})
+    assert grouped._element_checksums() == plain._element_checksums()
+    assert hash_function(plain) == UNGROUPED_CHECKSUM
+    assert len({hash_function(t) for t in (plain, grouped, other)}) == 3
+
+    def g_checksums(wf):
+        runner = runner_for(submitter, wf(rows=ROWS))
+        drain(runner)
+        return [j.checksum for j in runner.exec_graph["g"]._tasks.values()]
+
+    assert g_checksums(Over) == g_checksums(_over(Title, Join, None))
+
+
+def test_group_by_on_a_top_level_task(any_worker, tmp_path):
+    task = Title().split(x=ROWS).combine("x", by={"x": BY})
+    out = task(worker=any_worker, cache_root=tmp_path).out
+    assert out == [["t:b", "t:d"], ["t:a", "t:c"]]
+
+
+@workflow.define
+def GroupPartial(x: list[int]):
+    a = workflow.add(L().split("x", x=x), name="A")
+    b = workflow.add(Inc().split("x", x=a.out), name="B")
+    c = workflow.add(Ident(x=b.out).combine("B.x"), name="C")
+    g = workflow.add(IdentL(x=c.out).combine("A.x", by={"A.x": [1, 0, 1]}), name="G")
+    return g.out
+
+
+def test_group_by_on_a_partial_node_is_a_node_error(submitter):
+    runner = runner_for(submitter, GroupPartial(x=[1, 2, 3]))
+    drain(runner)
+    assert runner.done and runner.failed
+    g = runner.exec_graph["G"]
+    assert g.mode == "error" and isinstance(g.errored[None], PydraStateError)
