@@ -259,7 +259,7 @@ def test_node_error_writes_error_json_publishes_nothing(tmp_path, lease):
     assert inner.committed is None
     assert inner.error_file.name == "_error.json" and inner.error_file.is_file()
     names = {(e.job_name, e.phase) for e in runner.entries}
-    assert ("inner", "run") in names
+    assert ("inner", "nodes") in names
 
 
 def test_workflow_error_json_in_own_attempt_dir(tmp_path):
