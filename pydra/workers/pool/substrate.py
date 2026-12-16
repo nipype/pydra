@@ -239,8 +239,12 @@ class Attachment:
     pool_settings: PoolSettings | None = None  # the settings the pool's workers run on
 
 
-def worker_argv(python: str, at: Attachment, cls: WorkerClass, token: str) -> list[str]:
-    """The command that runs one substrate-started worker of ``cls`` for the pool ``at`` names."""
+def worker_argv(
+    python: str, at: Attachment, cls: WorkerClass, token: str, share: int | None = None
+) -> list[str]:
+    """The command that runs one substrate-started worker of ``cls`` for the pool ``at`` names;
+    ``share`` is the number of workers sharing its allocation, where the substrate knows it.
+    """
     argv = [
         python,
         "-m",
@@ -255,6 +259,8 @@ def worker_argv(python: str, at: Attachment, cls: WorkerClass, token: str) -> li
         "--token",
         token,
     ]
+    if share is not None:
+        argv += ["--share", str(share)]
     for provider in at.providers:
         argv += ["--provider", provider]
     if at.codec is not None:
@@ -583,7 +589,8 @@ class SlurmSubstrate:
     class naming an option the substrate sets itself cannot start. The substrate does not set
     ``CUDA_VISIBLE_DEVICES``. Up to ``workers_per_device`` workers share one job, which asks the
     class's GPUs once and its CPUs and memory per worker. A class's ``env`` is set, by ``env``,
-    in front of each worker command, over the job's environment.
+    in front of each worker command, over the job's environment. Each worker is told how many
+    workers share the job (``--share``), and fills an unset ``mem`` with that share of it.
 
     `live` lists this pool's jobs from the process's shared queue listing, including jobs it did not
     record (a late submission, a worker an earlier coordinator started), which count toward the
@@ -787,7 +794,8 @@ class SlurmSubstrate:
                 args.append(f"--{key}={value}" if value != "" else f"--{key}")
         env = ["env", *(f"{k}={v}" for k, v in cls.env.items())] if cls.env else []
         commands = [
-            shlex.join([*env, *worker_argv(self.python, at, cls, t)]) for t in tokens
+            shlex.join([*env, *worker_argv(self.python, at, cls, t, workers)])
+            for t in tokens
         ]
         if workers == 1:
             return [*args, "--wrap", commands[0]]
