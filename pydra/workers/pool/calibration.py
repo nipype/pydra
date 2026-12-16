@@ -431,13 +431,23 @@ class DirectoryCalibration:
     root : Path
     min_samples : int
         Warm samples a memory fit needs; fewer give None (unmeasured).
+    max_samples : int
+        The newest warm samples a memory fit uses: the Theil–Sen fit is quadratic in them.
     """
 
-    def __init__(self, root: os.PathLike, min_samples: int = 3):
+    def __init__(self, root: os.PathLike, min_samples: int = 3, max_samples: int = 500):
         if min_samples < 1:
             raise ValueError(f"min_samples must be positive, not {min_samples!r}")
+        if max_samples < min_samples:
+            raise ValueError(
+                f"max_samples ({max_samples!r}) must be at least min_samples "
+                f"({min_samples!r})"
+            )
         self.root = Path(root)
         self.min_samples = min_samples
+        self.max_samples = max_samples
+        # each memory fit, with the state of the sample files it was made from
+        self._fits: dict[tuple, tuple[tuple, MemoryFit | None]] = {}
 
     def __repr__(self) -> str:
         return f"DirectoryCalibration({str(self.root)!r})"
@@ -512,9 +522,25 @@ class DirectoryCalibration:
     def parity(self, key: str) -> list[ParityRecord]:
         return self._parsed(key, "parity", ParityRecord.from_json)
 
+    def _samples_dir(self, key: str, hardware: HardwareClass) -> Path:
+        return self.root / _safe(key) / hardware_key(hardware) / "samples"
+
+    def _samples_state(self, key: str, hardware: HardwareClass) -> tuple:
+        """The name, size and modification time of each samples file of ``key`` on ``hardware``"""
+        where = self._samples_dir(key, hardware)
+        try:
+            entries = sorted(
+                (e.name, e.stat().st_size, e.stat().st_mtime_ns)
+                for e in os.scandir(where)
+                if e.name.endswith(".jsonl")
+            )
+        except FileNotFoundError:
+            return ()
+        return tuple(entries)
+
     def samples(self, key: str, hardware: HardwareClass) -> list[Sample]:
         """Every sample of ``key`` on ``hardware``."""
-        where = self.root / _safe(key) / hardware_key(hardware) / "samples"
+        where = self._samples_dir(key, hardware)
         try:
             names = sorted(n for n in os.listdir(where) if n.endswith(".jsonl"))
         except FileNotFoundError:
@@ -558,10 +584,24 @@ class DirectoryCalibration:
         A sample without a measured peak is not used, and with none there is no fit. The resident
         bytes are the least seen. ``m1`` is the Theil–Sen slope over the samples whose units are known,
         None with fewer than two distinct units (``m0`` is then the median excess); a negative slope,
-        or fewer than ``min_samples`` samples, gives None.
+        or fewer than ``min_samples`` samples, gives None. Only the newest ``max_samples`` are
+        fitted, and the fit is kept until a samples file changes.
         """
+        memo = (key, hardware_key(hardware), bool(hardware.gpus), task)
+        state = self._samples_state(key, hardware)
+        kept = self._fits.get(memo)
+        if kept is not None and kept[0] == state:
+            return kept[1]
+        fit = self._memory(key, hardware, task)
+        self._fits[memo] = state, fit
+        return fit
+
+    def _memory(
+        self, key: str, hardware: HardwareClass, task: str | None
+    ) -> MemoryFit | None:
         rows: list[tuple[float | None, int, int]] = []
-        for s in self._warm(key, hardware, task):
+        warm = sorted(self._warm(key, hardware, task), key=lambda s: s.ended)
+        for s in warm[-self.max_samples :]:
             if hardware.gpus:
                 if s.device_bytes is None or s.device_peak_bytes is None:
                     continue

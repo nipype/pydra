@@ -604,6 +604,56 @@ def test_memory_fit_takes_warm_lone_measured_samples(tmp_path):
     assert flat.unfit("k") == []
 
 
+def test_memory_fits_once_until_a_sample_is_added(tmp_path, monkeypatch):
+    """The fit is kept while the sample files are unchanged, and made again when a sample is
+    added"""
+    from pydra.workers.pool import calibration
+
+    fits = []
+    theil_sen = calibration._theil_sen
+    monkeypatch.setattr(
+        calibration, "_theil_sen", lambda points: fits.append(1) or theil_sen(points)
+    )
+    cls = _class("cpu", mem=8 * GB)
+    cal = DirectoryCalibration(tmp_path / "cal")
+
+    def add(units):
+        cal.record(
+            attrs_evolve_sample(
+                resident=1000, peak=1000 + int(units), units=units, key="k", cls=cls
+            )
+        )
+
+    for units in (1.0, 2.0, 3.0):
+        add(units)
+    first = cal.memory("k", hardware_of(cls))
+    assert cal.memory("k", hardware_of(cls)) == first and len(fits) == 1
+    add(4.0)
+    assert cal.memory("k", hardware_of(cls)).n == 4 and len(fits) == 2
+
+
+def test_memory_fits_the_newest_max_samples(tmp_path):
+    """Only the newest ``max_samples`` warm samples are fitted"""
+    import attrs
+
+    cls = _class("cpu", mem=8 * GB)
+    cal = DirectoryCalibration(tmp_path / "cal", max_samples=3)
+    older, newer = 100, 10  # the per-unit bytes of the older and the newer samples
+    for ended, (slope, units) in enumerate(
+        [(older, u) for u in (1, 2, 3)] + [(newer, u) for u in (1, 2, 3)]
+    ):
+        sample = attrs_evolve_sample(
+            resident=1000,
+            peak=1000 + slope * units,
+            units=float(units),
+            key="k",
+            cls=cls,
+        )
+        cal.record(attrs.evolve(sample, ended=float(ended)))
+    fit = cal.memory("k", hardware_of(cls))
+    assert fit.n == 3 and round(fit.m1, 6) == newer
+
+
 def test_no_device_peak_is_no_device_fit(measured, tmp_path):
     """A GPU worker's samples without a measured device peak give no device fit: a job declaring 30G is not placed on a 24G L4 because ten gigabytes
     were seen resident there; with measured peaks the fit judges."""
