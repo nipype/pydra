@@ -383,15 +383,25 @@ def _value_modules(value: ty.Any, modules: set[str]) -> None:
         seen.add(id(value))
 
 
+def input_value_modules(task: "Task") -> set[str]:
+    """The modules of the types of ``task``'s keyed input values (`_value_modules`): an
+    unkeyed input cannot change the result, so its value's type is not reached"""
+    from pydra.compose.base.field import is_keyed
+
+    modules: set[str] = set()
+    for field in get_fields(task):
+        if field.name != task._executor_name and is_keyed(task, field):
+            _value_modules(getattr(task, field.name), modules)
+    return modules
+
+
 def reached_modules(task: "Task") -> set[str] | None:
     """The library modules the task reaches: those of its class and bases, of the
     library code its function reaches at the ``"user"`` tier (collected while its
     checksum was computed, or walked again if it was not computed at that tier) and of
     the types of its input values. None if they cannot be determined."""
     modules = {klass.__module__ for klass in type(task).__mro__}
-    for field in get_fields(task):
-        if field.name != task._executor_name:
-            _value_modules(getattr(task, field.name), modules)
+    modules |= input_value_modules(task)
     executor = getattr(task, task._executor_name or "", None)
     if isinstance(executor, types.FunctionType):
         walked = (

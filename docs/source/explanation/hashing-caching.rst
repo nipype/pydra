@@ -275,10 +275,11 @@ Inputs left out of the checksum
 An input of a Python task declared ``python.arg(keyed=False)`` is passed to the function
 as any input is, and is carried with the job to the worker that runs it, but it is left out
 of the identity record: its digest is not in ``inputs`` and its type adds nothing to
-``task.values``. Jobs that differ only in it have one checksum, so one of them runs and the
-others take its result. Declaring it is the author's assertion that the value cannot change
-the result, such as a placement hint or a logging setting; a value that can change the
-result must stay keyed.
+``task.values`` or to the context's ``packages``. Jobs that differ only in it have one
+checksum and one slot, so one of them runs and the others take its result. Declaring it is
+the author's assertion that the value cannot change the result, such as a placement hint or
+a logging setting; a value that can change the result must stay keyed. A task cannot be
+split over an unkeyed input: that raises :class:`~pydra.compose.base.UnkeyedInputError`.
 
 Only Python tasks accept unkeyed inputs. Defining a shell or a workflow task with any input
 declared ``keyed=False``, whatever field class declares it, raises

@@ -431,15 +431,36 @@ def test_jobs_differing_only_in_unkeyed_input_are_twins(tmp_path):
     runs = tmp_path / "runs"
     runs.mkdir()
 
-    @workflow.define
-    def Twins(notes: list, where: str) -> list:
-        return workflow.add(Carried(a=1, where=where).split(note=notes)).out
+    @workflow.define(outputs=["x", "y"])
+    def Twins(where: str) -> tuple[ty.Any, ty.Any]:
+        x = workflow.add(Carried(a=1, note="x", where=where), name="x")
+        y = workflow.add(Carried(a=1, note="y", where=where), name="y")
+        return x.out, y.out
 
-    outputs = Twins(notes=["x", "y"], where=str(runs))(
-        cache_root=tmp_path / "cache", worker="debug"
-    )
+    outputs = Twins(where=str(runs))(cache_root=tmp_path / "cache", worker="debug")
     assert len(list(runs.iterdir())) == 1
-    assert outputs.out in (["x", "x"], ["y", "y"])
+    assert (outputs.x, outputs.y) in (("x", "x"), ("y", "y"))
+
+
+def test_a_split_over_an_unkeyed_input_is_refused():
+    """Splitting over a value asserts that it changes the result, which ``keyed=False``
+    denies: every element would have one checksum and take one element's result"""
+    from pydra.compose.base import UnkeyedInputError
+
+    with pytest.raises(UnkeyedInputError, match=r"\['note'\].*keyed=False"):
+        _carried_task()(a=1).split(note=[1, 2, 3])
+    _carried_task()(note=0).split(a=[1, 2, 3])  # a keyed input splits
+
+
+def test_an_unkeyed_value_leaves_the_context_packages():
+    """An unkeyed value's type does not reach the context, so jobs that differ only in it
+    share a slot"""
+    from pydra.engine.context import reached_modules
+
+    Carried = _carried_task()
+    assert reached_modules(Carried(a=1, note=None)) == reached_modules(
+        Carried(a=1, note=numpy.zeros(1))
+    )
 
 
 def test_unkeyed_input_reaches_the_worker(any_worker, tmp_path):

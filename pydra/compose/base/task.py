@@ -19,7 +19,7 @@ from pydra.utils.general import (
     attrs_values,
 )
 from pydra.utils.hash import Cache, TaskFunction, hash_single, register_serializer
-from .field import Field, Arg, Out, is_keyed
+from .field import Field, Arg, Out, UnkeyedInputError, is_keyed
 
 if ty.TYPE_CHECKING:
     from pydra.engine.job import Job
@@ -357,6 +357,15 @@ class Task(ty.Generic[OutputsType]):
         else:
             # If no splitter is provided, use the names of the inputs as combinatorial splitter
             split_names = splitter = list(inputs)
+        fields = get_fields(self)
+        if unkeyed := sorted(
+            n for n in split_names if n in fields and not is_keyed(self, fields[n])
+        ):
+            raise UnkeyedInputError(
+                f"{type(self).__name__} cannot be split over {unkeyed}: they are declared "
+                "keyed=False, so every element would have one checksum and take one "
+                "element's result. Declare them keyed to split over them"
+            )
         for field_name in container_ndim or []:
             if field_name not in split_names:
                 raise ValueError(

@@ -210,13 +210,9 @@ def library_values(task: "Task") -> list[str]:
     library or the engine, of user code, of no single distribution (the context records it
     as unknown), or with an unversioned registered digest is left out, as are the values of
     unkeyed inputs."""
-    from pydra.compose.base.field import is_keyed
-    from pydra.engine.context import _value_modules
+    from pydra.engine.context import input_value_modules
 
-    modules: set[str] = set()
-    for field in get_fields(task):
-        if field.name != task._executor_name and is_keyed(task, field):
-            _value_modules(getattr(task, field.name), modules)
+    modules = input_value_modules(task)
     owners = {
         o
         for m in modules
