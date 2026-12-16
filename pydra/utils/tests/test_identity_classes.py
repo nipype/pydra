@@ -640,9 +640,9 @@ print(json.dumps({
 """
 
 ENUM_GOLDEN = {
-    "class": "class@1:3c354204c51f4cef19126e2aa20b8814ed95c5cd68debab2fa33fbf02a133159",
-    "type": "type@1:604799f13920222af5cb6fbb55ad31efb7708cf311ea8ef107709dcf71fd9fca",
-    "input": "py@1:de3b874f1b6c31d77d80cd05058b163f",
+    "class": "class@1:43628a3420ea9ae68685a4e1a997048f933e54d7820e35d60d5a3f220afde774",
+    "type": "type@1:d70f01555fee1f8b07c494f4fd94619431e06df545fa02ad2a68ad0320f1074e",
+    "input": "py@1:fdd805a3bc26f7f52f4418c8ea39dc1e",
 }
 
 
@@ -988,9 +988,9 @@ def test_annotated_class_digest_ignores_comments_and_line_numbers(tmp_path):
 
 # equal on 3.11, 3.12, 3.13, 3.14 and 3.15
 ANNOTATED_GOLDEN = {
-    "point": "class@1:8ffc7c649507d0bd75fc401285c1fa754915991fc1377e0d3050e611b6adb2cb",
-    "plain": "class@1:8b306e9d52580909f8a6dd20e280b201014a83bcb1ec521204eb675b23f9cacc",
-    "point_type": "type@1:df5c8552ce10899ad12ceb2121c858a022cfa72b50c71a9d9939298cafcf6dfe",
+    "point": "class@1:80835a0969d4de9ffa2c372ca3274f648d113b75bd368e2505d0f3ed36107ebb",
+    "plain": "class@1:acb16c123d662ed93c99cac88d6aad74b941974eb54d8d75bfc1149d768cd6a8",
+    "point_type": "type@1:557e3fd71e9fb16b7fb89296b3f1467024ac0a0469b522d3fcaf87a503c65d16",
 }
 
 
@@ -1456,3 +1456,97 @@ def make_twice(value, first):
 
 def test_definitions_of_one_name_with_different_attributes_differ():
     assert class_digest(make_twice(1, True)) != class_digest(make_twice(1, False))
+
+
+# -- class attributes as defined -------------------------------------------------------------------
+
+
+class Counted:
+    count = 0
+    seen = []
+
+    def __init__(self, x):
+        self.x = x
+        Counted.count += 1
+        Counted.seen.append(x)
+
+
+@python.define
+def ReadCounted(m: Counted) -> int:
+    return m.x
+
+
+def test_mutating_a_literal_class_attribute_leaves_the_checksum():
+    first = ReadCounted(m=Counted(1))._checksum
+    assert ReadCounted(m=Counted(1))._checksum == first
+
+
+class ConfigA:
+    config = {"rate": 16000}
+
+
+class ConfigB:
+    config = {"rate": 8000}
+
+
+def test_classes_whose_literal_config_differs_differ():
+    assert class_digest(ConfigA) != class_digest(ConfigB)
+
+
+def made_config(rate):
+    return {"rate": rate}
+
+
+def make_computed(rate):
+    class Computed:
+        config = made_config(rate)
+
+    return Computed
+
+
+def test_a_computed_attribute_is_hashed_as_at_the_first_digest():
+    one, two = make_computed(1), make_computed(2)
+    assert class_digest(one) != class_digest(two)
+    before = class_digest(one)
+    one.config["rate"] = 2
+    assert class_digest(one) == before
+
+
+class Excluded:
+    __pydra_unhashed__ = ("handle",)
+    handle = made_config(0)
+
+
+def test_pydra_unhashed_leaves_an_attribute_out():
+    from pydra.utils.hash import _computed_attributes
+
+    assert _computed_attributes(Excluded) == []
+
+
+class Misnamed:
+    __pydra_unhashed__ = ("handle_typo",)
+    handle = made_config(0)
+
+
+def test_pydra_unhashed_naming_no_attribute_is_an_error():
+    with pytest.raises(AttributeError, match="handle_typo"):
+        class_digest(Misnamed)
+
+
+AGREE = """
+import json, sys
+sys.path.insert(0, {here!r})
+from test_identity_classes import ConfigA, Counted, make_computed
+from pydra.utils.hash import class_digest
+print(json.dumps([class_digest(c) for c in (ConfigA, Counted, make_computed(3))]))
+"""
+
+
+def test_two_processes_agree_when_nothing_mutates_before_the_first_digest():
+    here = str(Path(__file__).parent)
+    run = [sys.executable, "-c", AGREE.format(here=here)]
+    first, second = (
+        json.loads(subprocess.run(run, capture_output=True, check=True).stdout)
+        for _ in range(2)
+    )
+    assert first == second

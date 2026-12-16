@@ -1388,26 +1388,45 @@ def _cell_or_file(filename: str) -> bool:
     return filename in linecache.cache and not filename.startswith("<attrs generated")
 
 
-def _class_code(klass: type, cache: Cache) -> bytes:
-    """The encoded code of a class: the `ast@1` encoding of its definition, or the
-    encoded code of its functions when its source is not available"""
+def _class_source(klass: type) -> "tuple[str, list[str], int | None] | None":
+    """The source file, lines and mtime of `klass`'s definition, None if unavailable"""
     try:
         lines, _ = inspect.findsource(klass)
         source_file = inspect.getsourcefile(klass) or ""
     except (OSError, TypeError):
-        lines = None
-    if lines is not None:
-        try:
-            mtime_ns = os.stat(source_file).st_mtime_ns
-        except OSError:
-            mtime_ns = None
+        return None
+    try:
+        mtime_ns = os.stat(source_file).st_mtime_ns
+    except OSError:
+        mtime_ns = None
+    return source_file, lines, mtime_ns
+
+
+def _class_definition(klass: type) -> "ast.ClassDef | None":
+    """The definition `klass`'s code is encoded from: its node when every definition
+    of its qualified name in its source encodes alike, else None"""
+    source = _class_source(klass)
+    if source is None:
+        return None
+    nodes = _class_nodes(klass, source[0], source[1])
+    if not nodes or len({encode_ast(n) for n in nodes}) != 1:
+        return None
+    return nodes[0]
+
+
+def _class_code(klass: type, cache: Cache) -> bytes:
+    """The encoded code of a class: the `ast@1` encoding of its definition, or the
+    encoded code of its functions when its source is not available"""
+    source = _class_source(klass)
+    if source is not None:
+        source_file, _, mtime_ns = source
         cache_key = (source_file, mtime_ns, klass.__qualname__)
         cached = _function_bytes_cache.get(cache_key)
         if cached is not None:
             return cached
-        encodings = {encode_ast(n) for n in _class_nodes(klass, source_file, lines)}
-        if len(encodings) == 1:
-            result = f"class:{AST_ENCODING}:{encodings.pop()}".encode()
+        node = _class_definition(klass)
+        if node is not None:
+            result = f"class:{AST_ENCODING}:{encode_ast(node)}".encode()
             if mtime_ns is not None:
                 _function_bytes_cache.put(cache_key, result)
             return result
@@ -1450,6 +1469,60 @@ def _attribute_values(klass: type) -> list[tuple[str, ty.Any]]:
             if f.default is not attrs.NOTHING
         ]
     return values
+
+
+def _literal_attributes(klass: type) -> frozenset[str]:
+    """The names `klass`'s encoded definition binds only by assigning a literal at the
+    top of its body: its code carries their values as defined"""
+    node = _class_definition(klass)
+    if node is None:
+        return frozenset()
+    literal, computed = set(), set()
+    for stmt in node.body:
+        targets = (
+            stmt.targets
+            if isinstance(stmt, ast.Assign)
+            else [stmt.target] if isinstance(stmt, ast.AnnAssign) and stmt.value else []
+        )
+        if targets and all(isinstance(t, ast.Name) for t in targets):
+            try:
+                ast.literal_eval(stmt.value)
+            except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+                pass
+            else:
+                literal.update(t.id for t in targets)
+                continue
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue  # binds its own name; its body's names are not attributes
+        for sub in ast.walk(stmt):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                computed.add(sub.id)
+    return frozenset(literal - computed)
+
+
+UNHASHED = "__pydra_unhashed__"
+"""A class attribute naming the plain attributes `class_digest` leaves out"""
+
+
+def _computed_attributes(klass: type) -> list[tuple[str, ty.Any]]:
+    """The attribute values `class_digest` hashes: `_attribute_values` less those its
+    code carries (`_literal_attributes`) and those it names in ``__pydra_unhashed__``"""
+    unhashed = set(vars(klass).get(UNHASHED, ()))
+    missing = unhashed - set(vars(klass))
+    if missing:
+        raise AttributeError(
+            f"{klass.__qualname__}.{UNHASHED} names {sorted(missing)}, which it does not "
+            "define"
+        )
+    skip = unhashed | _literal_attributes(klass)
+    return [(n, v) for n, v in _attribute_values(klass) if n not in skip]
+
+
+# the hashed attributes of each class at its first digest in this process, by code-hash
+# tier: a later change to a class attribute leaves its digest as it was
+_attribute_snapshots: "weakref.WeakKeyDictionary[type, dict[str, bytes]]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
 class _Empty:
@@ -1990,13 +2063,28 @@ def _class_digest(klass: type, cache: Cache) -> str:
         h = sha256()
         for chunk in _CodeWalk(klass, cache, defaults=True):
             h.update(chunk)
-        for name, value in _attribute_values(klass):
-            h.update(b"attr:" + name.encode() + b"=")
-            h.update(hash_single(value, cache))
+        h.update(_attribute_bytes(klass, cache))
     finally:
         cache._classes_open.discard(klass)
     digest = cache.classes[klass] = f"class@1:{h.hexdigest()}"
     return digest
+
+
+def _attribute_bytes(klass: type, cache: Cache) -> bytes:
+    """The hashed `_computed_attributes` of `klass`, as at its first digest in this
+    process"""
+    try:
+        snapshots = _attribute_snapshots.setdefault(klass, {})
+    except TypeError:  # a class that cannot be weakly referenced is not snapshotted
+        snapshots = {}
+    tier = cache.code_hash or code_hash_default()
+    done = snapshots.get(tier)
+    if done is None:
+        done = snapshots[tier] = b"".join(
+            b"attr:" + name.encode() + b"=" + hash_single(value, cache)
+            for name, value in _computed_attributes(klass)
+        )
+    return done
 
 
 def class_digest(klass: type, code_hash: str | None = None) -> str:
@@ -2006,8 +2094,9 @@ def class_digest(klass: type, code_hash: str | None = None) -> str:
     its bases, walked as classes in turn, and the closures, globals and defaults of its
     methods, walked as functions, so a base class's method or a module-level helper a
     method calls is in it, and the values of its plain attributes whose assignment is
-    not a literal (`_computed_attributes`). `code_hash` is the tier of the walk
-    (`code_hash_default` when None)."""
+    not a literal, as at the class's first digest in the process
+    (`_computed_attributes`; ``__pydra_unhashed__ = ("name", ...)`` leaves attributes
+    out). `code_hash` is the tier of the walk (`code_hash_default` when None)."""
     return _class_digest(klass, Cache(code_hash=code_hash))
 
 
