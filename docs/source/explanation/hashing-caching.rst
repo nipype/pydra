@@ -113,6 +113,16 @@ The boundary has three consequences to be aware of:
   identified by its name, not its value, so changing it does not change the hash;
   pass such values as inputs.
 
+An instance of a user class is hashed with its class's code and the class attributes the
+code does not carry. An attribute assigned a literal in the class body (``count = 0``,
+``config = {"rate": 16000}``) is carried by the code, so changing its value at run time
+does not change the hash. An attribute computed in the class body
+(``config = make_config()``) is hashed as it was at the class's first digest in the
+process: a mutation made before that digest is hashed, and one made after it is not, so
+two processes agree only when neither mutates it before its first digest. Name
+attributes to leave out with ``__pydra_unhashed__ = ("name", ...)``; naming one the class
+does not define is an error.
+
 The walk of a function is memoised per process: it is reused while the source files it
 reached are unchanged and every name it reads still refers to the same object, and the
 values it reads are hashed again each time. Globals are read when the job is submitted,
