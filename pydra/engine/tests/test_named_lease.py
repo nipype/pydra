@@ -435,12 +435,26 @@ def test_deadline_stops_beating(tmp_path):
 
 
 @pytest.mark.timeout(120)
+def test_clearing_a_deadline_that_fired_reports_it(tmp_path):
+    """A deadline cleared after it passed does not resume beating: the clear reports
+    that it had fired, so the holder treats the call as expired"""
+    lease = take(tmp_path / "ticket.lease")
+    with BeaterClient(LeaseBeater()) as client:
+        client.hold(lease)
+        client.deadline(lease.token_dir, time.time() - 1)
+        assert client.wait_expired(lease.token_dir, 30)
+        assert client.deadline(lease.token_dir, None) is True
+        client.ack_expired(lease.token_dir)
+        client.release(lease.token_dir)
+
+
+@pytest.mark.timeout(120)
 def test_deadline_cleared_keeps_beating(tmp_path):
     lease = take(tmp_path / "ticket.lease")
     with BeaterClient(LeaseBeater()) as client:
         client.hold(lease)
         client.deadline(lease.token_dir, time.time() + 3)  # cleared well before
-        client.deadline(lease.token_dir, None)
+        assert client.deadline(lease.token_dir, None) is False
         assert not client.wait_expired(lease.token_dir, 4.0)
         assert lease.prove()
         client.release(lease.token_dir)

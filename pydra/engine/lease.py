@@ -1226,6 +1226,7 @@ class _Beaten:
     at: float | None = None
     payload: ty.Any = None
     kill_at: float | None = None
+    expired: bool = False
 
 
 @attrs.frozen
@@ -1401,6 +1402,7 @@ class _BeaterLoop:
             elif op == "deadline":
                 entry = self.dirs[key]
                 entry.at, entry.payload = message.get("at"), message.get("payload")
+                reply["expired"] = entry.expired
             elif op == "ack_expired":
                 if key in self.dirs:
                     self.dirs[key].kill_at = None
@@ -1466,6 +1468,7 @@ class _BeaterLoop:
 
     def expire(self, key: str, entry: _Beaten) -> None:
         entry.beating = False
+        entry.expired = True
         if self.on_expire is not None:
             try:
                 self.on_expire(entry.path, entry.payload)
@@ -1672,15 +1675,20 @@ class BeaterClient:
 
     def deadline(
         self, token_dir: Path, at: float | None, payload: ty.Any = None
-    ) -> None:
+    ) -> bool:
         """Set (or, with ``at=None``, clear) the time, as ``time.time()`` on this
         host, at which the beater stops beating ``token_dir``, runs
         ``on_expire(token_dir, payload)`` and sends ``expired``. ``payload`` is
-        JSON."""
+        JSON. Returns whether an earlier deadline had already expired the directory:
+        it is not beaten again, so the caller treats its call as expired and calls
+        `ack_expired`."""
         token_dir = Path(token_dir)
-        self._request(
-            {"op": "deadline", "dir": str(token_dir), "at": at, "payload": payload},
-            self._interval(token_dir),
+        return (
+            self._request(
+                {"op": "deadline", "dir": str(token_dir), "at": at, "payload": payload},
+                self._interval(token_dir),
+            ).get("expired")
+            is True
         )
 
     def ack_expired(self, token_dir: Path) -> None:
@@ -1741,7 +1749,7 @@ class BeaterClient:
             raise ValueError(f"{token_dir} is not held by this beater")
         return settings.renew_interval
 
-    def _request(self, message: dict, timeout: float) -> None:
+    def _request(self, message: dict, timeout: float) -> dict:
         with self._changed:
             if self.dead is not None:
                 raise BeaterDead(self.dead)
@@ -1764,6 +1772,7 @@ class BeaterClient:
             raise BeaterDead(self.dead)
         if "error" in reply:
             raise ValueError(f"the beater refused {message['op']}: {reply['error']}")
+        return reply
 
     def _die(self, why: str) -> None:
         """Record the beater dead, stop it, wake every waiter and queue
