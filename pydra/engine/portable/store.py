@@ -2291,6 +2291,10 @@ class _AlwaysHeld:
     def prove(self) -> bool:
         return True
 
+    def try_take(self) -> None:
+        """Taken at once."""
+        return None
+
     def __enter__(self) -> "_AlwaysHeld":
         return self
 

@@ -22,7 +22,7 @@ import pytest
 
 from pydra.compose import python
 from pydra.engine.job import Job
-from pydra.engine.lease import LeaseSettings, _describe
+from pydra.engine.lease import Lease, LeaseSettings, _describe
 from pydra.engine.portable.entry import CorruptEntry, EntryNotTrusted
 from pydra.engine.portable.layout import cdir_for
 from pydra.engine.portable.store import PortableStore
@@ -597,6 +597,16 @@ def test_no_dedupe_lease_is_always_held(tmp_path):
     # a resumable job is guarded whatever the store's default
     with store.acquire("python-abc", CTX, resumable=True) as lease:
         assert (tmp_path / "root" / "leases").is_dir() and lease.prove()
+
+
+@pytest.mark.parametrize("dedupe", [True, False])
+@pytest.mark.parametrize("resumable", [True, False])
+def test_every_acquired_lease_is_a_lease(tmp_path, dedupe, resumable):
+    store = make(tmp_path, dedupe=dedupe)
+    lease = store.acquire("python-abc", CTX, resumable=resumable)
+    assert isinstance(lease, Lease)
+    assert lease.try_take() is None  # uncontended: taken at once
+    lease.__exit__(None, None, None)
 
 
 def test_anonymous_lease_holder_names_no_user(tmp_path):
