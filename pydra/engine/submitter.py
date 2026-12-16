@@ -607,13 +607,15 @@ class Submitter:
         workflow_task.return_values = {"workflow": wf, "exec_graph": exec_graph}
         # keep track of pending futures
         task_futures = set()
-        futured: dict[str, Job[TaskType]] = {}
-        # the jobs not run because a job with the same checksum is being run, by checksum
-        sharing: dict[str, set[Job[TaskType]]] = defaultdict(set)
-        # the checksums of the jobs whose runs have finished
-        finished: set[str] = set()
-        # the checksums of the jobs whose runs raised
-        failed: set[str] = set()
+        # the job run for each slot (`Job.slot`), and the asyncio task running it
+        futured: dict[tuple[str, str], Job[TaskType]] = {}
+        running: dict[asyncio.Task, Job[TaskType]] = {}
+        # the jobs not run because a job of the same slot is being run, by slot
+        sharing: dict[tuple[str, str], set[Job[TaskType]]] = defaultdict(set)
+        # the slots of the jobs whose runs have finished
+        finished: set[tuple[str, str]] = set()
+        # the slots of the jobs whose runs raised
+        failed: set[tuple[str, str]] = set()
         tasks = self.get_runnable_tasks(exec_graph)
         on_error = self._loop_on_error(is_async=True)
         entries: list[JobErrorEntry] = []
@@ -702,20 +704,20 @@ class Submitter:
                 job_rerun = rerun and self.propagate_rerun
                 fresh = []
                 for job in tasks:
-                    if job.checksum in finished:
+                    if job.slot in finished:
                         job._awaiting_run = False
-                        if job.checksum in failed:
+                        if job.slot in failed:
                             job._errored = True
-                    elif job.checksum in futured:
-                        if job is not futured[job.checksum]:
-                            sharing[job.checksum].add(job)
+                    elif job.slot in futured:
+                        if job is not futured[job.slot]:
+                            sharing[job.slot].add(job)
                     else:
                         fresh.append(job)
                 if fresh and not job_rerun:
                     fresh = self.read_succeeded(fresh)
                 for job in fresh:
-                    if job.checksum in futured:  # an earlier job of this round
-                        sharing[job.checksum].add(job)
+                    if job.slot in futured:  # an earlier job of this round
+                        sharing[job.slot].add(job)
                     else:
                         if is_workflow(job.task):
                             # expanded in this loop, not placed by the router
@@ -726,12 +728,13 @@ class Submitter:
                             coroutine = self._run_blocking(worker, job, job_rerun)
                         asyncio_task = asyncio.Task(coroutine, name=job.checksum)
                         task_futures.add(asyncio_task)
-                        futured[job.checksum] = job
+                        futured[job.slot] = job
+                        running[asyncio_task] = job
                 task_futures, completed = await self.fetch_finished(task_futures)
                 for task_future in completed:
-                    job = futured[task_future.get_name()]
-                    finished.add(job.checksum)
-                    for ran in [job, *sharing.pop(job.checksum, ())]:
+                    job = running.pop(task_future)
+                    finished.add(job.slot)
+                    for ran in [job, *sharing.pop(job.slot, ())]:
                         ran._awaiting_run = False
                     try:
                         task_future.result()
@@ -739,7 +742,7 @@ class Submitter:
                         # The job may have failed before it could save a result (e.g. if
                         # the worker was unable to run it), in which case it would
                         # otherwise remain queued indefinitely
-                        failed.add(job.checksum)
+                        failed.add(job.slot)
                         job._errored = True
                         record_job_error(job, errors, entries)
                 if errors and on_error == "fail_fast":

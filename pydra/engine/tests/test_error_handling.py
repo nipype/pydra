@@ -5,7 +5,9 @@ import pytest
 import cloudpickle as cp
 from pathlib import Path
 import glob as glob
-from pydra.compose import python, workflow
+import attrs
+from pydra.compose import python, shell, workflow
+from pydra.environments import native
 from pydra.engine.submitter import Submitter
 from pydra.workers import cf
 
@@ -360,3 +362,32 @@ def test_same_checksum_worker_error_before_job_saved(
         result = sub(task)
     assert result.errored
     assert len(CountingWorker.ran) == 1
+
+
+@attrs.define
+class Prefixed(native.Environment):
+    """A native environment whose stdout is prefixed, so its results differ"""
+
+    prefix: str = "B:"
+
+    def execute(self, job):
+        output = super().execute(job)
+        return {**output, "stdout": self.prefix + output["stdout"]}
+
+
+Echo = shell.define("echo <text:str>")
+
+
+@workflow.define(outputs=["a", "b"])
+def EnvironmentTwins(text: str) -> tuple[str, str]:
+    a = workflow.add(Echo(text=text), name="a")
+    b = workflow.add(Echo(text=text), name="b", environment=Prefixed())
+    return a.stdout, b.stdout
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("worker", ["debug", "cf"])
+def test_same_checksum_in_other_environment_runs_there(tmp_path, worker):
+    """Jobs with one checksum in two environments are not twins: each runs in its own"""
+    outputs = EnvironmentTwins(text="hi")(worker=worker, cache_root=tmp_path)
+    assert (outputs.a, outputs.b) == ("hi\n", "B:hi\n")
