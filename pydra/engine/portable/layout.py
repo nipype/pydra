@@ -343,12 +343,35 @@ def _publish(root: StorageDir, tmp: str) -> bool:
     return True
 
 
+# the names a PickleStore cache holds: its success records and its ``<kind>-<checksum>`` slots
+_PICKLE_CACHE = re.compile(r"\.pydra-succeeded|[a-z][a-z0-9_]*-[0-9a-f]{32}")
+
+
+def _pickle_names(names: ty.Iterable[str]) -> bool:
+    return any(_PICKLE_CACHE.fullmatch(name) for name in names)
+
+
+def is_pickle_cache(path: os.PathLike[str] | str) -> bool:
+    """Whether ``path`` is a directory laid out by a PickleStore: no header, and a name
+    only a PickleStore cache holds."""
+    try:
+        names = os.listdir(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return HEADER_NAME not in names and _pickle_names(names)
+
+
 def _legacy(root: StorageDir, others: list[str]) -> StoreUnavailable:
+    listed = f"{', '.join(sorted(others)[:3])}{', ...' if len(others) > 3 else ''}"
+    if _pickle_names(others):
+        return LegacyLayout(
+            f"{root.path} is a PickleStore cache (it holds {listed} and no {HEADER_NAME}): "
+            'pass store="pickle" to keep using it, or give an empty directory as the '
+            "cache_root of the portable store"
+        )
     return LegacyLayout(
-        f"{root.path} has names ({', '.join(sorted(others)[:3])}"
-        f"{', ...' if len(others) > 3 else ''}) but no {HEADER_NAME}: it is a PickleStore "
-        "cache or another tool's directory; migrate it (RFC 0003 section 8). A new root "
-        "must be an empty directory"
+        f"{root.path} holds {listed} and no {HEADER_NAME}: the root of a portable store "
+        "must be an empty directory or a pydra store"
     )
 
 

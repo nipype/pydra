@@ -13,6 +13,21 @@ workflows can be rerun without having to rerun all of the tasks. This is particu
 when working with datasets that are to be analysed in several different ways with
 common intermediate steps, or when debugging workflows that have failed part way through.
 
+Upgrading an existing cache
+---------------------------
+
+The default store of a ``Submitter`` is now a private ``PortableStore`` under
+``<user cache>/store``, in place of the ``PickleStore`` under ``<user cache>/run-cache``.
+
+* A ``cache_root`` or ``readonly_caches`` entry that is an existing ``PickleStore`` cache
+  keeps ``store="pickle"`` and raises a ``FutureWarning``. Pass ``store="pickle"`` to keep
+  it, or migrate it.
+* With no ``cache_root``, results in the old ``run-cache`` are not reused; a
+  ``FutureWarning`` names it. Pass ``cache_root=<that path>, store="pickle"`` to use them.
+* A ``cache_root`` that others can write is refused. Run ``chmod 700`` on it, or, for a
+  cache shared by a group, pass ``store=PortableStore(root, trust="shared",
+  work_dir=...)``.
+
 
 Hash calculations
 -----------------
