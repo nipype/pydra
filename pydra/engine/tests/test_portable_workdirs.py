@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from pydra.compose import python
+from pydra.compose import python, workflow
 from pydra.engine.job import Job
 from pydra.engine.lease import Lease, LeaseSettings, _describe
 from pydra.engine.portable.entry import CorruptEntry, EntryNotTrusted
@@ -899,3 +899,18 @@ def test_audit_messages_and_runtime_survive_a_stored_publish(tmp_path):
     assert not record.exists() and not record.parent.exists()
     other = Path(store.path) / "audit" / ref.cdir
     assert not other.exists() or not any(other.iterdir())
+
+
+@workflow.define
+def _TwoIncs(a: int) -> int:
+    one = workflow.add(_Inc(a=a), name="one")
+    two = workflow.add(_Inc(a=one.out), name="two")
+    return two.out
+
+
+@pytest.mark.parametrize("dedupe", [True, False])
+def test_a_workflow_runs_on_the_store(any_worker, tmp_path, dedupe):
+    store = make(tmp_path, dedupe=dedupe)
+    with Submitter(worker=any_worker, store=store, cache_root=tmp_path / "pc") as sub:
+        result = sub(_TwoIncs(a=1))
+    assert not result.errored and result.outputs.out == 3
