@@ -52,6 +52,7 @@ def _token(lockfile: Path) -> Path:
     return token
 
 
+@DESCRIPTORS
 def test_named_lease_under_an_open_directory(tmp_path):
     """A lease taken under an open directory has the path form's layout and record, and
     excludes a path lease of the same directory"""
@@ -78,6 +79,7 @@ def test_named_lease_under_an_open_directory(tmp_path):
         assert list(tmp_path.iterdir()) == []
 
 
+@DESCRIPTORS
 def test_path_lease_excludes_a_directory_lease(tmp_path):
     """A lease under an open directory waits behind a path lease of the same directory"""
     with _open(tmp_path) as root:
@@ -167,6 +169,7 @@ def test_lease_refused_when_the_directory_is_not_writable(tmp_path):
     assert list(locked.iterdir()) == []
 
 
+@DESCRIPTORS
 def test_lease_beats_and_expires_as_usual(tmp_path):
     """A lease under an open directory beats on its own thread, and takes over a holder
     that stopped beating once it is stale"""
@@ -187,6 +190,7 @@ def test_lease_beats_and_expires_as_usual(tmp_path):
             silent.__exit__(None, None, None)
 
 
+@DESCRIPTORS
 def test_a_directory_lease_has_its_own_beat(tmp_path):
     """A lease under an open directory cannot be beaten by another process"""
     with _open(tmp_path) as root:
