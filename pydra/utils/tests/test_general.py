@@ -203,3 +203,13 @@ def test_the_captured_working_directory_stays_held_until_released(
     assert dir_held(first)
     release_dir(cwd)
     assert not dir_held(first)
+
+
+def test_every_standard_library_module_is_standard_library():
+    """Every name the interpreter lists as standard library is, whether built in, a
+    source module or an extension in ``lib-dynload``, as ``math`` is on some builds"""
+    import sys
+
+    from pydra.utils.general import STDLIB_MODULES
+
+    assert set(sys.stdlib_module_names) <= STDLIB_MODULES
