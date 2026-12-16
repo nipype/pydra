@@ -1560,6 +1560,12 @@ def add_name_combiner(combiner, name):
     return combiner_changed
 
 
+def entry_key(field: str, position: int) -> str:
+    """The name a node's state gives the lazy field at leaf ``position`` inside the value
+    of input ``field``"""
+    return f"{field}[{position}]"
+
+
 def add_name_splitter(
     splitter: ty.Union[str, ty.List[str], ty.Tuple[str, ...], None], name: str
 ) -> ty.Optional[ty.List[str]]:

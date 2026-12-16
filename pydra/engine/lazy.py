@@ -1,5 +1,6 @@
 import typing as ty
 import abc
+import collections
 import attrs
 from typing import Self
 from pydra.utils.typing import StateArray
@@ -17,6 +18,73 @@ T = ty.TypeVar("T")
 TaskType = ty.TypeVar("TaskType", bound="Task")
 
 TypeOrAny = ty.Union[type, ty.Any]
+
+
+class LazyContainerError(TypeError):
+    """A lazy field inside a node input's value that pydra cannot resolve"""
+
+
+CONTAINERS = (list, tuple, dict)
+"""The container types a lazy field may sit inside, at any depth (subclasses excluded)"""
+
+DROP = object()
+"""What :func:`substitute_lazy`'s ``get`` returns for a leaf to leave out"""
+
+
+def nested_lazy_fields(value: ty.Any) -> list[tuple[int, "LazyField"]]:
+    """The lazy fields inside a list, tuple or dict value (dict values), at any depth,
+    each with its leaf position in depth-first order; empty for a lazy field itself
+
+    Raises
+    ------
+    LazyContainerError
+        A lazy field is inside a list, tuple, deque or mapping of another type.
+    """
+    found = []
+    position = 0
+
+    def walk(obj: ty.Any, path: tuple[type, ...]) -> None:
+        nonlocal position
+        if isinstance(obj, LazyField):
+            if path and (bad := [t for t in path if t not in CONTAINERS]):
+                raise LazyContainerError(
+                    f"{obj!r} is inside a {bad[0].__name__}; a lazy field may only sit "
+                    "inside a list, tuple or dict"
+                )
+            found.append((position, obj))
+        elif isinstance(obj, ty.Mapping):
+            for item in obj.values():
+                walk(item, path + (type(obj),))
+            return
+        elif isinstance(obj, (list, tuple, collections.deque)):
+            for item in obj:
+                walk(item, path + (type(obj),))
+            return
+        position += 1
+
+    if not isinstance(value, LazyField):
+        walk(value, ())
+    return found
+
+
+def holds_lazy(value: ty.Any) -> bool:
+    """Whether ``value`` is a lazy field or holds one inside its lists, tuples or dicts"""
+    return isinstance(value, LazyField) or bool(nested_lazy_fields(value))
+
+
+def substitute_lazy(value: ty.Any, get: ty.Callable[["LazyField"], ty.Any]) -> ty.Any:
+    """``value`` with each lazy field inside its lists, tuples and dicts replaced by
+    ``get(field)``, keeping container types and order; a leaf ``get`` maps to
+    :data:`DROP` is left out"""
+    if isinstance(value, LazyField):
+        return get(value)
+    if type(value) is dict:
+        items = ((k, substitute_lazy(v, get)) for k, v in value.items())
+        return {k: v for k, v in items if v is not DROP}
+    if type(value) in (list, tuple):
+        items = (substitute_lazy(v, get) for v in value)
+        return type(value)(v for v in items if v is not DROP)
+    return value
 
 
 @attrs.define(kw_only=True)
