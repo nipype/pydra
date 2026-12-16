@@ -787,12 +787,12 @@ class GraphRunner:
         # reported by ``ready``
         self._settled: list[Settled] = []
         self._reported_unrunnable: set[tuple[int, int | None]] = set()
-        # the same-checksum table: the job handed out for each checksum until its outcome
-        # is reported, the twins held behind it, and the outcome once reported
-        self._first: dict[str, Job] = {}
-        self._twins: dict[str, list[Job]] = defaultdict(list)
+        # the same-slot table (`Job.slot`): the job handed out for each slot until its
+        # outcome is reported, the twins held behind it, and the outcome once reported
+        self._first: dict[tuple[str, str], Job] = {}
+        self._twins: dict[tuple[str, str], list[Job]] = defaultdict(list)
         self._waiting_twins: set[Job] = set()
-        self._finished: dict[str, Outcome] = {}
+        self._finished: dict[tuple[str, str], Outcome] = {}
         # whether the last ``ready`` found nothing to do and nothing awaits an outcome
         self._quiescent = False
         self._failed = False
@@ -1162,17 +1162,17 @@ class GraphRunner:
         dispatch: list[Job] = []
         held_back = 0
         for job in candidates:
-            first = self._first.get(job.checksum)
+            first = self._first.get(job.slot)
             if first is not None and first is not job:
                 # a twin of a job handed out whose outcome is not reported: held
                 self._handed.add(job)
                 self._waiting_twins.add(job)
-                self._twins[job.checksum].append(job)
+                self._twins[job.slot].append(job)
                 continue
             if limit is not None and len(dispatch) >= limit:
                 held_back += 1  # released, handed out by a later call
                 continue
-            self._first[job.checksum] = job
+            self._first[job.slot] = job
             dispatch.append(job)
         if held_back and limit:
             logger.info(
@@ -1208,7 +1208,7 @@ class GraphRunner:
             jobs = self._read_store(jobs)
         rest = []
         for job in jobs:
-            outcome = self._finished.get(job.checksum)
+            outcome = self._finished.get(job.slot)
             if outcome is None:
                 rest.append(job)
             else:
@@ -1354,10 +1354,10 @@ class GraphRunner:
                 frame.entries.append(error_entry(job.name, job.state_index, exc))
             else:
                 self._forget(job)
-        if self._first.get(job.checksum) is job:
-            del self._first[job.checksum]
-            self._finished[job.checksum] = outcome
-            for twin in self._twins.pop(job.checksum, ()):
+        if self._first.get(job.slot) is job:
+            del self._first[job.slot]
+            self._finished[job.slot] = outcome
+            for twin in self._twins.pop(job.slot, ()):
                 self._waiting_twins.discard(twin)
                 self._share(twin, outcome)
         self._collect_resolution_errors()
