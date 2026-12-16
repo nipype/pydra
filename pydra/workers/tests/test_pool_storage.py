@@ -1243,3 +1243,19 @@ def test_a_ticket_is_published_after_its_jobs_generations(tmp_path, monkeypatch)
     monkeypatch.setattr(storage, "_create", published)
     pool.put("cpu", _ticket("a", jobs=2))
     assert seen == [True, True]
+
+
+def test_release_holds_restarts_the_fault_count(tmp_path):
+    """A lifted hold starts its residency's count of infrastructure faults again, so the next
+    fault does not hold it at once"""
+    pool = _pool(tmp_path)
+    epoch = pool.take_epoch()
+    label = "a" * 64
+    for n in range(3):
+        assert pool.infrastructure_fault("cpu", epoch, label, {}) == n + 1
+    pool.hold("cpu", epoch, label)
+    other = "b" * 64
+    pool.infrastructure_fault("cpu", epoch, other, {})
+    assert pool.release_holds("cpu", label) == 1
+    assert pool.infrastructure_fault("cpu", epoch, label, {}) == 1
+    assert pool.infrastructure_fault("cpu", epoch, other, {}) == 2

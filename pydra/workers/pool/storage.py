@@ -41,6 +41,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import time
 import typing as ty
 import uuid
@@ -1152,8 +1153,6 @@ class PoolRoot:
         listings stay as long as its live tickets. Its slot stays in the index (a segment is walked by
         its slot numbers); its jobs' newest generations stay, naming a ticket that is gone, which
         holds nothing. Return how many tickets went."""
-        import shutil
-
         removed = 0
         now = time.time()
         with _dir(self._root, "queues") as queues:
@@ -1622,15 +1621,26 @@ class PoolRoot:
 
     def release_holds(self, queue: str, label: str | None = None) -> int:
         """Lift the holds of ``queue`` (of the residency ``label`` only, when given), whatever their
-        epoch; return how many were lifted (``pydracli pool release-hold``)."""
+        epoch, and remove the lifted residencies' fault records, so their counts start again;
+        return how many holds were lifted (``pydracli pool release-hold``)."""
         q = self.queue(queue)
         lifted = 0
+        labels = set()
         for name in _names(q.dir):
             m = _HELD.fullmatch(name)
             if m and (label is None or m.group(2) == label):
+                labels.add(m.group(2))
                 with contextlib.suppress(FileNotFoundError):
                     q.dir.unlink(name)
                     lifted += 1
+        with _dir(q.dir, "faults") as faults:
+            for name in _names(faults):
+                epoch, _, owner = name.partition("-")
+                if epoch.isdigit() and owner in labels:
+                    aside = f"lifted-{uuid.uuid4().hex}"
+                    with contextlib.suppress(FileNotFoundError):
+                        faults.rename(name, faults, aside)
+                        shutil.rmtree(q.path / "faults" / aside, ignore_errors=True)
         return lifted
 
     def _current(self, epoch: int | None) -> int:

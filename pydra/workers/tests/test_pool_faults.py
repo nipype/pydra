@@ -1356,6 +1356,21 @@ def test_held_residency_reports_its_jobs_not_run(tmp_path, tasks, pools):
     )
 
 
+def test_a_lifted_hold_is_forgotten_by_the_coordinator(tmp_path, pools):
+    """``pydracli pool release-hold`` on a live pool: the coordinator keeps a hold while its
+    storage mark stands and drops it once the mark is lifted"""
+    pool = _warm(tmp_path, pools, _submitter(tmp_path))
+    pool.epoch = pool.pool.take_epoch()
+    label = "a" * 64
+    pool.pool.hold("cpu", pool.epoch, label)
+    pool._held[("cpu", label)] = "held"
+    pool._drop_lifted_holds()
+    assert pool._held == {("cpu", label): "held"}
+    assert pool.pool.release_holds("cpu") == 1
+    pool._drop_lifted_holds()
+    assert pool._held == {}
+
+
 def test_pool_passes_faults_and_classify_to_its_workers(tmp_path, tasks, pools):
     """`WarmPool` hands its fault budgets and classifier to the workers it starts, and warns of
     neither: ``content_attempts=2`` retries a task that fails once, and a classifier passed by

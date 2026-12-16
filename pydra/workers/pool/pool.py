@@ -958,6 +958,7 @@ class WarmPool:
             self._fence()
             return
         now = time.monotonic() if now is None else now
+        self._drop_lifted_holds()
         self._hold_broken()
         self._write()
         reports: list[tuple["Job", _Job | None, "Outcome"]] = []
@@ -1217,6 +1218,20 @@ class WarmPool:
         logger.error(why)
         self._broken[cls.name] = why
         self._hold_broken()
+
+    def _drop_lifted_holds(self) -> None:
+        """Forget each hold whose storage mark was lifted (``pydracli pool release-hold``), so
+        the residency's jobs are placed again"""
+        if not self._held:
+            return
+        with self._lock:
+            queues = {queue for queue, _ in self._held}
+        marked = {
+            (q, label) for q in queues for label in self.pool.holds(q, self.epoch)
+        }
+        with self._lock:
+            for key in [k for k in self._held if k not in marked]:
+                del self._held[key]
 
     def _hold_broken(self) -> None:
         """Report every open job placed on a broken class, or of a residency a worker held on its
