@@ -313,6 +313,15 @@ class TypeParser(ty.Generic[T]):
                 return attrs.NOTHING
             if id(obj) in top_level_absent:
                 return obj
+            if is_lazy(obj):  # inside a container: checked against its position's type
+                return type(self)(
+                    pattern_type(pattern),
+                    coercible=self.coercible,
+                    not_coercible=self.not_coercible,
+                    superclass_auto_cast=self.superclass_auto_cast,
+                    label=self.label,
+                    match_any_of_union=self.match_any_of_union,
+                )(obj)
             if not isinstance(pattern, tuple):
                 return coerce_basic(obj, pattern)
             origin, pattern_args = pattern
@@ -1342,6 +1351,17 @@ def state_array_support(
         return function(value)
 
     return state_array_wrapper
+
+
+def pattern_type(pattern: ty.Any) -> ty.Any:
+    """The type a :class:`TypeParser` pattern was expanded from"""
+    if not isinstance(pattern, tuple):
+        return pattern
+    origin, args = pattern
+    args = tuple(pattern_type(a) for a in args)
+    if origin in UNION_TYPES:
+        return ty.Union[args]
+    return origin[args]
 
 
 def is_lazy(obj):
