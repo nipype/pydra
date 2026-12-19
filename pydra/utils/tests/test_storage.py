@@ -128,3 +128,17 @@ def test_storage_now_raises_a_refused_removal_elsewhere(
     with pytest.raises(PermissionError):
         storage_now(tmp_path)
     assert len(clock_calls["unlink"]) == 1
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="needs POSIX permissions, not root"
+)
+def test_probe_needs_no_read_permission_on_the_root(tmp_path):
+    """The probe makes its scratch directory by path, so write and search are enough"""
+    tmp_path.chmod(0o300)
+    try:
+        caps = probe_capabilities(tmp_path)
+    finally:
+        tmp_path.chmod(0o755)
+    assert caps.missing() == []
+    assert scratch_left(tmp_path) == []
