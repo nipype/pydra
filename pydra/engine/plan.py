@@ -173,7 +173,8 @@ def _elements(view: "NodeExecution", live: "NodeExecution") -> "tuple[list[Job],
 def _hits(runner: "GraphRunner", jobs: "list[Job]", listed: dict) -> int:
     """How many of the jobs ``ready`` would settle from the store: those with a success
     record and, under ``lookup_before_dispatch``, those ``lookup`` returns a result for.
-    A store's own ``expected_hits(jobs)`` answers for all of them, unless it has the finer
+    A store's own ``expected_hits(jobs)`` answers for all of them (without
+    ``lookup_before_dispatch``, for those whose own address is `present`), unless it has the finer
     ``recorded`` (``PickleStore``), which names the recorded jobs so the rest can be looked
     up."""
     if runner._inner_rerun or not jobs:  # ``ready`` skips the store on a rerun
@@ -185,6 +186,8 @@ def _hits(runner: "GraphRunner", jobs: "list[Job]", listed: dict) -> int:
             [j for j in jobs if j not in have] if runner.lookup_before_dispatch else []
         )
         return len(have) + sum(runner._lookup(j) is not None for j in rest)
+    if not runner.lookup_before_dispatch:
+        jobs = [job for job in jobs if store.present(job)]
     hits = store.expected_hits(jobs)
     if hits is not None:
         return hits
