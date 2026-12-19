@@ -192,6 +192,69 @@ def test_read_refuses_another_root(tmp_path):
         )
 
 
+def test_read_of_named_outputs_gives_them_alone(tmp_path):
+    """``outputs`` names the outputs read, as a dict, with or without a task; ``()`` gives the
+    context alone; a name the entry or task does not hold is `UnknownOutput`, and the entry is
+    left in place."""
+    from pydra.engine.portable.errors import UnknownOutput
+
+    store = make(tmp_path)
+    c = publish(store)
+    got = store.read(c.entry, None, outputs=["a", "c"])
+    assert got.outputs == {"a": 1, "c": "x"} and got.context == CTX
+    alone = store.read(c.entry, None, outputs=())
+    assert alone.outputs == {} and alone.context == CTX
+    with pytest.raises(UnknownOutput, match="z"):
+        store.read(c.entry, None, outputs=["a", "z"])
+    with pytest.raises(TypeError):
+        store.read(c.entry, None, outputs="a")
+    assert store.read(c.entry, None).outputs == OUT
+    with Submitter(worker="debug", cache_root=tmp_path / "pc") as sub:
+        job = Job(task=_Inc(a=1), name="j", submitter=sub)
+        typed = publish(store, {"out": 2}, checksum="python-inc")
+        assert store.read(typed.entry, job.task, outputs=["out"]).outputs == {"out": 2}
+        with pytest.raises(UnknownOutput, match="a"):
+            store.read(c.entry, job.task, outputs=["a"])
+    assert list((tmp_path / "root" / "quarantine").iterdir()) == []
+
+
+def test_a_renamed_output_is_quarantined_not_unknown(tmp_path):
+    """An output renamed in a corrupt ``entry.json``: a read naming it raises `CorruptEntry` and
+    the entry is quarantined."""
+    import json
+
+    store = make(tmp_path)
+    c = publish(store)
+    meta = entry_path(tmp_path / "root", c) / "entry.json"
+    os.chmod(meta, 0o644)
+    doc = json.loads(meta.read_text())
+    doc["outputs"]["z"] = doc["outputs"].pop("a")
+    meta.write_text(json.dumps(doc))
+    with pytest.raises(CorruptEntry):
+        store.read(c.entry, None, outputs=["a"])
+    assert len(list((tmp_path / "root" / "quarantine").iterdir())) == 1
+
+
+def test_read_of_an_entry_in_a_read_only_root(tmp_path):
+    """An entry in one of the store's read-only roots is read under that root's trust and never
+    moved: a corrupt one is raised and left where it is."""
+    from pydra.engine.portable.trust import Root
+
+    donor = make(tmp_path, "donor")
+    c = publish(donor)
+    other = publish(donor, {"a": 2}, checksum="python-other")
+    store = make(tmp_path, "main", readonly=[Root(tmp_path / "donor", trust=TRUST)])
+    assert store.read(c.entry, None).outputs == OUT
+    assert store.read(c.entry, None, outputs=["b"]).outputs == {"b": [1, 2]}
+    victim = entry_path(tmp_path / "donor", other)
+    os.chmod(victim / "entry.json", 0o644)
+    (victim / "entry.json").write_text("{")
+    with pytest.raises(CorruptEntry):
+        store.read(other.entry, None)
+    assert victim.is_dir()
+    assert list((tmp_path / "donor" / "quarantine").iterdir()) == []
+
+
 def test_store_round_trips_through_pickle(tmp_path):
     store = make(tmp_path)
     clone = cloudpickle.loads(cloudpickle.dumps(store))

@@ -136,7 +136,15 @@ def publish(
 
 
 def read(
-    root, *, fmt=None, checksum=CHECKSUM, fp=FP, task=None, trust=TRUST, policy=None
+    root,
+    *,
+    fmt=None,
+    checksum=CHECKSUM,
+    fp=FP,
+    task=None,
+    trust=TRUST,
+    policy=None,
+    outputs=None,
 ):
     fmt = (
         fmt
@@ -149,7 +157,7 @@ def read(
     for part in path.relative_to(root.path).parts:
         entry = entry.child(part)
     with entry:
-        return fmt.read(entry, checksum, fp, task, trust, root=root)
+        return fmt.read(entry, checksum, fp, task, trust, root=root, outputs=outputs)
 
 
 def _keys(value) -> list:
@@ -1910,3 +1918,137 @@ def test_bind_gives_the_format_its_stores_identity_pickle_and_trust():
     bound = PydraEntryV1(identity=IDENT).bind(Other(), True, "private")
     assert isinstance(bound, PydraEntryV1) and isinstance(bound.identity, Other)
     assert (bound.pickle, bound.trust) == (True, "private")
+
+
+# -- partial reads -----------------------------------------------------------------------------
+
+
+@pytest.fixture
+def opened(monkeypatch):
+    """The members `_open_member` opens, in order."""
+    from pydra.engine.portable import entry as entry_module
+
+    names: list[str] = []
+    real = entry_module._open_member
+
+    def spy(entry, name):
+        names.append(name)
+        return real(entry, name)
+
+    monkeypatch.setattr(entry_module, "_open_member", spy)
+    return names
+
+
+def _partial_entry(root, tmp_path):
+    from fileformats.application import Json
+
+    src = tmp_path / "data.json"
+    src.write_text("{}")
+    outputs = {
+        "n": 3,
+        "arr": np.arange(4),
+        "blob": b"xyz",
+        "j": Json(src),
+    }
+    publish(root, outputs)
+    members = entry_json(root)["members"]
+    by_output = {
+        "arr": {f"{entry_json(root)['outputs']['arr']['$array']}.npy"},
+        "blob": {f"{entry_json(root)['outputs']['blob']['$bytes']}.bin"},
+        "j": {n for n in members if n.startswith("files/")},
+    }
+    return by_output
+
+
+def test_a_partial_read_opens_only_the_named_outputs_members(root, tmp_path, opened):
+    """Beyond ``entry.json`` and ``context.json``, a read of named outputs opens only the members
+    those outputs refer to; ``()`` opens none and gives the context; None opens every member.
+    """
+    by_output = _partial_entry(root, tmp_path)
+    head = {"entry.json", "context.json"}
+
+    got = read(root, outputs=frozenset({"n"}))
+    assert got.outputs == {"n": 3} and got.context == CTX
+    assert set(opened) == head
+    for name, members in by_output.items():
+        opened.clear()
+        got = read(root, outputs=frozenset({name}))
+        assert set(got.outputs) == {name}
+        assert set(opened) - head == members
+    assert read(root, outputs=frozenset({"arr"})).outputs["arr"].tolist() == [
+        0,
+        1,
+        2,
+        3,
+    ]
+    opened.clear()
+    got = read(root, outputs=frozenset())
+    assert got.outputs == {} and got.context == CTX and set(opened) == head
+    opened.clear()
+    got = read(root)
+    assert set(got.outputs) == {"n", "arr", "blob", "j"}
+    assert set(opened) - head == set().union(*by_output.values())
+
+
+def test_a_partial_read_verifies_every_member_it_reads(root, tmp_path):
+    """A named output's corrupt member is refused; an unnamed one is never read, and the full read
+    refuses it."""
+    by_output = _partial_entry(root, tmp_path)
+    [blob] = by_output["blob"]
+    path = entry_path(root) / blob
+    os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    path.write_bytes(b"xyw")
+    assert read(root, outputs=frozenset({"arr"})).outputs["arr"].tolist() == [
+        0,
+        1,
+        2,
+        3,
+    ]
+    with pytest.raises(CorruptEntry, match="sha256"):
+        read(root, outputs=frozenset({"blob"}))
+    with pytest.raises(CorruptEntry, match="sha256"):
+        read(root)
+
+
+def test_a_partial_read_checks_the_output_digest_and_names(root, tmp_path):
+    """The output digest is still checked over every output, and a name an intact entry does not
+    hold is `UnknownOutput`; a renamed output in a corrupt entry is `CorruptEntry`."""
+    from pydra.engine.portable.errors import UnknownOutput
+
+    _partial_entry(root, tmp_path)
+    with pytest.raises(UnknownOutput, match="nope"):
+        read(root, outputs=frozenset({"n", "nope"}))
+    edit_entry(
+        root,
+        lambda doc: doc["outputs"].update(m=doc["outputs"].pop("n")),
+        redigest=False,
+    )
+    with pytest.raises(CorruptEntry, match="output digest"):
+        read(root, outputs=frozenset({"n"}))
+    edit_entry(root, lambda doc: doc["outputs"].update(n=doc["outputs"].pop("m")))
+    edit_entry(
+        root,
+        lambda doc: doc["outputs"].update(blob={"$bytes": "0" * 64}),
+        redigest=False,
+    )
+    with pytest.raises(CorruptEntry, match="output digest"):
+        read(root, outputs=frozenset({"n"}))
+
+
+def test_a_partial_read_walks_only_the_named_file_sets(root, tmp_path):
+    """An object in an unnamed file set is not walked; in a named one it is refused; a directory
+    under ``files/`` that ``entry.json`` lists no member of is refused either way."""
+    by_output = _partial_entry(root, tmp_path)
+    [member] = by_output["j"]
+    set_dir = entry_path(root) / member.split("/")[0] / member.split("/")[1]
+    os.chmod(set_dir, 0o755)
+    (set_dir / "stray").write_text("x")
+    assert read(root, outputs=frozenset({"n"})).outputs == {"n": 3}
+    with pytest.raises(CorruptEntry, match="stray"):
+        read(root, outputs=frozenset({"j"}))
+    (set_dir / "stray").unlink()
+    files = entry_path(root) / "files"
+    os.chmod(files, 0o755)
+    (files / ("f" * 64)).mkdir()
+    with pytest.raises(CorruptEntry, match="not a file set"):
+        read(root, outputs=frozenset({"n"}))
