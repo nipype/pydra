@@ -106,6 +106,13 @@ def _wrong_kind(path: str, expected: str) -> WrongKindError:
     )
 
 
+def _lost_after_made(path: str) -> FileExistsError:
+    """The error for a directory another party replaced or removed right after it was made"""
+    return FileExistsError(
+        errno.EEXIST, "replaced or removed right after it was made", path
+    )
+
+
 def _check_mode(name: str, mode: int) -> None:
     if (
         not isinstance(mode, int)
@@ -549,7 +556,8 @@ class StorageDir:
         Raises
         ------
         FileExistsError
-            ``name`` exists, as a symlink or anything else.
+            ``name`` exists, as a symlink or anything else, or was replaced or removed
+            right after it was made.
         """
         self._live()
         self._name(name)
@@ -560,16 +568,17 @@ class StorageDir:
             self._guard()
             os.mkdir(self._sub(name), made)
             if mode is not None and not IS_WINDOWS:
-                os.chmod(self._sub(name), mode)
+                try:
+                    os.chmod(self._sub(name), mode)
+                except FileNotFoundError as err:
+                    raise _lost_after_made(self._sub(name)) from err
             return
         os.mkdir(name, made, dir_fd=self._fd)
         if mode is not None:
             try:
                 fd = self._open_dir_fd(name)
-            except WrongKindError as err:
-                raise FileExistsError(
-                    errno.EEXIST, "replaced right after it was made", self._sub(name)
-                ) from err
+            except (WrongKindError, FileNotFoundError) as err:
+                raise _lost_after_made(self._sub(name)) from err
             try:
                 os.fchmod(fd, mode)
             finally:

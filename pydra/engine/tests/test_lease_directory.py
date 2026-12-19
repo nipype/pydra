@@ -471,6 +471,29 @@ def test_a_removed_directory_fails_the_take_at_once(tmp_path):
 
 
 @DESCRIPTORS
+@pytest.mark.timeout(60)
+def test_a_lease_removed_right_after_it_was_made_is_a_lost_take(tmp_path, monkeypatch):
+    """A lease directory removed by another party (a releasing holder's last ``rmdir``)
+    between its ``mkdir`` and its ``fchmod`` loses that take, and the next take holds it;
+    the open directory is not reported removed"""
+    real_mkdir = os.mkdir
+    removed = []
+
+    def made_then_removed_once(path, mode=0o777, *, dir_fd=None):
+        real_mkdir(path, mode, dir_fd=dir_fd)
+        if path == "abc.lock" and not removed:
+            os.rmdir(path, dir_fd=dir_fd)
+            removed.append(path)
+
+    with _open(tmp_path) as root:
+        lease = DirectoryLease.under(root, "abc.lock", FAST, mode=0o750)
+        monkeypatch.setattr(os, "mkdir", made_then_removed_once)
+        with lease:
+            assert removed == ["abc.lock"]
+            assert _token(tmp_path / "abc.lock").is_dir()
+
+
+@DESCRIPTORS
 def test_the_directory_form_reads_a_legacy_lock_file(tmp_path):
     """A regular file at the lease's name, an earlier pydra's lock, is read for its
     holder through the directory as through a path"""

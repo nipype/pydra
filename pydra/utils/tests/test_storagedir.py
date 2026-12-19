@@ -1054,6 +1054,21 @@ def test_mkdir_is_exclusive_and_takes_its_mode(root, tmp_path):
         root.mkdir("a/b")
 
 
+@POSIX_ONLY
+def test_mkdir_removed_right_after_it_was_made_is_lost(root, monkeypatch):
+    """A directory removed between ``mkdir`` and giving it ``mode`` was lost to another
+    party: ``FileExistsError``, not the ``FileNotFoundError`` of a missing parent"""
+    real_mkdir = os.mkdir
+
+    def made_then_removed(path, mode=0o777, *, dir_fd=None):
+        real_mkdir(path, mode, dir_fd=dir_fd)
+        os.rmdir(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "mkdir", made_then_removed)
+    with pytest.raises(FileExistsError, match="removed right after it was made"):
+        root.mkdir("made", 0o750)
+
+
 def test_dup_survives_closing_the_original(root, tmp_path):
     """A dup is a handle of its own"""
     copy = root.dup()
