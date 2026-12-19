@@ -279,6 +279,13 @@ class Field:
     validator: ty.Callable[..., bool] | None = None
     hash_eq: bool = False
 
+    @provided.validator
+    def _provider_named(self, _attribute, value) -> None:
+        if value is not None:
+            from pydra.engine.resident import check_provider_name
+
+            check_provider_name(value)
+
     def requirements_satisfied(self, inputs: "Task") -> bool:
         """Check if all the requirements are satisfied by the inputs"""
         return any(req.satisfied(inputs) for req in self.requires)
