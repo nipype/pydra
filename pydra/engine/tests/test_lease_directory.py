@@ -584,7 +584,36 @@ def test_a_stale_holder_record_read_is_unreadable_and_judged_by_the_cap(
             assert entries
             assert record is None
             assert contender._record_unreadable
-            assert holder_stale_after(record, taker, unreadable=True) == 1200
+            assert (
+                holder_stale_after(
+                    record, taker, unreadable=contender._record_unreadable
+                )
+                == 1200
+            )
+
+
+@DESCRIPTORS
+def test_a_held_lease_listed_as_removed_is_neither_taken_over_nor_moved(tmp_path):
+    """A contender whose listing of a live holder's lease directory raises
+    `FileNotFoundError` (a stale handle read as a removal) and whose clock shows the lease
+    long stale neither takes the lease nor renames the holder's token"""
+    with _open(tmp_path) as root:
+        holder = DirectoryLease.under(root, "abc.lock", FAST)
+        contender = DirectoryLease.under(
+            root, "abc.lock", FAST, clock=lambda: time.time() + 3600
+        )
+
+        def removed(path):
+            raise FileNotFoundError(errno.ENOENT, "removed", str(path))
+
+        with holder:
+            token = holder.token_dir
+            contender._idle.listdir = removed
+            assert not contender._attempt()
+            assert not contender.held
+            assert holder.held
+            assert token.is_dir()
+            assert [p.name for p in (tmp_path / "abc.lock").iterdir()] == [token.name]
 
 
 @DESCRIPTORS
