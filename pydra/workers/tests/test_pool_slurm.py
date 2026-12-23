@@ -366,12 +366,14 @@ def test_start_before_attach_refused(tmp_path, fake_slurm):
 # -- node-local storage --------------------------------------------------------------------------
 
 
-def test_pool_on_node_local_storage_refused_at_open(tmp_path):
-    """A pool opened under the temp directory with a `SlurmSubstrate` raises `NodeLocalStorage` at
-    once, naming the root: a worker on another node could reach neither it nor its log.
+def test_pool_on_node_local_storage_refused_at_open(tmp_path, monkeypatch):
+    """A pool opened on node-local storage (here a memory filesystem) with a `SlurmSubstrate`
+    raises `NodeLocalStorage` at once, naming the root: a worker on another node could reach
+    neither it nor its log.
     """
     from pydra.workers.pool.pool import WarmPool
 
+    monkeypatch.setattr(substrate_module, "_filesystem_type", lambda p: "tmpfs")
     sub = Submitter(cache_root=tmp_path / "store", worker="debug")
     with pytest.raises(NodeLocalStorage, match="pool root") as info:
         WarmPool(

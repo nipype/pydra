@@ -218,8 +218,10 @@ def test_child_create_mode_defaults_to_policy_container_mode(
 def test_existing_child_mode_is_not_changed_by_create(root):
     real = Path(root.path)
     (real / "c").mkdir(mode=0o700)
+    made = _mode(real / "c")  # 0o2700 under a setgid parent, as on a group share
+    assert made & 0o777 == 0o700
     root.child("c", create=True, mode=0o777)
-    assert _mode(real / "c") == 0o700
+    assert _mode(real / "c") == made
 
 
 def test_rename_link_lstat_scandir(root):

@@ -1,4 +1,5 @@
 import json
+import sys
 from pathlib import Path
 import glob as glob
 import pytest
@@ -183,15 +184,16 @@ def test_audit_shellcommandtask_file(tmp_path):
 def test_audit_shellcommandtask_version(tmpdir):
     import subprocess as sp
 
-    # Python is used as the executable as it is available on all platforms
-    version_cmd = sp.run("python --version", shell=True, stdout=sp.PIPE).stdout.decode(
+    # The running interpreter is the executable: a ``python`` on PATH is not assumed
+    interpreter = sys.executable
+    version_cmd = sp.run([interpreter, "--version"], stdout=sp.PIPE).stdout.decode(
         "utf-8"
     )
     version_cmd = version_cmd.splitlines()[0]
 
     @shell.define
     class Shelly(shell.Task["Shelly.Outputs"]):
-        executable = ["python", "-c", "pass"]
+        executable = [interpreter, "-c", "pass"]
 
         class Outputs(shell.Outputs):
             pass
