@@ -2,7 +2,6 @@
 
 import asyncio
 import contextvars
-import functools
 import time
 import typing as ty
 from collections import defaultdict, deque
@@ -13,17 +12,6 @@ if ty.TYPE_CHECKING:
     from pydra.engine.job import Job
     from pydra.engine.runner import Outcome
     from pydra.utils.routing import Router
-
-
-def _complete(runner: GraphRunner, job: "Job", outcome: "Outcome") -> None:
-    """``runner.complete``; an exception it raises carries the job's own failure as its
-    cause"""
-    try:
-        runner.complete(job, outcome)
-    except Exception as exc:
-        if isinstance(outcome, Failed) and exc.__cause__ is None:
-            raise exc from outcome.error
-        raise
 
 
 def drive_inline(
@@ -48,7 +36,7 @@ def drive_inline(
     on_error : "raise_at_end" | "fail_fast"
         Whether to stop at the first failure
     """
-    executor.bind(functools.partial(_complete, runner))
+    executor.bind(runner.complete)
     fail_fast = on_error == "fail_fast"
     try:
         while True:
@@ -156,7 +144,7 @@ async def drive(
             busy[sent_to.pop(job)] -= 1
         in_flight.discard(job)
         try:
-            _complete(runner, job, outcome)
+            runner.complete(job, outcome)
         except Exception as exc:
             broken.append(exc)
         open_handles[:] = [h for h in open_handles if h.open]

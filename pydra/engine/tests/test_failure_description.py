@@ -1,10 +1,13 @@
 import typing as ty
+from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-from pydra.compose import python, workflow
+from pydra.compose import python, shell, workflow
 from pydra.compose.base.helpers import is_set
 from pydra.engine import runner as runner_module
+from pydra.engine.runner import GraphRunner
+from pydra.engine.submitter import Submitter
 
 # a generous cap: a hang fails the test instead of stalling the session
 HANG_CAP = pytest.mark.timeout(120, method="signal")
@@ -87,6 +90,34 @@ def test_describe_raising_surfaces_with_task_failure(worker, tmp_path, monkeypat
     )
 
 
+@HANG_CAP
+def test_errored_result_record_raising_chains_task_error(tmp_path, monkeypatch):
+    with Submitter(worker="debug", cache_root=Path(tmp_path)) as sub:
+        runner = GraphRunner(
+            ListWf(n=3), sub.store, submitter=sub, on_error="raise_at_end"
+        )
+        (make,) = runner.ready().dispatch
+        runner.complete(make, make.run())
+        (fail,) = runner.ready().dispatch
+        with pytest.raises(ValueError, match="task failed"):
+            fail.run()
+        result = fail.result()
+        assert result.errored
+
+        def broken(*args, **kwargs):
+            raise OSError("store broke")
+
+        monkeypatch.setattr(GraphRunner, "_record", broken)
+        with pytest.raises(OSError, match="store broke") as info:
+            runner.complete(fail, result)
+    assert any("task failed" in str(e) for e in _chain(info.value)[1:])
+
+
+def test_shell_outarg_array_default_gives_validator_message():
+    with pytest.raises(ValueError, match="path_template"):
+        shell.outarg(name="o", type=ty.Any, path_template="o.txt", default=np.arange(3))
+
+
 def test_task_repr_with_array_input():
     assert "x=array([0, 1, 2])" in repr(Fail(x=np.arange(3)))
 
@@ -121,9 +152,13 @@ class EqNotBool:
         (pd.DataFrame({"a": [1, 2]}), None, False),
         (EqRaises(), 1, False),
         (EqNotBool(), 1, False),
+        (np.float64(0.5), 0.5, True),
+        (np.int64(1), 1, True),
+        (np.True_, True, True),
+        (np.float64(0.5), 0.25, False),
     ],
 )
-def test_values_equal(a, b, expected):
-    from pydra.utils.hash import values_equal
+def test_display_equal(a, b, expected):
+    from pydra.utils.hash import _display_equal
 
-    assert values_equal(a, b) is expected
+    assert _display_equal(a, b) is expected

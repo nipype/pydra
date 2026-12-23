@@ -9,6 +9,7 @@ from pydra.compose.base import (
 )
 from pydra.utils.typing import is_optional
 from pydra.utils.general import wrap_text
+from pydra.utils.hash import _display_equal
 
 
 def sep_converter(sep: str | None) -> str | None:
@@ -225,7 +226,9 @@ class outarg(arg, Out):
     @path_template.validator
     def _validate_path_template(self, attribute, value):
         if value:
-            if self.default not in (NO_DEFAULT, True, None):
+            if not any(
+                _display_equal(self.default, s) for s in (NO_DEFAULT, True, None)
+            ):
                 raise ValueError(
                     f"path_template ({value!r}) can only be provided when there is no "
                     f"default value provided ({self.default!r})"

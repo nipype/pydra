@@ -798,12 +798,12 @@ def structure(task_class_dict: dict[str, ty.Any]) -> type["Task"]:
 
 def filter_out_defaults(atr: attrs.Attribute, value: ty.Any) -> bool:
     """Filter out values that match the attributes default value."""
-    from pydra.utils.hash import values_equal
+    from pydra.utils.hash import _display_equal
 
     default = atr.default
     if isinstance(default, attrs.Factory):
         default = default.factory()
-    return not values_equal(value, default)
+    return not _display_equal(value, default)
 
 
 def _make_attrs_class(field_types: dict[str, type]) -> type:
