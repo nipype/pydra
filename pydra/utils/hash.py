@@ -2,6 +2,8 @@
 
 import builtins
 import contextlib
+import copyreg
+import io
 import dataclasses
 import json
 import sys
@@ -322,6 +324,9 @@ class Cache:
     def __setitem__(self, object_id: int, hsh: Hash):
         self._hashes[object_id] = hsh
 
+    def __delitem__(self, object_id: int):
+        del self._hashes[object_id]
+
     def __contains__(self, object_id):
         return object_id in self._hashes
 
@@ -426,20 +431,24 @@ def hash_single(obj: object, cache: Cache) -> Hash:
         # return it if it is, otherwise calculate the hash and store it in the persistent
         # cache with that hash of that key (not to be confused with the hash of the
         # object that is saved/retrieved).
-        first = next(bytes_it)
-        if isinstance(first, tuple):
-            tp = type(obj)
-            key = (
-                tp.__module__,
-                tp.__name__,
-            ) + first
-            hsh = cache.persistent.get_or_calculate_hash(key, calc_hash)
-        else:
-            # If the first item is a bytes chunk (i.e. the object type doesn't have an
-            # associated 'cache-key'), then simply calculate the hash of the object,
-            # passing the first chunk to the `calc_hash` function so it can be included
-            # in the hash calculation
-            hsh = calc_hash(first=first)
+        try:
+            first = next(bytes_it)
+            if isinstance(first, tuple):
+                tp = type(obj)
+                key = (
+                    tp.__module__,
+                    tp.__name__,
+                ) + first
+                hsh = cache.persistent.get_or_calculate_hash(key, calc_hash)
+            else:
+                # If the first item is a bytes chunk (i.e. the object type doesn't have
+                # an associated 'cache-key'), then simply calculate the hash of the
+                # object, passing the first chunk to the `calc_hash` function so it can
+                # be included in the hash calculation
+                hsh = calc_hash(first=first)
+        except BaseException:
+            del cache[objid]  # a failed value is not served its recursion placeholder
+            raise
         logger.debug("Hash of %s object is %s", obj, hsh)
         cache[objid] = hsh
     return cache[objid]
@@ -469,6 +478,9 @@ def bytes_repr(obj: object, cache: Cache) -> Iterator[bytes]:
     bytes
         unique representation of the object in a series of bytes
     """
+    if _register_imported_serializers():
+        yield from bytes_repr(obj, cache)
+        return
     cls = obj.__class__
     yield f"{cls.__module__}.{cls.__name__}:{{".encode()
     if is_user_class(cls):
@@ -480,6 +492,12 @@ def bytes_repr(obj: object, cache: Cache) -> Iterator[bytes]:
         dct = attrs.asdict(obj, recurse=False, filter=hashed_attribute)
     elif hasattr(obj, "__slots__") and obj.__slots__ is not None:
         dct = {attr: getattr(obj, attr) for attr in obj.__slots__}
+    elif not getattr(obj, "__dict__", None) and (
+        (reduced := _bytes_repr_reduced(obj, cache)) is not None
+    ):
+        yield from reduced
+        yield b"}"
+        return
     else:
 
         def is_special_or_method(n: str):
@@ -493,6 +511,37 @@ def bytes_repr(obj: object, cache: Cache) -> Iterator[bytes]:
             dct = {n: getattr(obj, n) for n in dir(obj) if not is_special_or_method(n)}
     yield from bytes_repr_mapping_contents(dct, cache)
     yield b"}"
+
+
+def _bytes_repr_reduced(obj: object, cache: Cache) -> list[bytes] | None:
+    """An object with no ``__slots__`` and an absent or empty ``__dict__``, as pickle
+    reduces it (`copyreg.dispatch_table`, else ``__reduce_ex__(4)``): the
+    reconstructor by qualified name, then its arguments, state and items. None when it
+    cannot be reduced or its parts cannot be hashed: it is then hashed by its
+    attributes, which may not hold its value."""
+    reducer = copyreg.dispatch_table.get(type(obj))
+    try:
+        reduced = reducer(obj) if reducer is not None else obj.__reduce_ex__(4)
+        if isinstance(reduced, str):
+            return [f"global:{getattr(obj, '__module__', None)}.{reduced}".encode()]
+        func, args, *rest = reduced
+        state, items, dict_items = (rest + [None, None, None])[:3]
+        return list(
+            bytes_repr_sequence_contents(
+                [
+                    _qualified_name(func),
+                    args,
+                    state,
+                    None if items is None else list(items),
+                    None if dict_items is None else list(dict_items),
+                ],
+                cache,
+            )
+        )
+    except RecursionError:  # falling back at the depth it struck would be arbitrary
+        raise
+    except Exception:  # noqa: BLE001 (any failure to reduce falls back)
+        return None
 
 
 register_serializer = bytes_repr.register
@@ -561,10 +610,17 @@ def bytes_repr_pathlike(obj: os.PathLike, cache: Cache) -> Iterator[bytes]:
     yield b'{"$path":' + json.dumps(text, ensure_ascii=False).encode() + b"}"
 
 
+@register_serializer(bytes)
+@register_serializer(bytearray)
+def bytes_repr_bytes(obj: bytes | bytearray, cache: Cache) -> Iterator[bytes]:
+    yield f"{type(obj).__name__}:{len(obj)}:".encode()
+    yield bytes(obj)
+
+
 @register_serializer
-def bytes_repr_bytes(obj: bytes, cache: Cache) -> Iterator[bytes]:
-    yield f"bytes:{len(obj)}:".encode()
-    yield obj
+def bytes_repr_memoryview(obj: memoryview, cache: Cache) -> Iterator[bytes]:
+    yield f"memoryview:{obj.format}:{obj.shape}:".encode()
+    yield from bytes_repr_bytes(obj.tobytes(), cache)
 
 
 @register_serializer
@@ -604,6 +660,89 @@ def bytes_repr_dict(obj: dict, cache: Cache) -> Iterator[bytes]:
     yield b"dict:{"
     yield from bytes_repr_mapping_contents(obj, cache)
     yield b"}"
+
+
+@register_serializer
+def bytes_repr_mappingproxy(
+    obj: types.MappingProxyType, cache: Cache
+) -> Iterator[bytes]:
+    yield b"mappingproxy:{"
+    yield from bytes_repr_mapping_contents(obj, cache)
+    yield b"}"
+
+
+_LOCK_TYPES: list[type] = [type(threading.Lock()), type(threading.RLock())]
+try:
+    from _multiprocessing import SemLock
+except ImportError:  # platforms without sem_open
+    pass
+else:
+    _LOCK_TYPES.append(SemLock)
+
+
+def bytes_repr_lock(obj: object, cache: Cache) -> Iterator[bytes]:
+    """A lock is runtime machinery with no value: its type alone"""
+    yield f"{type(obj).__module__}.{type(obj).__qualname__}".encode()
+
+
+for _lock_type in _LOCK_TYPES:
+    register_serializer(_lock_type, bytes_repr_lock)
+
+
+@register_serializer
+def bytes_repr_handle(obj: io.IOBase, cache: Cache) -> Iterator[bytes]:
+    """A standard stream by its name; any other handle as a generic object"""
+    for name in ("stdin", "stdout", "stderr"):
+        if obj is getattr(sys, name) or obj is getattr(sys, f"__{name}__"):
+            yield f"stream:<{name}>".encode()
+            return
+    yield from bytes_repr.registry[object](obj, cache)
+
+
+@register_serializer(io.BytesIO)
+@register_serializer(io.StringIO)
+def bytes_repr_memory_stream(
+    obj: io.BytesIO | io.StringIO, cache: Cache
+) -> Iterator[bytes]:
+    """An in-memory stream by its contents and position"""
+    yield f"{type(obj).__qualname__}:{obj.tell()}:".encode()
+    yield bytes(hash_single(obj.getvalue(), cache))
+
+
+@register_serializer(type({}.keys()))
+@register_serializer(type({}.values()))
+@register_serializer(type({}.items()))
+def bytes_repr_dict_view(obj: ty.Any, cache: Cache) -> Iterator[bytes]:
+    yield f"{type(obj).__name__}:(".encode()
+    yield from bytes_repr_sequence_contents(list(obj), cache)
+    yield b")"
+
+
+@register_serializer
+def bytes_repr_logger(obj: logging.Logger, cache: Cache) -> Iterator[bytes]:
+    """A logger by its name, as the code walk keys one: its handlers are runtime state"""
+    yield f"logger:{obj.name}".encode()
+
+
+@register_serializer
+def bytes_repr_log_handler(obj: logging.Handler, cache: Cache) -> Iterator[bytes]:
+    """A log handler by its type and level: its stream is a runtime sink"""
+    yield f"{_qualified_name(type(obj))}:{obj.level}".encode()
+
+
+@register_serializer
+def bytes_repr_property(obj: property, cache: Cache) -> Iterator[bytes]:
+    yield b"property:("
+    yield from bytes_repr_sequence_contents((obj.fget, obj.fset, obj.fdel), cache)
+    yield b")"
+
+
+@register_serializer
+def bytes_repr_weakref(obj: weakref.ref, cache: Cache) -> Iterator[bytes]:
+    """A live reference by its referent; a dead one by its type alone"""
+    referent = obj()
+    yield f"{type(obj).__module__}.{type(obj).__qualname__}:".encode()
+    yield b"dead" if referent is None else bytes(hash_single(referent, cache))
 
 
 @register_serializer
@@ -2805,7 +2944,17 @@ def bytes_repr_mapping_contents(mapping: Mapping, cache: Cache) -> Iterator[byte
         >>> b''.join(generator)
         b'str:1:a=...str:1:b=...'
     """
-    for key in sorted(mapping):
+    try:
+        keys = sorted(mapping)
+    except TypeError:  # keys with no order: order the entries by their hashes
+        keys = sorted(
+            mapping,
+            key=lambda k: (
+                bytes(hash_single(k, cache)),
+                bytes(hash_single(mapping[k], cache)),
+            ),
+        )
+    for key in keys:
         yield from bytes_repr(key, cache)
         yield b"="
         yield bytes(hash_single(mapping[key], cache))
@@ -2830,23 +2979,113 @@ def bytes_repr_sequence_contents(seq: Sequence, cache: Cache) -> Iterator[bytes]
 
 if HAVE_NUMPY:
 
+    def _dtype_key(dtype: numpy.dtype) -> ty.Any:
+        """The canonical key of ``dtype``: its ``str`` (byte order and units), a
+        subarray's ``(base key, shape)``, or a structured dtype's itemsize and its
+        fields' ``(name, title, key, offset)`` in order"""
+        if dtype.names is not None:
+            fields = []
+            for name in dtype.names:
+                field, offset, *title = dtype.fields[name]
+                fields.append((name, *(title or [None]), _dtype_key(field), offset))
+            return ("struct", dtype.itemsize, fields)
+        if dtype.subdtype is not None:
+            base, shape = dtype.subdtype
+            return (_dtype_key(base), shape)
+        return dtype.str
+
     @register_serializer(numpy.generic)
     @register_serializer(numpy.ndarray)
     def bytes_repr_numpy(obj: numpy.ndarray, cache: Cache) -> Iterator[bytes]:
-        yield f"{obj.__class__.__module__}{obj.__class__.__name__}:{obj.size}:".encode()
+        """The class, dtype (`_dtype_key`), shape and C-order data: equal values in any
+        memory layout hash equal"""
+        cls = obj.__class__
+        key = _dtype_key(obj.dtype)
+        yield f"{cls.__module__}{cls.__name__}:{key}:{obj.shape}:".encode()
         if isinstance(obj, numpy.ma.MaskedArray):
             # the data under a mask is not the value: the mask is
             yield b"mask:"
             yield numpy.ma.getmaskarray(obj).tobytes(order="C")
         if holds_references(obj.dtype):
             # the bytes of such an array are pointers: digest the elements, at any depth
-            yield f"{obj.dtype}:{obj.shape}:".encode()
             elements = obj.ravel().tolist()
             # the cache is keyed by ``id``, so these temporaries must outlive this call
             cache.keepalive.append(elements)
             yield from bytes_repr_sequence_contents(elements, cache)
         else:
             yield obj.tobytes(order="C")
+
+
+def _register_pandas() -> None:
+    import pandas
+
+    def values_repr(obj: ty.Any, cache: Cache) -> Iterator[bytes]:
+        """The dtype and values of a Series or Index: the repr of an extension dtype and
+        the Index values its repr elides, then its NA mask and factorize values"""
+        dtype = obj.dtype
+        if isinstance(dtype, numpy.dtype):
+            yield bytes(hash_single(obj.to_numpy(), cache))
+            return
+        yield f"{dtype!r}:".encode()
+        for attr in dtype._metadata:
+            value = getattr(dtype, attr)
+            if isinstance(value, pandas.Index):
+                yield bytes(hash_single(value, cache))
+        yield bytes(hash_single(numpy.asarray(obj.isna()), cache))
+        yield bytes(hash_single(obj.array._values_for_factorize()[0], cache))
+
+    def prefix(obj: ty.Any) -> bytes:
+        return f"{obj.__class__.__module__}.{obj.__class__.__name__}:".encode()
+
+    def bytes_repr_index(obj: pandas.Index, cache: Cache) -> Iterator[bytes]:
+        yield prefix(obj)
+        yield from bytes_repr_sequence_contents(list(obj.names), cache)
+        yield from values_repr(obj, cache)
+
+    def bytes_repr_series(obj: pandas.Series, cache: Cache) -> Iterator[bytes]:
+        yield prefix(obj)
+        yield from bytes_repr_sequence_contents([obj.name, obj.attrs, obj.index], cache)
+        yield from values_repr(obj, cache)
+
+    def bytes_repr_dataframe(obj: pandas.DataFrame, cache: Cache) -> Iterator[bytes]:
+        yield prefix(obj)
+        yield from bytes_repr_sequence_contents(
+            [obj.attrs, obj.index, obj.columns], cache
+        )
+        for i in range(obj.shape[1]):
+            yield from values_repr(obj.iloc[:, i], cache)
+
+    for cls, func in (
+        (pandas.Index, bytes_repr_index),
+        (pandas.Series, bytes_repr_series),
+        (pandas.DataFrame, bytes_repr_dataframe),
+    ):
+        if bytes_repr.dispatch(cls) is bytes_repr.registry[object]:
+            register_serializer(cls, func)
+
+
+# the serializers of optional libraries, registered once the library is imported
+_OPTIONAL_SERIALIZERS: dict[str, ty.Callable[[], None]] = {"pandas": _register_pandas}
+_optional_registered: set[str] = set()
+_optional_lock = threading.Lock()
+
+
+def _register_imported_serializers() -> bool:
+    """Register the serializers of the optional libraries imported since the last call;
+    whether any were"""
+    pending = [
+        name
+        for name in _OPTIONAL_SERIALIZERS
+        if name not in _optional_registered and name in sys.modules
+    ]
+    if not pending:
+        return False
+    with _optional_lock:
+        for name in pending:
+            if name not in _optional_registered:
+                _OPTIONAL_SERIALIZERS[name]()
+                _optional_registered.add(name)
+    return True
 
 
 NUMPY_CHUNK_LEN = 8192
