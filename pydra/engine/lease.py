@@ -524,7 +524,7 @@ class _DirectoryFiles:
         """The open parent of ``path`` and its last component"""
         *parents, name = path.relative_to(self.base).parts
         try:
-            with _removed_if_stale(path), contextlib.ExitStack() as stack:
+            with contextlib.ExitStack() as stack:
                 here = self.directory
                 for part in parents:
                     here = stack.enter_context(here.child(part))
@@ -554,7 +554,7 @@ class _DirectoryFiles:
             src.rename(old, dst, new)
 
     def listdir(self, path: Path) -> list[str]:
-        with self._opened(path) as here:
+        with _removed_if_stale(path), self._opened(path) as here:
             return here.names()
 
     def lstat(self, path: Path) -> os.stat_result:
@@ -595,16 +595,21 @@ class _DirectoryFiles:
 
 @contextlib.contextmanager
 def _removed_if_stale(path: Path) -> ty.Iterator[None]:
-    """Raise the ``ESTALE`` of an operation through a handle of a directory removed on an NFS
-    server as the `FileNotFoundError` a local file system raises for it."""
+    """Raise the ``ESTALE`` of an operation through a handle of the directory ``path`` as
+    the `FileNotFoundError` a local file system raises, when ``path`` is gone; an
+    ``ESTALE`` while ``path`` still exists is raised as it is."""
     try:
         yield
     except OSError as err:
         if _ESTALE is None or err.errno != _ESTALE:
             raise
-        raise FileNotFoundError(
-            errno.ENOENT, "the lease's directory was removed", str(path)
-        ) from err
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            raise FileNotFoundError(errno.ENOENT, "removed", str(path)) from err
+        except OSError:
+            pass
+        raise
 
 
 _LeaseFiles = ty.Union[_PathFiles, "_DirectoryFiles"]

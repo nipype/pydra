@@ -505,12 +505,62 @@ def test_a_lease_directory_removed_on_nfs_while_listed_reads_as_absent(
     then answers ``ESTALE`` on NFS, reads as absent, as ``ENOENT`` does"""
     from pydra.engine.lease import _DirectoryFiles
 
-    (tmp_path / "abc.lock").mkdir()
+    lockfile = tmp_path / "abc.lock"
+    lockfile.mkdir()
+
+    def removed_then_stale(self):
+        lockfile.rmdir()
+        _stale()
+
+    with _open(tmp_path) as root:
+        files = _DirectoryFiles(root)
+        monkeypatch.setattr(StorageDir, "names", removed_then_stale)
+        with pytest.raises(FileNotFoundError, match="removed"):
+            files.listdir(lockfile)
+
+
+@DESCRIPTORS
+def test_a_stale_listing_of_a_lease_directory_that_exists_is_not_read_as_absent(
+    tmp_path, monkeypatch
+):
+    """An ``ESTALE`` listing of a lease directory that is still there is raised as it is,
+    not read as a removal"""
+    from pydra.engine.lease import _DirectoryFiles
+
+    lockfile = tmp_path / "abc.lock"
+    lockfile.mkdir()
     with _open(tmp_path) as root:
         files = _DirectoryFiles(root)
         monkeypatch.setattr(StorageDir, "names", _stale)
-        with pytest.raises(FileNotFoundError, match="removed"):
-            files.listdir(tmp_path / "abc.lock")
+        with pytest.raises(OSError) as info:
+            files.listdir(lockfile)
+    assert info.value.errno == errno.ESTALE
+    assert not isinstance(info.value, FileNotFoundError)
+
+
+@DESCRIPTORS
+def test_a_stale_holder_record_read_is_unreadable_and_judged_by_the_cap(
+    tmp_path, monkeypatch
+):
+    """An ``ESTALE`` read of a live holder's record counts as an unreadable record, so
+    the holder is judged by ``max_honoured_stale_after``, not the taker's own window"""
+    from pydra.engine.lease import holder_stale_after
+
+    held = LeaseSettings(stale_after=600, timeout=3600, attribute_delay=0)
+    taker = LeaseSettings(
+        stale_after=600, timeout=3600, attribute_delay=0, max_honoured_stale_after=1200
+    )
+    with _open(tmp_path) as root:
+        holder = DirectoryLease.under(root, "abc.lock", held)
+        contender = DirectoryLease.under(root, "abc.lock", taker)
+        with holder:
+            monkeypatch.setattr(StorageDir, "open_read", _stale)
+            record, entries = contender._read_holder()
+            monkeypatch.undo()
+            assert entries
+            assert record is None
+            assert contender._record_unreadable
+            assert holder_stale_after(record, taker, unreadable=True) == 1200
 
 
 @DESCRIPTORS
