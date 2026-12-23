@@ -7,7 +7,7 @@ import attrs.validators
 from pydra.utils.typing import is_optional, is_fileset_or_union, is_truthy_falsy
 from pydra.utils.general import get_fields
 from pydra.utils.typing import StateArray, is_lazy
-from pydra.utils.hash import hash_function
+from pydra.utils.hash import hash_function, values_equal
 import os
 import types
 import itertools
@@ -128,7 +128,7 @@ class Outputs:
         fields_str = ", ".join(
             f"{f.name}={getattr(self, f.name)!r}"
             for f in get_fields(self)
-            if getattr(self, f.name) != f.default
+            if not values_equal(getattr(self, f.name), f.default)
         )
         return f"{self.__class__.__name__}({fields_str})"
 
@@ -453,7 +453,7 @@ class Task(ty.Generic[OutputsType]):
         fields_str = ", ".join(
             f"{f.name}={getattr(self, f.name)!r}"
             for f in get_fields(self)
-            if getattr(self, f.name) != f.default
+            if not values_equal(getattr(self, f.name), f.default)
         )
         return f"{self.__class__.__name__}({fields_str})"
 

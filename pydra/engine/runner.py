@@ -1312,7 +1312,11 @@ def job_error(job: "Job", exc: BaseException) -> str:
         job.state_index if job.state_key is None else None,
         job.state_key,
     )
-    return f"Job {task_name!r}, {job.task!r}, errored:{error_msg}"
+    try:
+        task = repr(job.task)
+    except Exception as repr_exc:
+        task = f"<{type(job.task).__name__}: repr raised {repr_exc!r}>"
+    return f"Job {task_name!r}, {task}, errored:{error_msg}"
 
 
 class RecordedError(RuntimeError):

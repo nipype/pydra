@@ -330,6 +330,24 @@ def hash_function(obj, **kwargs):
     return hash_object(obj, **kwargs).hex()
 
 
+def values_equal(a: ty.Any, b: ty.Any) -> bool:
+    """Whether two values are equal, for any values: ``==`` where it returns a ``bool``,
+    otherwise (an array, a DataFrame, an ``__eq__`` that raises) whether their hashes match;
+    False when either cannot be hashed."""
+    if a is b:
+        return True
+    try:
+        equal = a == b
+    except Exception:
+        equal = None
+    if isinstance(equal, bool):
+        return equal
+    try:
+        return hash_function(a) == hash_function(b)
+    except Exception:
+        return False
+
+
 def hash_object(
     obj: object,
     cache: ty.Optional[Cache] = None,

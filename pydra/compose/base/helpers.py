@@ -13,7 +13,7 @@ if ty.TYPE_CHECKING:
 
 def is_set(value: ty.Any) -> bool:
     """Check if a value has been set."""
-    return value not in (attrs.NOTHING, NO_DEFAULT)
+    return value is not attrs.NOTHING and value is not NO_DEFAULT
 
 
 def ensure_field_objects(
