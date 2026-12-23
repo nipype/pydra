@@ -1,5 +1,6 @@
 """A named lease relative to an open directory (`DirectoryLease.under`)."""
 
+import errno
 import json
 import os
 import re
@@ -468,6 +469,48 @@ def test_a_removed_directory_fails_the_take_at_once(tmp_path):
         with pytest.raises(FileNotFoundError, match="removed"):
             with lease:
                 pass
+
+
+def _stale(*args, **kwargs):
+    """What an NFS client answers for an operation through a handle of a removed directory"""
+    raise OSError(errno.ESTALE, os.strerror(errno.ESTALE))
+
+
+@DESCRIPTORS
+@pytest.mark.timeout(60)
+def test_a_stale_handle_of_a_removed_directory_fails_the_take_at_once(
+    tmp_path, monkeypatch
+):
+    """A take under an open directory removed on an NFS server, whose handle then answers
+    ``ESTALE``, raises the `FileNotFoundError` a local file system gives"""
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    patient = LeaseSettings(stale_after=0.5, timeout=3600, attribute_delay=0)
+    with _open(parent) as root:
+        lease = DirectoryLease.under(root, "abc.lock", patient)
+        with lease:
+            pass
+        parent.rmdir()
+        monkeypatch.setattr(StorageDir, "fstat", _stale)
+        with pytest.raises(FileNotFoundError, match="removed"):
+            with lease:
+                pass
+
+
+@DESCRIPTORS
+def test_a_lease_directory_removed_on_nfs_while_listed_reads_as_absent(
+    tmp_path, monkeypatch
+):
+    """A lease directory its holder removes between its opening and its listing, which
+    then answers ``ESTALE`` on NFS, reads as absent, as ``ENOENT`` does"""
+    from pydra.engine.lease import _DirectoryFiles
+
+    (tmp_path / "abc.lock").mkdir()
+    with _open(tmp_path) as root:
+        files = _DirectoryFiles(root)
+        monkeypatch.setattr(StorageDir, "names", _stale)
+        with pytest.raises(FileNotFoundError, match="removed"):
+            files.listdir(tmp_path / "abc.lock")
 
 
 @DESCRIPTORS

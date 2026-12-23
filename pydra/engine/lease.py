@@ -524,7 +524,7 @@ class _DirectoryFiles:
         """The open parent of ``path`` and its last component"""
         *parents, name = path.relative_to(self.base).parts
         try:
-            with contextlib.ExitStack() as stack:
+            with _removed_if_stale(path), contextlib.ExitStack() as stack:
                 here = self.directory
                 for part in parents:
                     here = stack.enter_context(here.child(part))
@@ -585,10 +585,26 @@ class _DirectoryFiles:
         )
 
     def require_storage(self, lockfile: Path) -> None:
-        require_lease_storage(self.directory)
+        with _removed_if_stale(self.base):
+            require_lease_storage(self.directory)
 
     def now(self, lockfile: Path) -> float:
-        return storage_now(self.directory)
+        with _removed_if_stale(self.base):
+            return storage_now(self.directory)
+
+
+@contextlib.contextmanager
+def _removed_if_stale(path: Path) -> ty.Iterator[None]:
+    """Raise the ``ESTALE`` of an operation through a handle of a directory removed on an NFS
+    server as the `FileNotFoundError` a local file system raises for it."""
+    try:
+        yield
+    except OSError as err:
+        if _ESTALE is None or err.errno != _ESTALE:
+            raise
+        raise FileNotFoundError(
+            errno.ENOENT, "the lease's directory was removed", str(path)
+        ) from err
 
 
 _LeaseFiles = ty.Union[_PathFiles, "_DirectoryFiles"]
