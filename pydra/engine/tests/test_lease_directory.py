@@ -520,6 +520,30 @@ def test_a_lease_directory_removed_on_nfs_while_listed_reads_as_absent(
 
 
 @DESCRIPTORS
+def test_a_lease_directory_replaced_on_nfs_while_listed_reads_as_absent(
+    tmp_path, monkeypatch
+):
+    """A lease directory renamed aside and made again by another process between its
+    opening and its listing, which then answers ``ESTALE`` on NFS, reads as absent: the
+    directory listed is gone, though one is again at its path"""
+    from pydra.engine.lease import _DirectoryFiles
+
+    lockfile = tmp_path / "abc.lock"
+    lockfile.mkdir()
+
+    def replaced_then_stale(self):
+        lockfile.rename(tmp_path / "aside")
+        lockfile.mkdir()
+        _stale()
+
+    with _open(tmp_path) as root:
+        files = _DirectoryFiles(root)
+        monkeypatch.setattr(StorageDir, "names", replaced_then_stale)
+        with pytest.raises(FileNotFoundError, match="removed"):
+            files.listdir(lockfile)
+
+
+@DESCRIPTORS
 def test_a_stale_listing_of_a_lease_directory_that_exists_is_not_read_as_absent(
     tmp_path, monkeypatch
 ):
