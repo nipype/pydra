@@ -82,6 +82,7 @@ test = [
     "pympler >=1.1",
     "fileformats-extras[application,image] >=0.22.2",
     "numpy >=1.26",
+    "pandas",
     "pyld >=2.0",
     "psutil >=5.9.0",
     "python-dateutil >=2.8.2",
