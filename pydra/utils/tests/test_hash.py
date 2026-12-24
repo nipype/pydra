@@ -502,9 +502,13 @@ def text_file(tmp_path):
 
 @pytest.fixture
 def settled(monkeypatch):
-    """Hashes as if every file written so far was last changed long enough ago to be cached"""
+    """Hashes as if every file written so far was last changed long enough ago to be cached.
+    The clock is an hour ahead of this host's, past any skew between it and the file server
+    that stamps a network file system's times."""
     monkeypatch.setattr(
-        hash_module, "time_ns", lambda: time.time_ns() + TIMESTAMP_RESOLUTION_NS + 1
+        hash_module,
+        "time_ns",
+        lambda: time.time_ns() + TIMESTAMP_RESOLUTION_NS + 3600 * 10**9,
     )
 
 

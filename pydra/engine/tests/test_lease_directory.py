@@ -1,5 +1,6 @@
 """A named lease relative to an open directory (`DirectoryLease.under`)."""
 
+import errno
 import json
 import os
 import re
@@ -468,6 +469,151 @@ def test_a_removed_directory_fails_the_take_at_once(tmp_path):
         with pytest.raises(FileNotFoundError, match="removed"):
             with lease:
                 pass
+
+
+def _stale(*args, **kwargs):
+    """What an NFS client answers for an operation through a handle of a removed directory"""
+    raise OSError(errno.ESTALE, os.strerror(errno.ESTALE))
+
+
+@DESCRIPTORS
+@pytest.mark.timeout(60)
+def test_a_stale_handle_of_a_removed_directory_fails_the_take_at_once(
+    tmp_path, monkeypatch
+):
+    """A take under an open directory removed on an NFS server, whose handle then answers
+    ``ESTALE``, raises the `FileNotFoundError` a local file system gives"""
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    patient = LeaseSettings(stale_after=0.5, timeout=3600, attribute_delay=0)
+    with _open(parent) as root:
+        lease = DirectoryLease.under(root, "abc.lock", patient)
+        with lease:
+            pass
+        parent.rmdir()
+        monkeypatch.setattr(StorageDir, "fstat", _stale)
+        with pytest.raises(FileNotFoundError, match="removed"):
+            with lease:
+                pass
+
+
+@DESCRIPTORS
+def test_a_lease_directory_removed_on_nfs_while_listed_reads_as_absent(
+    tmp_path, monkeypatch
+):
+    """A lease directory its holder removes between its opening and its listing, which
+    then answers ``ESTALE`` on NFS, reads as absent, as ``ENOENT`` does"""
+    from pydra.engine.lease import _DirectoryFiles
+
+    lockfile = tmp_path / "abc.lock"
+    lockfile.mkdir()
+
+    def removed_then_stale(self):
+        lockfile.rmdir()
+        _stale()
+
+    with _open(tmp_path) as root:
+        files = _DirectoryFiles(root)
+        monkeypatch.setattr(StorageDir, "names", removed_then_stale)
+        with pytest.raises(FileNotFoundError, match="removed"):
+            files.listdir(lockfile)
+
+
+@DESCRIPTORS
+def test_a_lease_directory_replaced_on_nfs_while_listed_reads_as_absent(
+    tmp_path, monkeypatch
+):
+    """A lease directory renamed aside and made again by another process between its
+    opening and its listing, which then answers ``ESTALE`` on NFS, reads as absent: the
+    directory listed is gone, though one is again at its path"""
+    from pydra.engine.lease import _DirectoryFiles
+
+    lockfile = tmp_path / "abc.lock"
+    lockfile.mkdir()
+
+    def replaced_then_stale(self):
+        lockfile.rename(tmp_path / "aside")
+        lockfile.mkdir()
+        _stale()
+
+    with _open(tmp_path) as root:
+        files = _DirectoryFiles(root)
+        monkeypatch.setattr(StorageDir, "names", replaced_then_stale)
+        with pytest.raises(FileNotFoundError, match="removed"):
+            files.listdir(lockfile)
+
+
+@DESCRIPTORS
+def test_a_stale_listing_of_a_lease_directory_that_exists_is_not_read_as_absent(
+    tmp_path, monkeypatch
+):
+    """An ``ESTALE`` listing of a lease directory that is still there is raised as it is,
+    not read as a removal"""
+    from pydra.engine.lease import _DirectoryFiles
+
+    lockfile = tmp_path / "abc.lock"
+    lockfile.mkdir()
+    with _open(tmp_path) as root:
+        files = _DirectoryFiles(root)
+        monkeypatch.setattr(StorageDir, "names", _stale)
+        with pytest.raises(OSError) as info:
+            files.listdir(lockfile)
+    assert info.value.errno == errno.ESTALE
+    assert not isinstance(info.value, FileNotFoundError)
+
+
+@DESCRIPTORS
+def test_a_stale_holder_record_read_is_unreadable_and_judged_by_the_cap(
+    tmp_path, monkeypatch
+):
+    """An ``ESTALE`` read of a live holder's record counts as an unreadable record, so
+    the holder is judged by ``max_honoured_stale_after``, not the taker's own window"""
+    from pydra.engine.lease import holder_stale_after
+
+    held = LeaseSettings(stale_after=600, timeout=3600, attribute_delay=0)
+    taker = LeaseSettings(
+        stale_after=600, timeout=3600, attribute_delay=0, max_honoured_stale_after=1200
+    )
+    with _open(tmp_path) as root:
+        holder = DirectoryLease.under(root, "abc.lock", held)
+        contender = DirectoryLease.under(root, "abc.lock", taker)
+        with holder:
+            monkeypatch.setattr(StorageDir, "open_read", _stale)
+            record, entries = contender._read_holder()
+            monkeypatch.undo()
+            assert entries
+            assert record is None
+            assert contender._record_unreadable
+            assert (
+                holder_stale_after(
+                    record, taker, unreadable=contender._record_unreadable
+                )
+                == 1200
+            )
+
+
+@DESCRIPTORS
+def test_a_held_lease_listed_as_removed_is_neither_taken_over_nor_moved(tmp_path):
+    """A contender whose listing of a live holder's lease directory raises
+    `FileNotFoundError` (a stale handle read as a removal) and whose clock shows the lease
+    long stale neither takes the lease nor renames the holder's token"""
+    with _open(tmp_path) as root:
+        holder = DirectoryLease.under(root, "abc.lock", FAST)
+        contender = DirectoryLease.under(
+            root, "abc.lock", FAST, clock=lambda: time.time() + 3600
+        )
+
+        def removed(path):
+            raise FileNotFoundError(errno.ENOENT, "removed", str(path))
+
+        with holder:
+            token = holder.token_dir
+            contender._idle.listdir = removed
+            assert not contender._attempt()
+            assert not contender.held
+            assert holder.held
+            assert token.is_dir()
+            assert [p.name for p in (tmp_path / "abc.lock").iterdir()] == [token.name]
 
 
 @DESCRIPTORS

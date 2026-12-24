@@ -554,7 +554,10 @@ class _DirectoryFiles:
             src.rename(old, dst, new)
 
     def listdir(self, path: Path) -> list[str]:
-        with self._opened(path) as here:
+        opened: list[tuple[int, int]] = []
+        with _removed_if_stale(path, opened), self._opened(path) as here:
+            st = here.fstat()
+            opened.append((st.st_dev, st.st_ino))
             return here.names()
 
     def lstat(self, path: Path) -> os.stat_result:
@@ -585,10 +588,36 @@ class _DirectoryFiles:
         )
 
     def require_storage(self, lockfile: Path) -> None:
-        require_lease_storage(self.directory)
+        with _removed_if_stale(self.base):
+            require_lease_storage(self.directory)
 
     def now(self, lockfile: Path) -> float:
-        return storage_now(self.directory)
+        with _removed_if_stale(self.base):
+            return storage_now(self.directory)
+
+
+@contextlib.contextmanager
+def _removed_if_stale(
+    path: Path, opened: ty.Sequence[tuple[int, int]] = ()
+) -> ty.Iterator[None]:
+    """Raise the ``ESTALE`` of an operation through a handle of the directory ``path`` as
+    the `FileNotFoundError` a local file system raises, when ``path`` is gone or, given
+    the ``(st_dev, st_ino)`` the handle was ``opened`` on, holds another directory; any
+    other ``ESTALE`` is raised as it is."""
+    try:
+        yield
+    except OSError as err:
+        if _ESTALE is None or err.errno != _ESTALE:
+            raise
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            raise FileNotFoundError(errno.ENOENT, "removed", str(path)) from err
+        except OSError:
+            raise err
+        if opened and (st.st_dev, st.st_ino) not in opened:
+            raise FileNotFoundError(errno.ENOENT, "removed", str(path)) from err
+        raise
 
 
 _LeaseFiles = ty.Union[_PathFiles, "_DirectoryFiles"]
