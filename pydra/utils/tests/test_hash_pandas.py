@@ -81,3 +81,78 @@ def test_a_serializer_on_a_pandas_base_class_is_kept():
 def test_pandas_scalars_hash_by_value(a, b):
     assert hash_function(a) != hash_function(b)
     assert hash_function(a) == hash_function(copy.copy(a))
+
+
+_TAG_DTYPE = '''
+import numpy as np
+import pandas as pd
+
+
+class TagDtype(pd.Int64Dtype):
+    """An extension dtype with the default ``object.__repr__``"""
+
+    name = "tag64"
+    unit = "m"
+    _metadata = ("unit",)
+    __repr__ = object.__repr__
+
+    @classmethod
+    def construct_array_type(cls):
+        return TagArray
+
+
+class SecondsDtype(TagDtype):
+    """`TagDtype` under its name, differing only in its metadata"""
+
+    unit = "s"
+
+
+SecondsDtype.__name__ = SecondsDtype.__qualname__ = "TagDtype"
+
+
+class TagArray(pd.arrays.IntegerArray):
+    dtype_class = TagDtype
+
+    @property
+    def dtype(self):
+        return self.dtype_class()
+
+
+class SecondsArray(TagArray):
+    dtype_class = SecondsDtype
+
+
+def series(array=TagArray):
+    return pd.Series(array(np.array([1, 2]), np.array([False, False])))
+'''
+
+_PRINT_HASH = (
+    "import sys; sys.path.insert(0, sys.argv[1])\n"
+    "from tagdtype import series\n"
+    "from pydra.utils.hash import hash_function\n"
+    "print(hash_function(series()))\n"
+)
+
+
+def test_an_extension_dtype_hashes_the_same_in_every_process(tmp_path):
+    (tmp_path / "tagdtype.py").write_text(_TAG_DTYPE)
+    hashes = [
+        subprocess.run(
+            [sys.executable, "-c", _PRINT_HASH, str(tmp_path)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=120,
+        ).stdout.strip()
+        for _ in range(2)
+    ]
+    assert hashes[0] == hashes[1]
+
+
+def test_an_extension_dtype_keys_its_metadata(tmp_path, monkeypatch):
+    (tmp_path / "tagdtype.py").write_text(_TAG_DTYPE)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    tagdtype = __import__("tagdtype")
+    assert hash_function(tagdtype.series()) != hash_function(
+        tagdtype.series(tagdtype.SecondsArray)
+    )

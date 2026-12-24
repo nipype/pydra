@@ -1,5 +1,6 @@
 """Runtime objects hash, as task inputs and as globals a task's code reads."""
 
+import collections
 import concurrent.futures
 import contextvars
 import dataclasses
@@ -261,3 +262,89 @@ def test_a_value_reduce_cannot_reduce_hashes_by_its_attributes(make, golden):
     assert hash_function(contextvars.ContextVar("a")) != hash_function(
         contextvars.ContextVar("b")
     )
+
+
+class Fresh:
+    def __reduce__(self):
+        return (Fresh, (Fresh(),))
+
+
+def nested(depth: int, make=collections.deque):
+    value = make()
+    for _ in range(depth):
+        value = make([value])
+    return value
+
+
+def closed(stream):
+    stream.close()
+    return stream
+
+
+# a depth the generic path hashed: past the reduce path's stack, short of the generic's
+DEPTH = 300
+
+_HELD: list = []
+
+
+@python.define
+def ReadsHeld(x: int) -> str:
+    return type(_HELD[0]).__name__
+
+
+def attempt(fn: ty.Callable[[], ty.Any]) -> tuple[ty.Any, str | None]:
+    """``fn()``, or the RecursionError it raised as text, kept out of pytest's report"""
+    try:
+        return fn(), None
+    except RecursionError as e:
+        return None, f"RecursionError: {e}"
+
+
+def run(task, tmp_path, held=None):
+    _HELD[:] = [held]
+    try:
+        with Submitter(worker="debug", cache_root=tmp_path / "cache") as sub:
+            return attempt(lambda: sub(task))
+    finally:
+        _HELD.clear()
+
+
+@pytest.mark.parametrize(
+    "make, name",
+    [
+        (lambda: closed(io.BytesIO(b"a")), "BytesIO"),
+        (lambda: closed(io.StringIO("a")), "StringIO"),
+        (Fresh, "Fresh"),
+        (lambda: nested(DEPTH), "deque"),
+        (lambda: nested(DEPTH, lambda v=(): ValueError(*v)), "ValueError"),
+    ],
+)
+@pytest.mark.parametrize("as_global", [False, True])
+def test_a_value_the_generic_path_hashed_runs(make, name, as_global, tmp_path):
+    value = make()
+    task = ReadsHeld(x=1) if as_global else Echo(x=value)
+    result, error = run(task, tmp_path, held=value)
+    assert error is None, error
+    assert not result.errored, str(result.errors)[:2000]
+    assert result.outputs.out == name
+    first, error = attempt(lambda: hash_function(make()))
+    assert error is None, error
+    assert first == hash_function(make())
+
+
+@pytest.mark.parametrize("as_global", [False, True])
+def test_a_value_too_deep_for_any_path_fails_promptly(as_global, tmp_path):
+    value = nested(sys.getrecursionlimit(), list)
+    task = ReadsHeld(x=1) if as_global else Echo(x=value)
+    _, error = run(task, tmp_path, held=value)
+    assert error is not None and error.startswith("RecursionError")
+
+
+def test_closed_streams_hash_by_type():
+    assert hash_function(closed(io.BytesIO(b"a"))) == hash_function(
+        closed(io.BytesIO(b"b"))
+    )
+    assert hash_function(closed(io.BytesIO(b"a"))) != hash_function(
+        closed(io.StringIO("a"))
+    )
+    assert hash_function(closed(io.BytesIO(b"a"))) != hash_function(io.BytesIO(b"a"))
