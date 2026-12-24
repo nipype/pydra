@@ -663,6 +663,10 @@ def classify(ex: "NodeExecution") -> tuple[str, ty.Any]:
         spec.prev_fields[u] = [
             f for f in state.other_states[u][1] if f"{ex.name}.{f}" not in inner
         ]
+    if state.projected:
+        # a projected upstream is read at the node's full state, which only the
+        # static and barrier paths index
+        return barrier(f": it reads {state.projected} at a projection of an upstream")
     return "partial", PartialExpansion(ex, spec)
 
 

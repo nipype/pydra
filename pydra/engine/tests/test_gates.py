@@ -166,7 +166,9 @@ def run_inline(job) -> Result:
         if f.name != "function" and not f.name.startswith("_")
     }
     out = task.function(**inputs)
-    return Result(cache_dir=job.cache_dir, outputs=task.Outputs(out=out), task=task)
+    names = [f.name for f in attrs.fields(task.Outputs) if not f.name.startswith("_")]
+    values = dict(zip(names, out)) if len(names) > 1 else {names[0]: out}
+    return Result(cache_dir=job.cache_dir, outputs=task.Outputs(**values), task=task)
 
 
 def drive(runner, complete=run_inline):
@@ -748,3 +750,554 @@ def test_plan_places_only_gated_on_elements(tmp_path):
     assert d.gated == 2 and d.absent == 0
     ((shown,),) = placer.shown
     assert not shown._gated and shown._propagated_absent is None
+
+
+# -- routes over a split: one element per record ----------------------------------------------------
+
+
+@python.define(outputs=["g0", "g1"])
+def Gates(code: int):
+    """The two gates of a record coded in base 3: 0 False, 1 True, 2 Absent"""
+    value = {0: False, 1: True, 2: Absent(cause="unknown", source="Gates")}
+    return value[code % 3], value[code // 3 % 3]
+
+
+@python.define(outputs=["g0", "g1", "g2"])
+def Fan(x: int):
+    return x, x + 1, x + 2
+
+
+@python.define
+def Sum3(a: int, b: int, c: int) -> int:
+    return a + b + c
+
+
+@workflow.define
+def SplitDiamond(xs: list[int]) -> list[int]:
+    g = workflow.add(Fan().split(x=xs), name="G")
+    c0 = workflow.add(Inc(a=g.g0), name="C0")
+    c1 = workflow.add(Inc(a=g.g1), name="C1")
+    m = workflow.add(Sum3(a=g.g2, b=c0.out, c=c1.out), name="M")
+    return m.out
+
+
+def test_split_diamond_one_element_per_record(submitter):
+    """A diamond over one split node keeps the split: no outer product"""
+    rounds = drive(runner_for(submitter, SplitDiamond(xs=[1, 2, 3])))
+    assert len(dispatched(rounds, "M")) == 3
+    assert submitter(SplitDiamond(xs=[1, 2, 3])).outputs.out == [8, 11, 14]
+
+
+@workflow.define
+def SplitRoute(codes: list[int]) -> list:
+    g = workflow.add(Gates().split(code=codes), name="G")
+    c0 = workflow.add(Inc(a=1), name="C0", when=g.g0)
+    c1 = workflow.add(Dec(a=1), name="C1", when=g.g1, unless=[g.g0])
+    m = workflow.add(
+        select(2)(when_0=g.g0, value_0=c0.out, when_1=g.g1, value_1=c1.out),
+        name="merge",
+    )
+    return m.out
+
+
+def test_split_route_one_element_per_record(submitter):
+    """A 2-case route per record of a split gate node: every node has one element per
+    record, and each record follows the ordered rule"""
+    codes = list(range(9)) * 3  # every (g0, g1) pair, 27 records
+    rounds = drive(runner_for(submitter, SplitRoute(codes=codes)))
+    for name in ("C0", "C1", "merge"):
+        elements = [s.job.state_index for s in settled(rounds, name)]
+        elements += [j.state_index for j in dispatched(rounds, name)]
+        assert sorted(elements) == list(range(len(codes)))
+    out = submitter(SplitRoute(codes=codes)).outputs.out
+    assert len(out) == len(codes)
+    expected = {
+        (True, None): 2,  # case 0 runs
+        (False, True): 0,  # case 1 runs
+        (False, False): "not-routed",
+        ("A", None): "unknown",  # an Absent first gate decides
+        (False, "A"): "unknown",
+    }
+    for code, value in zip(codes, out):
+        g0, g1 = code % 3, code // 3 % 3
+        key = (
+            {0: False, 1: True, 2: "A"}[g0],
+            None if g0 in (1, 2) else {0: False, 1: True, 2: "A"}[g1],
+        )
+        want = expected[key]
+        assert (value.cause if isinstance(value, Absent) else value) == want
+
+
+@python.define
+def Add2(a: int, b: int) -> int:
+    return a + b
+
+
+@workflow.define
+def ZipDiamond(xs: list[int], ys: list[int]) -> list[int]:
+    a = workflow.add(Count().split(x=xs), name="A")
+    b = workflow.add(Count().split(x=ys), name="B")
+    p = workflow.add(Add2(a=a.out, b=b.out).split(("_A", "_B")), name="P")
+    c0 = workflow.add(Inc(a=p.out), name="C0")
+    c1 = workflow.add(Inc(a=p.out), name="C1")
+    m = workflow.add(Sum3(a=p.out, b=c0.out, c=c1.out), name="M")
+    return m.out
+
+
+@workflow.define
+def ZipSplitDiamond(xs: list[int], ys: list[int], zs: list[int]) -> list[int]:
+    a = workflow.add(Count().split(x=xs), name="A")
+    b = workflow.add(Count().split(x=ys), name="B")
+    s = workflow.add(Count().split(x=zs), name="S")
+    p = workflow.add(
+        Sum3(a=a.out, b=b.out, c=s.out).split([("_A", "_B"), "_S"]), name="P"
+    )
+    c0 = workflow.add(Inc(a=p.out), name="C0")
+    c1 = workflow.add(Inc(a=p.out), name="C1")
+    m = workflow.add(Sum3(a=p.out, b=c0.out, c=c1.out), name="M")
+    return m.out
+
+
+def elements(rounds, name) -> list:
+    """The state indices of a node's elements, dispatched or settled"""
+    found = [s.job.state_index for s in settled(rounds, name)]
+    return sorted(found + [j.state_index for j in dispatched(rounds, name)])
+
+
+@pytest.mark.parametrize(
+    "task, expected",
+    [
+        (ZipDiamond(xs=[1, 2, 3], ys=[10, 20, 30]), [35, 68, 101]),
+        (
+            ZipSplitDiamond(xs=[1, 2], ys=[10, 20], zs=[100, 200, 300]),
+            [
+                3 * (a + b + z) + 2
+                for a, b in ((1, 10), (2, 20))
+                for z in (100, 200, 300)
+            ],
+        ),
+    ],
+    ids=["zip", "zip-outer-split"],
+)
+def test_diamond_over_zipped_split_one_element_per_record(submitter, task, expected):
+    """A diamond over a node with a zipped or outer upstream state keeps that state"""
+    rounds = drive(runner_for(submitter, task))
+    assert elements(rounds, "M") == list(range(len(expected)))
+    assert submitter(task).outputs.out == expected
+
+
+@workflow.define
+def ZipRoute(xs: list[int], ys: list[int]) -> list:
+    a = workflow.add(Count().split(x=xs), name="A")
+    b = workflow.add(Count().split(x=ys), name="B")
+    code = workflow.add(Add2(a=a.out, b=b.out).split(("_A", "_B")), name="code")
+    g = workflow.add(Gates(code=code.out), name="G")
+    c0 = workflow.add(Inc(a=1), name="C0", when=g.g0)
+    c1 = workflow.add(Dec(a=1), name="C1", when=g.g1, unless=[g.g0])
+    m = workflow.add(
+        select(2)(when_0=g.g0, value_0=c0.out, when_1=g.g1, value_1=c1.out),
+        name="merge",
+    )
+    return m.out
+
+
+def test_route_over_zipped_pair_one_element_per_record(submitter):
+    """A 2-case route whose gate node reads a scalar-zipped pair: one element per
+    record in every node, and each record follows the ordered rule"""
+    codes = list(range(9)) + [1, 3, 5]  # 12 records, every (g0, g1) pair
+    xs, ys = [c % 3 for c in codes], [c - c % 3 for c in codes]
+    rounds = drive(runner_for(submitter, ZipRoute(xs=xs, ys=ys)))
+    for name in ("G", "C0", "C1", "merge"):
+        assert elements(rounds, name) == list(range(len(codes)))
+    out = submitter(ZipRoute(xs=xs, ys=ys)).outputs.out
+    gate = {0: False, 1: True, 2: "A"}
+    for code, value in zip(codes, out):
+        g0, g1 = gate[code % 3], gate[code // 3 % 3]
+        want = (
+            2
+            if g0 is True
+            else (
+                "unknown"
+                if g0 == "A"
+                else (0 if g1 is True else "unknown" if g1 == "A" else "not-routed")
+            )
+        )
+        assert (value.cause if isinstance(value, Absent) else value) == want
+
+
+# -- a node reading an upstream directly and through a descendant whose state holds it: the
+# upstream is read at the projection of the descendant's element ---------------------------------
+
+
+@python.define
+def Tup(p: int, q: int, r: int = 0) -> list:
+    return [p, q, r]
+
+
+@workflow.define
+def ReadPA(xs: list[int], ys: list[int], zip_: bool = False) -> list:
+    a = workflow.add(Count().split(x=xs), name="A")
+    b = workflow.add(Count().split(x=ys), name="B")
+    pair = Add2(a=a.out, b=b.out).split(("_A", "_B") if zip_ else ["_A", "_B"])
+    p = workflow.add(pair, name="P")
+    m = workflow.add(Tup(p=p.out, q=a.out), name="M")
+    return m.out
+
+
+@workflow.define
+def ReadPAB(xs: list[int], ys: list[int], explicit: bool = False) -> list:
+    a = workflow.add(Count().split(x=xs), name="A")
+    b = workflow.add(Count().split(x=ys), name="B")
+    p = workflow.add(Add2(a=a.out, b=b.out), name="P")
+    tup = Tup(p=p.out, q=a.out, r=b.out)
+    m = workflow.add(tup.split(["_A", "_B"]) if explicit else tup, name="M")
+    return m.out
+
+
+@workflow.define
+def ReadPCB(xs: list[int], ys: list[int]) -> list:
+    a = workflow.add(Count().split(x=xs), name="A")
+    b = workflow.add(Count().split(x=ys), name="B")
+    p = workflow.add(Add2(a=a.out, b=b.out), name="P")
+    c = workflow.add(Inc(a=p.out), name="C")
+    m = workflow.add(Tup(p=p.out, q=c.out, r=b.out), name="M")
+    return m.out
+
+
+@workflow.define
+def ReadAncestorOwnSplit(xs: list[int], ys: list[int]) -> list:
+    s = workflow.add(Count().split(x=xs), name="S")
+    g = workflow.add(Add2(a=s.out).split(["_S", "b"], b=ys), name="G")
+    c = workflow.add(Inc(a=g.out), name="C")
+    m = workflow.add(Tup(p=s.out, q=g.out, r=c.out), name="M")
+    return m.out
+
+
+@workflow.define
+def ReadOuterTerm(xs: list[int], ys: list[int], zs: list[int]) -> list:
+    a = workflow.add(Count().split(x=xs), name="A")
+    b = workflow.add(Count().split(x=ys), name="B")
+    s = workflow.add(Count().split(x=zs), name="S")
+    p = workflow.add(
+        Sum3(a=a.out, b=b.out, c=s.out).split([("_A", "_B"), "_S"]), name="P"
+    )
+    m = workflow.add(Tup(p=p.out, q=s.out), name="M")
+    return m.out
+
+
+SIZES = [(2, 2), (3, 4)]
+
+
+def _axes(n, m):
+    return [10 * (i + 1) for i in range(n)], [i + 1 for i in range(m)]
+
+
+@pytest.mark.parametrize("n, m", SIZES)
+def test_read_outer_node_and_member(submitter, n, m):
+    xs, ys = _axes(n, m)
+    out = submitter(ReadPA(xs=xs, ys=ys)).outputs.out
+    assert out == [[a + b, a, 0] for a in xs for b in ys]
+
+
+@pytest.mark.parametrize("n", [2, 4])
+def test_read_zip_node_and_member(submitter, n):
+    xs, ys = _axes(n, n)
+    out = submitter(ReadPA(xs=xs, ys=ys, zip_=True)).outputs.out
+    assert out == [[a + b, a, 0] for a, b in zip(xs, ys)]
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("n, m", SIZES)
+def test_read_outer_node_and_both_members(submitter, n, m, explicit):
+    xs, ys = _axes(n, m)
+    out = submitter(ReadPAB(xs=xs, ys=ys, explicit=explicit)).outputs.out
+    assert out == [[a + b, a, b] for a in xs for b in ys]
+
+
+@pytest.mark.parametrize("n, m", SIZES)
+def test_read_outer_node_its_reader_and_member(submitter, n, m):
+    xs, ys = _axes(n, m)
+    out = submitter(ReadPCB(xs=xs, ys=ys)).outputs.out
+    assert out == [[a + b, a + b + 1, b] for a in xs for b in ys]
+
+
+@pytest.mark.parametrize("n, m", SIZES)
+def test_read_ancestor_beside_node_with_own_split(submitter, n, m):
+    xs, ys = _axes(n, m)
+    out = submitter(ReadAncestorOwnSplit(xs=xs, ys=ys)).outputs.out
+    assert out == [[s, s + b, s + b + 1] for s in xs for b in ys]
+
+
+@pytest.mark.parametrize("n, m", SIZES)
+def test_read_outer_term_beside_zip_outer_split(submitter, n, m):
+    xs, zs = _axes(n, m)
+    ys = [100 * x for x in xs]
+    out = submitter(ReadOuterTerm(xs=xs, ys=ys, zs=zs)).outputs.out
+    assert out == [[a + b + z, z, 0] for a, b in zip(xs, ys) for z in zs]
+
+
+@python.define
+def Items(n: int) -> list[int]:
+    return list(range(1, n + 1))
+
+
+@workflow.define
+def ReadPAPartial(n: int, ys: list[int]) -> list:
+    items = workflow.add(Items(n=n), name="I")
+    a = workflow.add(Count().split(x=items.out), name="A")
+    b = workflow.add(Count().split(x=ys), name="B")
+    p = workflow.add(Add2(a=a.out, b=b.out), name="P")
+    m = workflow.add(Tup(p=p.out, q=a.out), name="M")
+    return m.out
+
+
+@pytest.mark.parametrize("n, m", SIZES)
+def test_projection_beside_an_upstream_expanded_per_element(submitter, n, m):
+    """An upstream split over a lazy list, read directly and through a descendant"""
+    ys = [10 * (i + 1) for i in range(m)]
+    out = submitter(ReadPAPartial(n=n, ys=ys)).outputs.out
+    assert out == [[a + b, a, 0] for a in range(1, n + 1) for b in ys]
+
+
+@python.define
+def Tup4(s: int, g: int, c0: int, c1: int) -> list:
+    return [s, g, c0, c1]
+
+
+@workflow.define
+def ChainDiamond(xs: list[int], late: bool = False) -> list:
+    s = workflow.add(Count().split(x=xs), name="S")
+    g = workflow.add(Count(x=s.out), name="G")
+    c0 = workflow.add(Inc(a=g.out), name="C0")
+    c1 = workflow.add(Inc(a=g.out), name="C1")
+    first = c1.out if late else g.out
+    m = workflow.add(Tup4(s=s.out, g=first, c0=c0.out, c1=c1.out), name="M")
+    return m.out
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_diamond_over_an_inheriting_chain_reads_one_element(submitter, late):
+    """Readers that inherit a split through a chain of nodes are read at its element"""
+    out = submitter(ChainDiamond(xs=[1, 2, 3], late=late)).outputs.out
+    assert out == [[x, x + 1 if late else x, x + 1, x + 1] for x in (1, 2, 3)]
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_projected_node_is_never_expanded_per_element(submitter, monkeypatch, grouped):
+    """A node with a projected upstream takes the barrier path, which reads every
+    upstream at its full state, or is a typed error when it cannot"""
+    from pydra.engine import runner as runner_mod
+    from pydra.engine.partial import classify
+    from pydra.engine.state import Grouping, PydraStateError
+
+    modes = {}
+
+    def forced(ex):
+        if ex.name == "P":
+            assert classify(ex)[0] == "partial"  # what P is without a projection
+            ex.state.projected = ["B"]
+            if grouped:  # a grouping node cannot be a barrier
+                ex.state.group_by = {"P.unused": Grouping("P.unused", [0])}
+            modes["P"] = classify(ex)
+        return modes["P"] if ex.name == "P" else classify(ex)
+
+    monkeypatch.setattr(runner_mod, "classify", forced)
+    runner = runner_for(submitter, ReadPAPartial(n=2, ys=[10, 20]))
+    drive(runner)
+    mode, detail = modes["P"]
+    if grouped:
+        assert mode == "error" and isinstance(detail, PydraStateError)
+        assert "projection" in str(detail)
+    else:
+        assert mode == "barrier"
+
+
+# -- siblings: inputs tracing back to one split through nodes that only inherit share its
+# index ---------------------------------------------------------------------------------------------
+
+
+@python.define
+def Double2(a: int) -> int:
+    return 2 * a
+
+
+@python.define
+def Mul(a: int, y: int) -> int:
+    return a * y
+
+
+@workflow.define
+def Siblings(xs: list[int], shape: str = "two", ys: list[int] = ()) -> list:
+    r = workflow.add(Count().split(x=xs), name="R")
+    s = workflow.add(Inc(a=r.out), name="S")
+    if shape == "chain":
+        t = workflow.add(Double2(a=workflow.add(Inc(a=r.out), name="I").out), name="T")
+    elif shape == "own":
+        t = workflow.add(Mul(a=r.out).split(["_R", "y"], y=ys), name="T")
+    else:
+        t = workflow.add(Double2(a=r.out), name="T")
+    if shape == "three":
+        u = workflow.add(Dec(a=r.out), name="U")
+        m = workflow.add(Tup(p=s.out, q=t.out, r=u.out), name="M")
+    elif shape == "explicit":
+        m = workflow.add(Tup(p=s.out, q=t.out).split(["_S", "_T"]), name="M")
+    else:
+        m = workflow.add(Tup(p=s.out, q=t.out), name="M")
+    return m.out
+
+
+@workflow.define
+def Independent(xs: list[int], ys: list[int]) -> list:
+    r = workflow.add(Count().split(x=xs), name="R")
+    q = workflow.add(Count().split(x=ys), name="Q")
+    s = workflow.add(Inc(a=r.out), name="S")
+    t = workflow.add(Double2(a=q.out), name="T")
+    m = workflow.add(Tup(p=s.out, q=t.out), name="M")
+    return m.out
+
+
+RECORDS = [3, 12]
+
+
+def _records(n):
+    return [10 * (i + 1) for i in range(n)]
+
+
+@pytest.mark.parametrize("n", RECORDS)
+def test_siblings_share_their_split(submitter, n):
+    xs = _records(n)
+    out = submitter(Siblings(xs=xs)).outputs.out
+    assert out == [[x + 1, 2 * x, 0] for x in xs]
+
+
+@pytest.mark.parametrize("n", RECORDS)
+def test_three_siblings_share_their_split(submitter, n):
+    xs = _records(n)
+    out = submitter(Siblings(xs=xs, shape="three")).outputs.out
+    assert out == [[x + 1, 2 * x, x - 1] for x in xs]
+
+
+@pytest.mark.parametrize("n", RECORDS)
+def test_siblings_through_chains_of_different_length(submitter, n):
+    xs = _records(n)
+    out = submitter(Siblings(xs=xs, shape="chain")).outputs.out
+    assert out == [[x + 1, 2 * (x + 1), 0] for x in xs]
+
+
+@pytest.mark.parametrize("n", RECORDS)
+def test_sibling_with_its_own_split_is_projected(submitter, n):
+    xs, ys = _records(n), [2, 3]
+    out = submitter(Siblings(xs=xs, shape="own", ys=ys)).outputs.out
+    assert out == [[x + 1, x * y, 0] for x in xs for y in ys]
+
+
+@pytest.mark.parametrize("n", RECORDS)
+def test_independent_splits_still_cross(submitter, n):
+    xs, ys = _records(n), [1, 2]
+    out = submitter(Independent(xs=xs, ys=ys)).outputs.out
+    assert out == [[x + 1, 2 * y, 0] for x in xs for y in ys]
+
+
+@pytest.mark.parametrize("n", RECORDS)
+def test_explicit_outer_of_siblings_crosses(submitter, n):
+    xs = _records(n)
+    out = submitter(Siblings(xs=xs, shape="explicit")).outputs.out
+    assert out == [[x + 1, 2 * z, 0] for x in xs for z in xs]
+
+
+@workflow.define
+def OuterWithAncestor(xs: list[int]) -> list:
+    r = workflow.add(Count().split(x=xs), name="R")
+    s = workflow.add(Inc(a=r.out), name="S")
+    m = workflow.add(Tup(p=s.out, q=r.out).split(["_S", "_R"]), name="M")
+    return m.out
+
+
+@pytest.mark.parametrize("n", RECORDS)
+def test_explicit_outer_of_a_node_and_its_ancestor_crosses(submitter, n):
+    xs = _records(n)
+    out = submitter(OuterWithAncestor(xs=xs)).outputs.out
+    assert out == [[x + 1, z, 0] for x in xs for z in xs]
+
+
+# -- an upstream the splitter does not name, beside a named splitter, is read at the
+# shared record ----------------------------------------------------------------------------------
+
+
+@python.define
+def Small(a: int) -> bool:
+    return a < 25
+
+
+@workflow.define
+def ZipWithUnnamed(xs: list[int], gate: bool = False) -> list:
+    r = workflow.add(Count().split(x=xs), name="records")
+    x = workflow.add(Inc(a=r.out), name="X")
+    y = workflow.add(Double2(a=r.out), name="Y")
+    if gate:
+        g = workflow.add(Small(a=r.out), name="G")
+        h = Tup(p=r.out, q=x.out).split(("_X", "_records"))
+        m = workflow.add(h, name="M", when=g.out)
+    else:
+        h = Tup(p=r.out, q=x.out, r=y.out).split(("_X", "_records"))
+        m = workflow.add(h, name="M")
+    return m.out
+
+
+@pytest.mark.parametrize("n", RECORDS)
+def test_unnamed_sibling_beside_a_named_zip_reads_its_record(submitter, n):
+    xs = _records(n)
+    out = submitter(ZipWithUnnamed(xs=xs)).outputs.out
+    assert out == [[x, x + 1, 2 * x] for x in xs]
+
+
+@pytest.mark.parametrize("n", RECORDS)
+def test_gate_from_a_mapped_node_beside_a_named_zip(submitter, n):
+    xs = _records(n)
+    out = submitter(ZipWithUnnamed(xs=xs, gate=True)).outputs.out
+    assert [o if isinstance(o, list) else o.cause for o in out] == [
+        [x, x + 1, 0] if x < 25 else "not-routed" for x in xs
+    ]
+
+
+@workflow.define
+def KeyedIndependent(xs: list[int], qs: list[int]) -> list:
+    r = workflow.add(Count().split(x=xs), name="R")
+    a = workflow.add(Items(n=r.out), name="A")
+    q = workflow.add(Count().split(x=qs), name="Q")
+    m = workflow.add(Tup(p=q.out).split(("_Q", "q"), q=a.out), name="M")
+    return m.out
+
+
+def test_keyed_operand_not_sharing_the_source_split_is_refused_at_construction():
+    from pydra.engine.state import PydraStateError
+
+    with pytest.raises(PydraStateError, match="pairs its elements with those of 'Q'"):
+        Workflow.construct(KeyedIndependent(xs=[2, 3], qs=[7, 8]))
+
+
+@pytest.mark.parametrize(
+    "chosen, mode, zip_advised",
+    [
+        (("B", "BK"), "plain", True),
+        (("G", "PRQ"), "plain", False),
+        (("R", "Q", "G"), "zipsub", False),
+    ],
+    ids=["same-source items", "different axes", "zip group"],
+)
+def test_overlap_refusal_advises_a_zip_only_over_one_sources_items(
+    chosen, mode, zip_advised
+):
+    """The zip pairs two upstreams only when each adds the items of one source; else
+    the advice is the outer splitter or a node holding both"""
+    from pydra.engine.state import PydraStateError
+    from pydra.engine.tests import state_oracle as oracle
+
+    task = oracle.build(chosen, mode, "Advice_" + "_".join(chosen))(r=[3, 13])
+    with pytest.raises(PydraStateError, match="without either holding") as error:
+        Workflow.construct(task)
+    message = str(error.value)
+    assert ("zip them" in message) is zip_advised
+    assert "outer splitter" in message and "node that holds both" in message
+    if zip_advised:
+        assert "('_B', '_BK')" in message
