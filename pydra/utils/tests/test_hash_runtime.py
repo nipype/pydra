@@ -20,7 +20,7 @@ import pytest
 
 from pydra.compose import python
 from pydra.engine.submitter import Submitter
-from pydra.utils.hash import hash_function
+from pydra.utils.hash import Cache, TaskFunction, hash_function
 
 _CV: contextvars.ContextVar = contextvars.ContextVar("cv", default=1)
 _POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -427,3 +427,30 @@ def test_a_fallback_leaves_no_trace_in_later_hashes(tmp_path):
     assert clean == after
     assert hash_c(3, "clean") != clean
     assert hash_c(3, "after-fallback") != after
+
+
+_SETTINGS = collections.deque([1, 2])
+
+
+def scaled(x):
+    return x * len(_SETTINGS)
+
+
+def rescaled(x):
+    return x * len(_SETTINGS) + 1
+
+
+rescaled.__name__ = rescaled.__qualname__ = "scaled"
+
+
+def declared(function, levels):
+    cache = Cache()
+    hash_function(around(levels, TaskFunction(function, "1")), cache=cache)
+    return cache.declared
+
+
+@pytest.mark.parametrize("levels", [5, 120])
+def test_a_declared_version_records_its_reduced_code_digest_at_any_nesting(levels):
+    assert declared(scaled, levels) == declared(scaled, 0)
+    assert declared(rescaled, levels) == declared(rescaled, 0)
+    assert declared(scaled, levels) != declared(rescaled, levels)
