@@ -1312,7 +1312,11 @@ def job_error(job: "Job", exc: BaseException) -> str:
         job.state_index if job.state_key is None else None,
         job.state_key,
     )
-    return f"Job {task_name!r}, {job.task!r}, errored:{error_msg}"
+    try:
+        task = repr(job.task)
+    except Exception as repr_exc:
+        task = f"<{type(job.task).__name__}: repr raised {repr_exc!r}>"
+    return f"Job {task_name!r}, {task}, errored:{error_msg}"
 
 
 class RecordedError(RuntimeError):
@@ -2602,8 +2606,7 @@ class GraphRunner:
             self._failed = True
             if self._first_error is None:
                 self._first_error = exc
-            frame.errors.append(job_error(job, exc))
-            self._record(frame, job_entry(job, exc, reported=True))
+            self._record_failure(frame, job, exc)
         else:
             job._held = outcome
             if outcome is not None and outcome.committed is not None:
@@ -2613,8 +2616,7 @@ class GraphRunner:
                 exc = result_error(job, outcome)
                 job._errored = True
                 self._failed = True
-                frame.errors.append(job_error(job, exc))
-                self._record(frame, job_entry(job, exc, reported=True))
+                self._record_failure(frame, job, exc)
             else:
                 forget_outcome(self.store, job)
         if self._first.get(job.slot) is job:
@@ -2624,6 +2626,17 @@ class GraphRunner:
                 self._waiting_twins.discard(twin)
                 self._share(twin, outcome)
         self._collect_resolution_errors()
+
+    def _record_failure(self, frame: "_Frame", job: Job, exc: BaseException) -> None:
+        """Describe and record a job's failure; an exception doing so has ``exc`` as its
+        cause"""
+        try:
+            frame.errors.append(job_error(job, exc))
+            self._record(frame, job_entry(job, exc, reported=True))
+        except Exception as record_exc:
+            if record_exc.__cause__ is None:
+                raise record_exc from exc
+            raise
 
     def retry(self, job: Job) -> None:
         """Hand a job reported :class:`NotRun` out again at the next :meth:`ready`, with

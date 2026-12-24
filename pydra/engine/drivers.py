@@ -83,7 +83,8 @@ async def drive(
     complete, failed or interrupted, every open handle is cancelled and the runner's leases
     are released (off the loop). The executors are never closed: whoever made them closes
     them, so an executor that holds warm workers (a ``WarmPool``) keeps them from one run to
-    the next. Failures are left on ``runner.errors``.
+    the next. Failures are left on ``runner.errors``; an exception the runner raises
+    completing an outcome is raised, with the job's failure as its cause.
 
     The runner is asked for every ready job: the driver sets no cap. A scheduler worker's
     executor bounds its own submissions (``max_concurrent`` of `WorkerExecutor`). Under
@@ -113,6 +114,8 @@ async def drive(
     waiting: "dict[str, deque[Job]]" = defaultdict(deque)
     busy: "dict[str, int]" = defaultdict(int)
     sent_to: "dict[Job, str]" = {}
+    # an exception completing an outcome raised: the driver raises it, not the loop
+    broken: "list[Exception]" = []
 
     def send(name: str, jobs: "list[Job]") -> None:
         executor = executors[name]
@@ -140,7 +143,10 @@ async def drive(
         if job in sent_to:
             busy[sent_to.pop(job)] -= 1
         in_flight.discard(job)
-        runner.complete(job, outcome)
+        try:
+            runner.complete(job, outcome)
+        except Exception as exc:
+            broken.append(exc)
         open_handles[:] = [h for h in open_handles if h.open]
         pump()
         progressed.set()
@@ -159,7 +165,7 @@ async def drive(
         for executor in executors.values():
             executor.bind(report)
         context = contextvars.copy_context()
-        while True:
+        while not broken:
             rnd = runner.ready()
             if fail_fast and runner.failed:
                 break
@@ -206,6 +212,8 @@ async def drive(
                 progressed.clear()
             if fail_fast and runner.failed:
                 break
+        if broken:
+            raise broken[0]
     finally:
         runner.close()
         for handle in open_handles:
