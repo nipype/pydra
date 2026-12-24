@@ -620,26 +620,6 @@ def test_keyed_set_after_definition_on_a_python_task_takes_effect():
     assert Carried(a=1, note="x")._checksum == Carried(a=1, note="y")._checksum
 
 
-def test_hash_changes_with_no_executor_name():
-    import typing as ty
-
-    @python.define
-    def Sum(a: ty.List[int]) -> int:
-        return sum(a)
-
-    for name in ("function", None):
-        task = Sum(a=[1])
-        monkeypatch_name = type(task)._executor_name
-        type(task)._executor_name = name
-        try:
-            task._checksum
-            task.a.append(2)
-            assert task._hash_changes() == ["a"], name
-            assert task._hashes["a"] != task._compute_hashes(exclude="x")[1]["a"]
-        finally:
-            type(task)._executor_name = monkeypatch_name
-
-
 def test_result_record_through_worker_and_async(any_worker, tmp_path):
     from pydra.engine.submitter import Submitter
 
@@ -662,17 +642,18 @@ def test_result_record_through_worker_and_async(any_worker, tmp_path):
 
 
 @python.define
-def WithFile(f: File) -> int:
+def AppendsToList(f: File, xs: list) -> int:
+    xs.append(1)
     return 1
 
 
-def test_changed_outputs_digest_is_reported(tmp_path, monkeypatch):
-    """A changed key that is not an input field (the ``Outputs`` digest) is reported as
-    a change, not raised as an ``AttributeError``"""
-    path = tmp_path / "x.txt"
+def test_hash_check_rehashes_only_what_a_worker_rehashes(tmp_path):
+    """The hash-change check after a run rehashes only the inputs a worker rehashes: a
+    plain value the task mutated beside a ``File`` is not reported, in process as in a
+    worker."""
+    path = tmp_path / "in.txt"
     path.write_text("x")
-    job = Job(name="t", task=WithFile(f=path), submitter=Submitter())
-    job.checksum
-    monkeypatch.setattr(type(job.task), "_hash_changes", lambda self: ["Outputs"])
-    with pytest.raises(RuntimeError, match="Input field hashes have changed"):
-        job._check_for_hash_changes()
+    with Submitter(worker="debug", cache_root=tmp_path / "cache") as sub:
+        job = Job(name="t", task=AppendsToList(f=path, xs=[0]), submitter=sub)
+        assert job.run().outputs.out == 1
+    assert job.task._hash_changes(job.record["inputs"]) == []

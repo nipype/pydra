@@ -134,7 +134,7 @@ def field_digests(
         if name == code_name:
             digests[name] = f"code@1:{hash_function(value, cache=cache)}"
         else:
-            digests[name] = _input_digest(name, value, cache)
+            digests[name] = input_digest(name, value, cache)
     digests["Outputs"] = (
         carried["Outputs"][1]
         if "Outputs" in carried
@@ -198,7 +198,7 @@ def rehashed_in_worker(field: ty.Any, value: ty.Any) -> bool:
     )
 
 
-def _input_digest(name: str, value: ty.Any, cache: Cache) -> str:
+def input_digest(name: str, value: ty.Any, cache: Cache) -> str:
     """The typed digest of the input ``name`` (RFC 0004 section 6.2); an error names the
     field."""
     try:

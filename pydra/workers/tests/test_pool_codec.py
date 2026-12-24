@@ -256,6 +256,67 @@ def test_a_container_job_carried_runs_the_image_its_record_names(tmp_path, monke
                 assert moved.resolved.run == f"busybox@{named}"
 
 
+def _decoded(job, store, **inputs):
+    """``job`` as a JSON codec decodes it: a task built again from ``inputs``, the job's fields
+    carried."""
+    from pydra.workers.pool.codec import job_fields, worker_job
+
+    fields = json.loads(json.dumps(job_fields(job)))
+    return worker_job(type(job.task)(**inputs), fields, store)
+
+
+def test_a_decoded_job_accepting_an_absent_runs(tmp_path):
+    """A decoded job whose field accepts an ``Absent`` runs on it and keeps its checksum."""
+    from pydra.compose import python
+    from pydra.engine.absent import Absent
+    from pydra.engine.job import Job
+    from pydra.engine.submitter import Submitter
+
+    @python.define(inputs={"a": python.arg(type=int, absent="accept")})
+    def Accepts(a) -> str:
+        return type(a).__name__
+
+    with Submitter(worker="debug", cache_root=tmp_path / "cache") as sub:
+        job = Job(task=Accepts(a=Absent("unset")), submitter=sub, name="acc")
+        checksum = job.checksum
+        decoded = _decoded(job, sub.store, a=Absent("unset"))
+        assert decoded.run().outputs.out == "Absent"
+        assert (
+            decoded.checksum
+            == checksum
+            == Job(task=Accepts(a=Absent("unset")), submitter=sub, name="acc").checksum
+        )
+
+
+@pytest.mark.parametrize("change", [False, True])
+def test_a_decoded_job_checks_its_file_against_its_record(tmp_path, change):
+    """A decoded job with a File input runs when the file is as recorded, and reports the
+    field when the file changed during the run."""
+    from fileformats.generic import File
+
+    from pydra.compose import python
+    from pydra.engine.job import Job
+    from pydra.engine.submitter import Submitter
+
+    @python.define
+    def Appends(f: File, change: bool) -> int:
+        if change:
+            with open(f, "a") as handle:
+                handle.write("x")
+        return 1
+
+    path = tmp_path / "in.txt"
+    path.write_text("x")
+    with Submitter(worker="debug", cache_root=tmp_path / "cache") as sub:
+        job = Job(task=Appends(f=path, change=change), submitter=sub, name="app")
+        decoded = _decoded(job, sub.store, f=path, change=change)
+        if not change:
+            assert decoded.run().outputs.out == 1
+            return
+        with pytest.raises(RuntimeError, match="(?s)hashes have changed.*- f:"):
+            decoded.run()
+
+
 def test_a_nested_job_carries_its_element_path(tmp_path):
     """A nested leaf's `workflow_elements` survive JSON as tuples, and `Job.on` keeps them."""
     from pydra.engine.submitter import Submitter
