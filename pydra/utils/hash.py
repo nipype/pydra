@@ -222,6 +222,28 @@ class Cache:
         return object_id in self._hashes
 
 
+_BOOLS = (bool, numpy.bool_) if HAVE_NUMPY else (bool,)
+
+
+def _display_equal(a: ty.Any, b: ty.Any) -> bool:
+    """Whether a value equals a default, for repr only, never for keys or identity:
+    ``==`` where it returns a bool, otherwise (an array, an ``__eq__`` that raises)
+    whether their hashes match; False when either cannot be hashed.
+    """
+    if a is b:
+        return True
+    try:
+        equal = a == b
+    except Exception:
+        equal = None
+    if isinstance(equal, _BOOLS):
+        return bool(equal)
+    try:
+        return hash_function(a) == hash_function(b)
+    except Exception:
+        return False
+
+
 def hash_function(obj, **kwargs):
     """Generate hash of object."""
     return hash_object(obj, **kwargs).hex()

@@ -500,8 +500,14 @@ class Submitter:
                         task_name = job.name
                         if job.state_index is not None:
                             task_name += f"({job.state_index})"
+                        try:
+                            task_repr = repr(job.task)
+                        except Exception as repr_exc:
+                            task_repr = (
+                                f"<{type(job.task).__name__}: repr raised {repr_exc!r}>"
+                            )
                         errors.append(
-                            f"Job {task_name!r}, {job.task!r}, errored:{error_msg}"
+                            f"Job {task_name!r}, {task_repr}, errored:{error_msg}"
                         )
                 tasks = self.get_runnable_tasks(exec_graph)
         finally:
