@@ -317,6 +317,18 @@ class Cache:
     # the objects memoised by ``id`` (here, in ``digests``, and those made while hashing),
     # kept so that no id is reused for another object while the cache lives
     keepalive: ty.List[ty.Any] = attrs.field(factory=list, repr=False)
+    # whether an attribute-less object is hashed by its pickle reduction (see
+    # `without_reduce`)
+    reduce: bool = attrs.field(default=True, init=False)
+
+    @contextlib.contextmanager
+    def without_reduce(self) -> Iterator[None]:
+        """Hash by attributes alone, with a memo of its own"""
+        saved, self._hashes, self.reduce = self._hashes, {}, False
+        try:
+            yield
+        finally:
+            self._hashes, self.reduce = saved, True
 
     def __getitem__(self, object_id: int) -> Hash:
         return self._hashes[object_id]
@@ -374,7 +386,14 @@ def hash_object(
     if cache is None:
         cache = Cache(persistent=persistent_cache)
     try:
-        return hash_single(obj, cache)
+        try:
+            return hash_single(obj, cache)
+        except RecursionError:
+            if not cache.reduce:
+                raise
+            # the whole value again, by its attributes
+            with cache.without_reduce():
+                return hash_single(obj, cache)
     except Exception as e:
         tp = type(obj)
         add_exc_note(
@@ -492,8 +511,10 @@ def bytes_repr(obj: object, cache: Cache) -> Iterator[bytes]:
         dct = attrs.asdict(obj, recurse=False, filter=hashed_attribute)
     elif hasattr(obj, "__slots__") and obj.__slots__ is not None:
         dct = {attr: getattr(obj, attr) for attr in obj.__slots__}
-    elif not getattr(obj, "__dict__", None) and (
-        (reduced := _bytes_repr_reduced(obj, cache)) is not None
+    elif (
+        cache.reduce
+        and not getattr(obj, "__dict__", None)
+        and ((reduced := _bytes_repr_reduced(obj, cache)) is not None)
     ):
         yield from reduced
         yield b"}"
@@ -538,7 +559,7 @@ def _bytes_repr_reduced(obj: object, cache: Cache) -> list[bytes] | None:
                 cache,
             )
         )
-    except RecursionError:  # falling back at the depth it struck would be arbitrary
+    except RecursionError:  # `hash_object` rehashes the whole value
         raise
     except Exception:  # noqa: BLE001 (any failure to reduce falls back)
         return None
@@ -704,7 +725,10 @@ def bytes_repr_handle(obj: io.IOBase, cache: Cache) -> Iterator[bytes]:
 def bytes_repr_memory_stream(
     obj: io.BytesIO | io.StringIO, cache: Cache
 ) -> Iterator[bytes]:
-    """An in-memory stream by its contents and position"""
+    """An in-memory stream by its contents and position; a closed one by its type"""
+    if obj.closed:
+        yield f"{type(obj).__qualname__}:closed".encode()
+        return
     yield f"{type(obj).__qualname__}:{obj.tell()}:".encode()
     yield bytes(hash_single(obj.getvalue(), cache))
 
@@ -3020,17 +3044,16 @@ def _register_pandas() -> None:
     import pandas
 
     def values_repr(obj: ty.Any, cache: Cache) -> Iterator[bytes]:
-        """The dtype and values of a Series or Index: the repr of an extension dtype and
-        the Index values its repr elides, then its NA mask and factorize values"""
+        """The dtype and values of a Series or Index: an extension dtype's type, name
+        and metadata, then its NA mask and factorize values"""
         dtype = obj.dtype
         if isinstance(dtype, numpy.dtype):
             yield bytes(hash_single(obj.to_numpy(), cache))
             return
-        yield f"{dtype!r}:".encode()
-        for attr in dtype._metadata:
-            value = getattr(dtype, attr)
-            if isinstance(value, pandas.Index):
-                yield bytes(hash_single(value, cache))
+        yield f"{_qualified_name(type(dtype))}:{dtype.name}:".encode()
+        yield from bytes_repr_sequence_contents(
+            [getattr(dtype, attr) for attr in dtype._metadata], cache
+        )
         yield bytes(hash_single(numpy.asarray(obj.isna()), cache))
         yield bytes(hash_single(obj.array._values_for_factorize()[0], cache))
 
