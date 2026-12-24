@@ -37,6 +37,7 @@ BOUND = 120.0  # seconds any wait on another process may take before the test fa
 TASKS = """
 import os, signal, sys
 from pathlib import Path
+from fileformats.generic import File
 from uuid import uuid4
 from pydra.compose import python, workflow
 from pydra.engine.procgroup import ProcessProvider
@@ -251,6 +252,37 @@ def Flaky(marker: str) -> str:
 def infrastructure(exc, phase):
     # a stricter classifier: every exception is the environment's
     return FaultRecord("infrastructure", type(exc).__name__, str(exc), phase, gap=True)
+
+
+@python.define
+def AppendsTo(f: File) -> int:
+    with open(f, "a") as handle:
+        handle.write("x")
+    return 1
+
+
+@workflow.define
+def ChangesFile(f: File) -> int:
+    return workflow.add(AppendsTo(f=f), name="A").out
+
+
+class AppendsJson:
+    # a JSON codec of AppendsTo jobs: the file's path and job_fields, no pickle
+    name = "appends-json@1"
+
+    def encode(self, job):
+        import json
+        from pydra.workers.pool.codec import job_fields
+
+        data = {"f": str(job.task.f), "fields": job_fields(job)}
+        return json.dumps(data).encode(), "application/json"
+
+    def decode(self, data, store):
+        import json
+        from pydra.workers.pool.codec import worker_job
+
+        data = json.loads(data)
+        return worker_job(AppendsTo(f=data["f"]), data["fields"], store)
 """
 
 
@@ -1402,6 +1434,28 @@ def test_a_lifted_hold_is_forgotten_by_the_coordinator(tmp_path, pools):
     assert pool.pool.release_holds("cpu") == 1
     pool._drop_lifted_holds()
     assert pool._held == {}
+
+
+def test_a_retry_never_serves_a_job_whose_file_changed(tmp_path, tasks, pools):
+    """A JSON-decoded job whose File changes during its run fails through a pool that retries
+    content faults: the retry runs it again instead of serving the first attempt's commit.
+    """
+    from pydra.engine.submitter import RunIncomplete
+    from pydra.workers.pool.faults import FaultBudgets
+
+    path = tmp_path / "in.txt"
+    path.write_text("x")
+    sub = _submitter(tmp_path)
+    pool = _warm(
+        tmp_path,
+        pools,
+        sub,
+        faults=FaultBudgets(content_attempts=2),
+        codec=tasks.AppendsJson(),
+    )
+    with pytest.raises((AssertionError, RunIncomplete), match="(?s)errored.*- f: "):
+        _drive(sub, tasks.ChangesFile(f=path), pool)
+    assert path.read_text() == "xxx"  # both attempts ran
 
 
 def test_pool_passes_faults_and_classify_to_its_workers(tmp_path, tasks, pools):
