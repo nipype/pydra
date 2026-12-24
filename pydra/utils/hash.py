@@ -310,6 +310,8 @@ class Cache:
     # the `code_digest`s of the functions hashed with a declared version, by their
     # ``module.qualname==version``
     declared: ty.Dict[str, ty.Set[str]] = attrs.field(factory=dict)
+    # the versioned functions behind `declared`, by their ``module.qualname==version``
+    versioned: dict[str, "TaskFunction"] = attrs.field(factory=dict, repr=False)
     # the `class_digest` of each user class hashed with this cache, and the classes
     # being walked now (a class whose method reads an instance of the class)
     classes: ty.Dict[type, str] = attrs.field(factory=dict)
@@ -426,6 +428,13 @@ def hash_single(obj: object, cache: Cache) -> Hash:
         hsh = _hash_new(obj, plain)
         cache.modules |= plain.modules
         cache.refs |= plain.refs
+        for identity, function in plain.versioned.items():
+            try:  # the digest a declared version stands for is the reduce-mode one
+                _hash_new(function, cache)
+            except _NestingLimit:
+                cache.declared.setdefault(identity, set()).update(
+                    plain.declared[identity]
+                )
         return hsh
 
 
@@ -2627,6 +2636,7 @@ class _CodeWalk:
         if self.version is not None:
             identity = f"{_qualified_name(self.root)}=={self.version}"
             self.cache.declared.setdefault(identity, set()).add(digest)
+            self.cache.versioned[identity] = TaskFunction(self.root, self.version)
             declared = f"version:{identity}"
             entries = [(declared.encode(), entries[0][1])] + [
                 (b"", refs) for _, refs in entries[1:]
