@@ -317,18 +317,19 @@ class Cache:
     # the objects memoised by ``id`` (here, in ``digests``, and those made while hashing),
     # kept so that no id is reused for another object while the cache lives
     keepalive: ty.List[ty.Any] = attrs.field(factory=list, repr=False)
-    # whether an attribute-less object is hashed by its pickle reduction (see
-    # `without_reduce`)
-    reduce: bool = attrs.field(default=True, init=False)
+    # whether an attribute-less object is hashed by its pickle reduction; a value
+    # nested deeper than `REDUCE_NESTING_LIMIT` is hashed whole without it
+    reduce: bool = attrs.field(default=True)
+    # the tallest nesting under each object being hashed, innermost last, and the
+    # nesting height of each object hashed
+    _reach: list[int] = attrs.field(factory=list, init=False, repr=False)
+    _heights: dict[int, int] = attrs.field(factory=dict, init=False, repr=False)
 
-    @contextlib.contextmanager
-    def without_reduce(self) -> Iterator[None]:
-        """Hash by attributes alone, with a memo of its own"""
-        saved, self._hashes, self.reduce = self._hashes, {}, False
-        try:
-            yield
-        finally:
-            self._hashes, self.reduce = saved, True
+    def _reached(self, height: int) -> None:
+        if self._reach:
+            self._reach[-1] = max(self._reach[-1], height)
+        if self.reduce and len(self._reach) + height > REDUCE_NESTING_LIMIT:
+            raise _NestingLimit
 
     def __getitem__(self, object_id: int) -> Hash:
         return self._hashes[object_id]
@@ -386,14 +387,7 @@ def hash_object(
     if cache is None:
         cache = Cache(persistent=persistent_cache)
     try:
-        try:
-            return hash_single(obj, cache)
-        except RecursionError:
-            if not cache.reduce:
-                raise
-            # the whole value again, by its attributes
-            with cache.without_reduce():
-                return hash_single(obj, cache)
+        return hash_single(obj, cache)
     except Exception as e:
         tp = type(obj)
         add_exc_note(
@@ -413,64 +407,101 @@ def hash_single(obj: object, cache: Cache) -> Hash:
 
     Uses a local cache to prevent infinite recursion. This cache is unsafe
     to reuse across multiple objects, so this function should not be used directly.
+
+    A value nested deeper than `REDUCE_NESTING_LIMIT` is hashed whole by attributes,
+    without pickle reductions, in a cache of its own.
     """
     objid = id(obj)
-    if objid not in cache:
-        # Handle recursion by putting a dummy value in the cache
-        cache.keepalive.append(obj)
-        cache[objid] = Hash(b"\x00")
-        bytes_it = bytes_repr(obj, cache)
-        # Pop first element from the bytes_repr iterator and check whether it is a
-        # "local cache key" (e.g. file-system path + mtime tuple) or the first bytes
-        # chunk
+    if objid in cache:
+        cache._reached(cache._heights.get(objid, 0))
+        return cache[objid]
+    if cache._reach or not cache.reduce:
+        return _hash_new(obj, cache)
+    try:
+        return _hash_new(obj, cache)
+    except _NestingLimit:
+        plain = Cache(
+            persistent=cache.persistent, code_hash=cache.code_hash, reduce=False
+        )
+        hsh = _hash_new(obj, plain)
+        cache.modules |= plain.modules
+        cache.refs |= plain.refs
+        return hsh
 
-        def calc_hash(first: ty.Optional[bytes] = None) -> Hash:
-            """
-            Calculate the hash of the object
 
-            Parameters
-            ----------
-            first : ty.Optional[bytes]
-                the first bytes chunk from the bytes_repr iterator, passed if the first
-                chunk wasn't a local cache key
-            """
-            h = blake2b(digest_size=16, person=b"pydra-hash")
-            # We want to use the first chunk that was popped to check for a cache-key
-            # if present
-            if first is not None:
-                h.update(first)
-            for chunk in bytes_it:  # Note that `bytes_it` is in outer scope
-                h.update(chunk)
-            return Hash(h.digest())
+class _NestingLimit(BaseException):
+    """A value nested deeper than `REDUCE_NESTING_LIMIT` while reductions are on"""
 
-        # Read the first item of the bytes_repr iterator and check to see whether it yields
-        # a "cache-key" tuple instead of a bytes chunk for the type of the object to be cached
-        # (e.g. file-system path + mtime for fileformats.core.FileSet objects). If it
-        # does, use that key to check the persistent cache for a precomputed hash and
-        # return it if it is, otherwise calculate the hash and store it in the persistent
-        # cache with that hash of that key (not to be confused with the hash of the
-        # object that is saved/retrieved).
-        try:
-            first = next(bytes_it)
-            if isinstance(first, tuple):
-                tp = type(obj)
-                key = (
-                    tp.__module__,
-                    tp.__name__,
-                ) + first
-                hsh = cache.persistent.get_or_calculate_hash(key, calc_hash)
-            else:
-                # If the first item is a bytes chunk (i.e. the object type doesn't have
-                # an associated 'cache-key'), then simply calculate the hash of the
-                # object, passing the first chunk to the `calc_hash` function so it can
-                # be included in the hash calculation
-                hsh = calc_hash(first=first)
-        except BaseException:
-            del cache[objid]  # a failed value is not served its recursion placeholder
-            raise
-        logger.debug("Hash of %s object is %s", obj, hsh)
-        cache[objid] = hsh
-    return cache[objid]
+
+# below the nesting of about 200 that attribute hashing reaches at the default
+# recursion limit, as a reduction nests about three levels per value level
+REDUCE_NESTING_LIMIT = 100
+
+
+def _hash_new(obj: object, cache: Cache) -> Hash:
+    """`hash_single` of an object not yet in `cache`"""
+    objid = id(obj)
+    cache._reached(1)
+    # Handle recursion by putting a dummy value in the cache
+    cache.keepalive.append(obj)
+    cache[objid] = Hash(b"\x00")
+    cache._reach.append(0)
+    bytes_it = bytes_repr(obj, cache)
+    # Pop first element from the bytes_repr iterator and check whether it is a
+    # "local cache key" (e.g. file-system path + mtime tuple) or the first bytes
+    # chunk
+
+    def calc_hash(first: ty.Optional[bytes] = None) -> Hash:
+        """
+        Calculate the hash of the object
+
+        Parameters
+        ----------
+        first : ty.Optional[bytes]
+            the first bytes chunk from the bytes_repr iterator, passed if the first
+            chunk wasn't a local cache key
+        """
+        h = blake2b(digest_size=16, person=b"pydra-hash")
+        # We want to use the first chunk that was popped to check for a cache-key
+        # if present
+        if first is not None:
+            h.update(first)
+        for chunk in bytes_it:  # Note that `bytes_it` is in outer scope
+            h.update(chunk)
+        return Hash(h.digest())
+
+    # Read the first item of the bytes_repr iterator and check to see whether it yields
+    # a "cache-key" tuple instead of a bytes chunk for the type of the object to be cached
+    # (e.g. file-system path + mtime for fileformats.core.FileSet objects). If it
+    # does, use that key to check the persistent cache for a precomputed hash and
+    # return it if it is, otherwise calculate the hash and store it in the persistent
+    # cache with that hash of that key (not to be confused with the hash of the
+    # object that is saved/retrieved).
+    try:
+        first = next(bytes_it)
+        if isinstance(first, tuple):
+            tp = type(obj)
+            key = (
+                tp.__module__,
+                tp.__name__,
+            ) + first
+            hsh = cache.persistent.get_or_calculate_hash(key, calc_hash)
+        else:
+            # If the first item is a bytes chunk (i.e. the object type doesn't have
+            # an associated 'cache-key'), then simply calculate the hash of the
+            # object, passing the first chunk to the `calc_hash` function so it can
+            # be included in the hash calculation
+            hsh = calc_hash(first=first)
+    except BaseException:
+        del cache[objid]  # a failed value is not served its recursion placeholder
+        cache._reach.pop()
+        raise
+    height = cache._reach.pop() + 1
+    cache._heights[objid] = height
+    cache._reached(height)
+    logger.debug("Hash of %s object is %s", obj, hsh)
+    cache[objid] = hsh
+    return hsh
 
 
 @runtime_checkable
@@ -559,7 +590,7 @@ def _bytes_repr_reduced(obj: object, cache: Cache) -> list[bytes] | None:
                 cache,
             )
         )
-    except RecursionError:  # `hash_object` rehashes the whole value
+    except RecursionError:  # the caller's stack, which no fallback can mend
         raise
     except Exception:  # noqa: BLE001 (any failure to reduce falls back)
         return None
@@ -2302,9 +2333,9 @@ def _computed_attributes(klass: type) -> list[tuple[str, ty.Any]]:
 
 # the hashed attributes of each class at its first digest in this process, by code-hash
 # tier: a later change to a class attribute leaves its digest as it was
-_attribute_snapshots: "weakref.WeakKeyDictionary[type, dict[str, bytes]]" = (
-    weakref.WeakKeyDictionary()
-)
+_attribute_snapshots: (
+    "weakref.WeakKeyDictionary[type, dict[tuple[str, bool], bytes]]"
+) = weakref.WeakKeyDictionary()
 
 
 class _Empty:
@@ -2863,10 +2894,10 @@ def _attribute_bytes(klass: type, cache: Cache) -> bytes:
         snapshots = _attribute_snapshots.setdefault(klass, {})
     except TypeError:  # a class that cannot be weakly referenced is not snapshotted
         snapshots = {}
-    tier = cache.code_hash or code_hash_default()
-    done = snapshots.get(tier)
+    key = (cache.code_hash or code_hash_default(), cache.reduce)
+    done = snapshots.get(key)
     if done is None:
-        done = snapshots[tier] = b"".join(
+        done = snapshots[key] = b"".join(
             b"attr:" + name.encode() + b"=" + hash_single(value, cache)
             for name, value in _computed_attributes(klass)
         )
