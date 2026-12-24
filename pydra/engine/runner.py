@@ -806,7 +806,7 @@ class NodeExecution(ty.Generic[TaskType]):
         state values), then each lazy field inside an input's value by its entry key
         (:attr:`Node.entries`), with the state index each is read at, followed by the
         node's gates
-        (``"_when"``, ``"_unless"``), which the element waits for as it does for its inputs
+        (:attr:`Node.gates`), which the element waits for as it does for its inputs
 
         Parameters
         ----------
@@ -886,7 +886,9 @@ class NodeExecution(ty.Generic[TaskType]):
             gates[name] = value._get_value(
                 workflow=self.workflow, graph=self.graph, state_index=state_index
             )
-        for name, value in gates.items():
+        # the ``unless`` gates in order, then ``when``: the first that does not pass decides
+        order = [n for n in self.node.gates if n != "_when"] + ["_when"]
+        for name, value in ((n, gates[n]) for n in order if n in gates):
             if not isinstance(value, (bool, Absent)):
                 raise GateTypeError(
                     f"The gate {name[1:]!r} of node {self.name!r} resolved to a "

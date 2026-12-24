@@ -2,9 +2,11 @@
 
 ``select(n)`` builds a Python task class with inputs ``when_0 … when_{n-1}`` (``bool``)
 and ``value_0 … value_{n-1}``, every one of them ``absent="accept"``. It returns
-``value_k`` for the first ``k`` whose ``when_k`` is true, whatever that value is (a
-routed branch's content ``Absent`` reaches the reader with its cause), and
-``Absent("not-routed")`` if none is. The module is itself callable::
+the first gate that is not ``False`` decides: ``value_k`` for a true ``when_k``, whatever
+that value is (a routed branch's content ``Absent`` reaches the reader with its cause), the
+gate itself for an ``Absent`` ``when_k``, and ``Absent("not-routed")`` if every gate is
+``False``. The gate step of ``Workflow.add`` follows the same rule. The module is itself
+callable::
 
     from pydra.compose import select
 
@@ -25,11 +27,15 @@ __all__ = ["select"]
 
 
 def _select(**inputs: ty.Any) -> ty.Any:
-    """The value of the first route whose gate is true, else ``Absent("not-routed")``"""
+    """The value of the route of the first gate that is not ``False``, that gate if it is
+    an ``Absent``, else ``Absent("not-routed")``"""
     from pydra.engine.absent import NOT_ROUTED, Absent
 
     for k in range(len(inputs) // 2):
-        if inputs[f"when_{k}"] is True:
+        gate = inputs[f"when_{k}"]
+        if isinstance(gate, Absent):
+            return gate
+        if gate is True:
             return inputs[f"value_{k}"]
     return Absent(NOT_ROUTED, source="select")
 

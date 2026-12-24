@@ -41,9 +41,9 @@ class Node(ty.Generic[OutputType]):
     _resources: "ComputeResources | None" = None
     _workflow: "Workflow" = attrs.field(default=None, eq=False, hash=False, repr=False)
     _when: "lazy.LazyField[bool] | bool | None" = attrs.field(default=None, repr=False)
-    _unless: "lazy.LazyField[bool] | bool | None" = attrs.field(
-        default=None, repr=False
-    )
+    _unless: (
+        "lazy.LazyField[bool] | bool | tuple[lazy.LazyField[bool] | bool, ...] | None"
+    ) = attrs.field(default=None, repr=False)
     _lzout: OutputType | None = attrs.field(
         init=False, default=None, eq=False, hash=False, repr=False
     )
@@ -116,11 +116,17 @@ class Node(ty.Generic[OutputType]):
     @property
     def gates(self) -> dict[str, "lazy.LazyField[bool] | bool"]:
         """The node's gates (RFC 0002 section 2.3(b)), keyed by the names they have among
-        its inputs in its state: ``"_when"`` and ``"_unless"``. A lazy gate is an input of
-        the node, so the node takes its upstream's state as it would a data input's"""
+        its inputs in its state: ``"_when"``, then ``"_unless"`` for a single ``unless``
+        or ``"_unless_0"``, ``"_unless_1"``, ... for several, in their order. A lazy gate
+        is an input of the node, so the node takes its upstream's state as it would a
+        data input's"""
+        if isinstance(self._unless, tuple):
+            unless = [(f"_unless_{k}", v) for k, v in enumerate(self._unless)]
+        else:
+            unless = [("_unless", self._unless)]
         return {
             name: value
-            for name, value in (("_when", self._when), ("_unless", self._unless))
+            for name, value in (("_when", self._when), *unless)
             if value is not None
         }
 

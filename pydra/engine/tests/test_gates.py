@@ -375,6 +375,136 @@ def test_gate_absent_propagates(submitter):
     assert not dispatched(rounds, "D")
 
 
+# -- one ordered rule: the ``unless`` gates in order, then ``when``; the first that does
+# not pass decides ---------------------------------------------------------------------------------
+
+
+@python.define
+def Tri(v: int) -> bool:
+    """``True`` for 1, ``False`` for -1, an ``Absent`` for 0"""
+    if v == 0:
+        return Absent(cause="unknown", source="Tri")
+    return v > 0
+
+
+@workflow.define
+def Ordered(a: int, b: int, w: int) -> str:
+    ga = workflow.add(Tri(v=a), name="GA")
+    gb = workflow.add(Tri(v=b), name="GB")
+    gw = workflow.add(Tri(v=w), name="GW")
+    d = workflow.add(Download(url="u"), name="D", unless=[ga.out, gb.out], when=gw.out)
+    return d.out
+
+
+@workflow.define
+def OrderedConst(a: int, flag: bool) -> str:
+    ga = workflow.add(Tri(v=a), name="GA")
+    d = workflow.add(Download(url="u"), name="D", unless=[ga.out, flag])
+    return d.out
+
+
+@workflow.define
+def OneUnless(u: int, w: int) -> str:
+    gu = workflow.add(Tri(v=u), name="GU")
+    gw = workflow.add(Tri(v=w), name="GW")
+    d = workflow.add(Download(url="u"), name="D", unless=gu.out, when=gw.out)
+    return d.out
+
+
+@workflow.define
+def OneUnlessListed(u: int, w: int) -> str:
+    gu = workflow.add(Tri(v=u), name="GU")
+    gw = workflow.add(Tri(v=w), name="GW")
+    d = workflow.add(Download(url="u"), name="D", unless=[gu.out], when=gw.out)
+    return d.out
+
+
+def outcome(submitter, task) -> tuple[str, str | None]:
+    """How ``D`` settled and its cause, or ``("ran", None)``"""
+    rounds = drive(runner_for(submitter, task))
+    if dispatched(rounds, "D"):
+        return "ran", None
+    (d,) = settled(rounds, "D")
+    return d.how, d.result.outputs.out.cause
+
+
+@pytest.mark.parametrize(
+    "a, b, w, expected",
+    [
+        (0, 1, 1, ("absent", "unknown")),  # an Absent unless before a true one
+        (1, 0, 1, ("gated", "not-routed")),  # a true unless before an Absent one
+        (-1, 0, 1, ("absent", "unknown")),
+        (-1, -1, 1, ("ran", None)),
+        (-1, -1, -1, ("gated", "not-routed")),
+        (-1, -1, 0, ("absent", "unknown")),
+        (-1, 1, 0, ("gated", "not-routed")),  # own gate Absent, earlier unless true
+        (1, 1, 0, ("gated", "not-routed")),
+    ],
+)
+def test_list_unless_first_gate_not_passing_decides(submitter, a, b, w, expected):
+    assert outcome(submitter, Ordered(a=a, b=b, w=w)) == expected
+
+
+def test_list_unless_order_beats_constant_gates(submitter):
+    """A constant gate is consulted in its declared place, not before the lazy ones"""
+    assert outcome(submitter, OrderedConst(a=0, flag=True)) == ("absent", "unknown")
+    assert outcome(submitter, OrderedConst(a=-1, flag=True)) == ("gated", "not-routed")
+    assert outcome(submitter, OrderedConst(a=-1, flag=False)) == ("ran", None)
+
+
+@pytest.mark.parametrize(
+    "u, w, expected",
+    [
+        (1, 0, ("gated", "not-routed")),  # own gate Absent, the unless true
+        (0, 1, ("absent", "unknown")),
+        (0, -1, ("absent", "unknown")),
+        (-1, 1, ("ran", None)),
+        (-1, -1, ("gated", "not-routed")),
+        (1, 1, ("gated", "not-routed")),
+    ],
+)
+def test_single_unless_precedes_when(submitter, u, w, expected):
+    assert outcome(submitter, OneUnless(u=u, w=w)) == expected
+
+
+@pytest.mark.parametrize("u, w", [(1, 0), (0, 1), (-1, 1), (-1, -1)])
+def test_one_element_unless_list_is_the_single_unless(submitter, u, w):
+    """``unless=[g]`` is ``unless=g``: the same outcome and the same job identities"""
+
+    def identities(task):
+        rounds = drive(runner_for(submitter, task))
+        return sorted(
+            [j.checksum for j in dispatched(rounds)]
+            + [
+                f"{s.job.name}:{s.how}:{s.job.checksum}"
+                for r in rounds
+                for s in r.settled
+            ]
+        )
+
+    assert identities(OneUnlessListed(u=u, w=w)) == identities(OneUnless(u=u, w=w))
+
+
+def test_unless_list_element_wrong_type_is_wiring_error():
+    @workflow.define
+    def BadList(x: int) -> int:
+        c = workflow.add(Check(x=x), name="C")
+        d = workflow.add(Inc(a=x), name="D", unless=[c.out, "yes"])
+        return d.out
+
+    with pytest.raises(TypeError, match=r"gate 'unless' of node 'D'.*bool"):
+        Workflow.construct(BadList(x=1))
+
+    @workflow.define
+    def NoneInList(x: int) -> int:
+        c = workflow.add(Check(x=x), name="C")
+        d = workflow.add(Inc(a=x), name="D", unless=[c.out, None])
+        return d.out
+
+    with pytest.raises(TypeError, match=r"gate 'unless' of node 'D'.*None"):
+        Workflow.construct(NoneInList(x=1))
+
+
 def test_gate_wrong_type_is_wiring_error():
     @workflow.define
     def IntGate(x: int) -> int:
@@ -421,6 +551,61 @@ def test_select_first_true_and_none(submitter):
     assert submitter(Route(x=3)).outputs.out == 4
     assert submitter(Route(x=-3)).outputs.out == -4
     assert submitter(Route(x=0)).outputs.out.cause == "not-routed"
+
+
+def test_select_absent_gate_before_true_is_the_result(submitter):
+    """The first gate that is not ``False`` decides: an ``Absent`` one is the result"""
+    gate = Absent(cause="unknown", source="G")
+    out = submitter(
+        select(2)(when_0=gate, value_0=1, when_1=True, value_1=2)
+    ).outputs.out
+    assert out == gate and out.source == "G"
+    out = submitter(
+        select(3)(
+            when_0=False, value_0=1, when_1=gate, value_1=2, when_2=True, value_2=3
+        )
+    ).outputs.out
+    assert out == gate and out.source == "G"
+    # a true gate before the Absent one runs its case
+    out = submitter(
+        select(2)(when_0=True, value_0=1, when_1=gate, value_1=2)
+    ).outputs.out
+    assert out == 1
+
+
+def test_select_all_false_is_not_routed(submitter):
+    out = submitter(
+        select(3)(
+            when_0=False, value_0=1, when_1=False, value_1=2, when_2=False, value_2=3
+        )
+    ).outputs.out
+    assert isinstance(out, Absent) and out.cause == "not-routed"
+
+
+@workflow.define
+def RouteAbsentGate(x: int) -> ty.Any:
+    first = workflow.add(MaybeCheck(x=x), name="first")
+    second = workflow.add(Check(x=1), name="second")
+    a = workflow.add(Inc(a=x), name="a", when=first.out)
+    b = workflow.add(Dec(a=x), name="b", when=second.out, unless=[first.out])
+    merged = workflow.add(
+        select(2)(when_0=first.out, value_0=a.out, when_1=second.out, value_1=b.out),
+        name="merge",
+    )
+    return merged.out
+
+
+def test_route_absent_first_gate_propagates(submitter):
+    """Gate step and ``select`` follow one rule: no case runs, the gate's Absent is out"""
+    rounds = drive(runner_for(submitter, RouteAbsentGate(x=0)))
+    assert not dispatched(rounds, "a") and not dispatched(rounds, "b")
+    assert {s.job.name: s.how for r in rounds for s in r.settled} == {
+        "a": "absent",
+        "b": "absent",
+    }
+    out = submitter(RouteAbsentGate(x=0)).outputs.out
+    assert out.cause == "unknown" and out.source == "MaybeCheck"
+    assert submitter(RouteAbsentGate(x=-2)).outputs.out == -3
 
 
 def test_select_pickles_and_reloads():

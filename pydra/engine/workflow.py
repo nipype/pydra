@@ -229,7 +229,7 @@ class Workflow(ty.Generic[WorkflowOutputsType]):
         resources: ComputeResources | None = None,
         *,
         when: "LazyField[bool] | None" = None,
-        unless: "LazyField[bool] | None" = None,
+        unless: "LazyField[bool] | ty.Sequence[LazyField[bool]] | None" = None,
     ) -> OutputsType:
         """Add a node to the workflow
 
@@ -253,8 +253,11 @@ class Workflow(ty.Generic[WorkflowOutputsType]):
             output ``Absent("not-routed")``, never looked up, shared, dispatched or
             committed (RFC 0002 section 2.3(b)). A gate that is itself ``Absent``
             propagates
-        unless : LazyField[bool], optional
-            A gate as ``when``, under which an element runs only where it is false
+        unless : LazyField[bool] or list of LazyField[bool], optional
+            Gates as ``when``, under each of which an element runs only where it is
+            false. The ``unless`` gates are consulted in order, then ``when``; the first
+            that does not pass decides: a true ``unless`` or a false ``when`` switches
+            the element off, an ``Absent`` gate propagates
 
         Returns
         -------
@@ -277,8 +280,15 @@ class Workflow(ty.Generic[WorkflowOutputsType]):
                 f"{task._task_type()!r} tasks ({task!r})"
             )
         for gate, value in (("when", when), ("unless", unless)):
-            if value is not None:
+            if isinstance(value, (list, tuple)) and gate == "unless":
+                for v in value:
+                    check_gate(name, gate, v)
+            elif value is not None:
                 check_gate(name, gate, value)
+        if isinstance(unless, (list, tuple)):
+            unless = tuple(unless)
+            if len(unless) < 2:  # one gate is the single ``unless``, none is no gate
+                unless = unless[0] if unless else None
         node = Node[OutputsType](
             name=name,
             task=task,
