@@ -775,6 +775,25 @@ def test_version_guard_reaches_nested_tasks(
     )
 
 
+@python.define
+def Holds(x: object) -> int:
+    return 1
+
+
+@pytest.mark.parametrize("levels", [5, 120])
+def test_version_guard_reaches_a_task_nested_in_an_input(
+    installed, tmp_path, edited, levels
+):
+    """An edit of a versioned task held `levels` lists deep in an input warns"""
+    with pytest.warns(DeclaredVersionWarning, match="_versioned declares version='1'"):
+        for defn in (_versioned, edited):
+            held = python.define(defn, version="1")
+            for _ in range(levels):
+                held = [held]
+            with Submitter(worker="debug", cache_root=tmp_path / "cache") as sub:
+                assert sub(Holds(x=held)).outputs.out == 1
+
+
 def test_versioned_job_reads_stored_contexts_once(installed, tmp_path, edited):
     """The guard's read of the stored contexts is the one its lookup searches"""
     calls = []

@@ -37,7 +37,13 @@ hash of a string is simply the hash of the string itself, whereas the hash of a 
 is the hash of all the file names and contents within the directory. Implementations for
 most common types are provided in the :mod:`pydra.utils.hash` module, but custom types
 can be hashed by providing a custom ``bytes_repr`` function (see
-:ref:`Registering custom bytes_repr functions`).
+:ref:`Registering custom bytes_repr functions`). A value with no faithful representation,
+such as a ``ContextVar``, a database connection or an open file, is hashed by its type and
+attribute names only, so different values can share a key; pass its path or URL instead,
+or give the task ``checksum=``. A value nested more than
+``REDUCE_NESTING_LIMIT`` (100) levels deep is hashed by type and attributes throughout, so
+leaves that pickle reduces, such as deques and exceptions, can collide there, as they did
+before reductions were hashed.
 
 A cache dictionary, is passed each ``bytes_repr`` call that maps an objects id (i.e.
 as returned by the built-in ``id()`` function) to the hash, to avoid infinite recursions
