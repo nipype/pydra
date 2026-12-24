@@ -348,3 +348,82 @@ def test_closed_streams_hash_by_type():
         closed(io.StringIO("a"))
     )
     assert hash_function(closed(io.BytesIO(b"a"))) != hash_function(io.BytesIO(b"a"))
+
+
+def deeper(frames: int, fn: ty.Callable[[], ty.Any]) -> ty.Any:
+    """``fn()`` called `frames` frames below the caller"""
+    return fn() if frames == 0 else deeper(frames - 1, fn)
+
+
+def test_a_reduced_value_hashes_the_same_at_any_caller_depth():
+    value = nested(100)
+    assert hash_function(value) == deeper(150, lambda: hash_function(value))
+
+
+def around(levels: int, leaf: ty.Any) -> list:
+    value = leaf
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
+def test_the_nesting_bound_decides_by_the_value_alone():
+    from pydra.utils.hash import REDUCE_NESTING_LIMIT
+
+    def merges(levels):
+        """whether the leaf's value has left the hash: the whole value fell back"""
+        a, b = around(levels, collections.deque([1])), around(
+            levels, collections.deque([2])
+        )
+        return hash_function(a) == hash_function(b)
+
+    first = next(n for n in range(REDUCE_NESTING_LIMIT + 1) if merges(n))
+    assert REDUCE_NESTING_LIMIT - 10 < first <= REDUCE_NESTING_LIMIT
+    for levels in (first - 1, first, first + 1):
+        value = around(levels, collections.deque([1]))
+        assert hash_function(value) == deeper(150, lambda: hash_function(value))
+    assert not merges(first - 1) and merges(first + 1)
+
+
+_MODULE_C = """
+import collections
+
+
+class C:
+    D = collections.deque([1, {last}])
+"""
+
+_HASH_C = """
+import collections, sys
+sys.path.insert(0, sys.argv[1])
+from cmod import C
+from pydra.utils.hash import hash_function
+if sys.argv[2] == "after-fallback":
+    value = collections.deque()
+    for _ in range(400):
+        value = collections.deque([value])
+    hash_function([value, C()])
+print(hash_function(C()))
+"""
+
+
+def test_a_fallback_leaves_no_trace_in_later_hashes(tmp_path):
+    def hash_c(last, mode):
+        src = tmp_path / f"src{last}"
+        src.mkdir(exist_ok=True)
+        (src / "cmod.py").write_text(_MODULE_C.format(last=last))
+        proc = subprocess.run(
+            [sys.executable, "-c", _HASH_C, str(src), mode],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        assert proc.returncode == 0, proc.stderr[-2000:]
+        return proc.stdout.strip()
+
+    clean, after = hash_c(2, "clean"), hash_c(2, "after-fallback")
+    assert clean == after
+    assert hash_c(3, "clean") != clean
+    assert hash_c(3, "after-fallback") != after
