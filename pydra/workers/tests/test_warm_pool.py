@@ -2884,6 +2884,91 @@ def test_a_worker_seen_ready_restarts_the_short_waits(
     assert reported == [61.75]
 
 
+def test_a_submission_scales_the_workers_at_once(tmp_path, tasks, pools, monkeypatch):
+    """A job submitted between two scalings, while the follower takes its short waits for another
+    ticket, has its worker asked for at once, not at the next ``poll_s``."""
+    sub = _submitter(tmp_path)
+    started = []
+
+    class Starts(Recording):
+        def start(self, cls, n):
+            started.append((wake.now, cls.name))
+            return []
+
+    pool = _polling_pool(
+        tmp_path, pools, sub, Starts(), classes=[_class("cpu"), _class("other")]
+    )
+    pool.bind(lambda job, outcome: None)
+    pool._follow_key("other", "0" * 64, ("c", "f"), None)
+    wake = _FakeWake(
+        pool,
+        monkeypatch,
+        29.0,
+        [(5.0, lambda: pool.submit(_round(sub, tasks, [1])))],
+    )
+    pool._follow_loop()
+    assert started == [(0.0, "other"), (5.0, "cpu"), (5.0, "other")]
+
+
+def test_a_short_call_beside_a_long_one_is_read_soon(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """A ticket written while the waits are at ``poll_s`` for a long call restarts them."""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    reported = []
+    pool.bind(lambda job, outcome: reported.append(wake.now))
+    pool._follow_key("cpu", "0" * 64, ("c", "f"), None)
+
+    def settle():
+        [t] = [t for t in pool._tickets.values() if t.digest != "0" * 64]
+        _settle_ticket(pool.root, t.queue, t.digest, fault=NOT_CONTENT)
+
+    events = [(100.0, lambda: pool.submit(_round(sub, tasks, [1]))), (101.0, settle)]
+    wake = _FakeWake(pool, monkeypatch, 130.0, events)
+    pool._follow_loop()
+    assert reported == [101.75]
+
+
+def test_the_hold_marks_are_listed_once_per_poll_interval(tmp_path, pools, monkeypatch):
+    pool = _polling_pool(tmp_path, pools, _submitter(tmp_path))
+    pool._follow_key("cpu", "0" * 64, ("c", "f"), None)
+    pool._held[("cpu", "label")] = "held"
+    listed = []
+
+    def holds(queue, epoch):
+        listed.append(wake.now)
+        return {"label": 1}
+
+    pool.pool.holds = holds
+    wake = _FakeWake(pool, monkeypatch, 90.0)
+    pool._follow_loop()
+    assert listed == [0.0, 30.0, 60.0]
+
+
+def test_a_good_listing_ends_the_interval_of_the_last_failure(tmp_path, tasks, pools):
+    """A listing that fails soon after a good one is counted at once, however recently an earlier
+    failure was."""
+    sub = _submitter(tmp_path)
+    substrate = Recording()
+    pool = _polling_pool(
+        tmp_path, pools, sub, substrate, faults=FaultBudgets(listing_failures=2)
+    )
+    pool.bind(lambda job, outcome: None)
+    pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    pool._write()
+    good = substrate.live
+
+    def failing():
+        raise OSError("squeue: error: Socket timed out")
+
+    for now, live in ((0.0, failing), (10.0, good), (20.0, failing), (50.0, failing)):
+        assert "cpu" not in pool._broken
+        substrate.live = live
+        pool._scale(now)
+    assert "cpu" in pool._broken
+
+
 def test_a_class_with_work_is_not_idle(tmp_path, tasks, pools):
     """The wait before an idle class's workers are stopped starts again after it had work, also
     work queued and settled while the workers could not be listed."""
