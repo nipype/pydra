@@ -46,9 +46,8 @@ class PoolSettings:
         for the coordinator, a ticket written, first seen claimed or settling a job, or a worker
         first seen ready.
     poll_cost_factor : float
-        A wait is at least this many times the seconds the last poll spent listing marks and
-        reading outcomes, up to ``poll_s``: a process polls for about ``1 / poll_cost_factor`` of
-        its time.
+        A wait is at least this many times the seconds the last poll spent on its listings, up to
+        ``poll_s``: a process lists for about ``1 / poll_cost_factor`` of its time.
     idle_polls : int
         Polls of ``poll_s`` with nothing to claim after which a worker exits.
     orphan_after_s : float

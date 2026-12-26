@@ -228,10 +228,10 @@ Settings that matter on a cluster
     still take up to ``poll_s`` to notice a new ticket, so the first call after a pause can wait that
     long before it starts.
 ``PoolSettings.poll_cost_factor``
-    The least wait between two polls, as a multiple of the seconds the last one spent listing marks
-    and reading outcomes, up to ``poll_s``: on a long run, whose listings grow, the polls space
-    themselves out. The default, 20, is a chosen share of about 5 % of a process's time spent
-    polling, not a measured optimum; the measurement on a cluster's shared storage is pending.
+    The least wait between two polls, as a multiple of the seconds the last one spent on its
+    listings, up to ``poll_s``: on a long run, whose listings grow, the polls space themselves out.
+    The default, 20, is a chosen share of about 5 % of a process's time spent listing, not a
+    measured optimum; the measurement on a cluster's shared storage is pending.
 ``WorkerClass.quantum_jobs`` and ``quantum_s``
     How long a worker serving several models stays on one before yielding to the queue whose work
     has waited longest.

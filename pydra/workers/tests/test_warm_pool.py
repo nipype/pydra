@@ -2769,9 +2769,10 @@ def test_a_wait_is_at_least_a_multiple_of_what_the_last_poll_listed(
     assert wake.waits[: len(waits)] == waits
 
 
-def test_a_restarted_wait_is_at_least_a_multiple_of_the_outcome_reads(
+def test_reading_outcomes_does_not_lengthen_the_wait(
     tmp_path, tasks, pools, monkeypatch
 ):
+    """An outcome is read once, however far apart the polls are: only the listings bound a wait."""
     sub = _submitter(tmp_path)
     settings = _settings(poll_s=30.0, poll_cost_factor=20.0)
     pool = _polling_pool(
@@ -2779,11 +2780,11 @@ def test_a_restarted_wait_is_at_least_a_multiple_of_the_outcome_reads(
     )
     pool.bind(lambda job, outcome: None)
     pool._queue_jobs(_round(sub, tasks, [1, 2]), handle=None)
-    wake = _FakeWake(pool, monkeypatch, 7.0, [(1.0, lambda: _settle_one(pool))])
+    wake = _FakeWake(pool, monkeypatch, 5.0, [(1.0, lambda: _settle_one(pool))])
     pool.pool.outcomes = _costing(wake, 0.125, pool.pool.outcomes)
     pool._follow_loop()
-    # the third poll reads the outcome, the next reads none
-    assert wake.waits == [0.25, 0.5, 1.0, 2.5, 0.5, 1.0, 2.0]
+    # the poll after the third wait reads the outcome, which restarts the waits
+    assert wake.waits == [0.25, 0.5, 1.0, 0.25, 0.5, 1.0, 2.0]
 
 
 def test_dependent_calls_each_restart_the_short_waits(

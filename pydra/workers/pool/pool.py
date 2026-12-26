@@ -600,7 +600,7 @@ class WarmPool:
         self._idle_since: dict[str, float] = {}
         # the follower's waits since its last progress
         self._waits = settings.polling()
-        self._poll_cost = 0.0  # seconds the last poll listed marks and read outcomes
+        self._poll_cost = 0.0  # seconds the last poll spent on its listings
         self._fenced: str | None = None
         self._closed = False
         self.epoch: int | None = None
@@ -1471,7 +1471,7 @@ class WarmPool:
 
     @contextlib.contextmanager
     def _costing(self) -> ty.Iterator[None]:
-        """Add the seconds of the block, storage reads repeated at every poll, to the poll's cost."""
+        """Add the seconds of the block, a listing every poll repeats, to the poll's cost."""
         began = time.monotonic()
         try:
             yield
@@ -1544,14 +1544,13 @@ class WarmPool:
                     t.claimed = True
                 if count > t.seen or (t.recheck and count > 0):
                     try:
-                        with self._costing():
-                            found = self.pool.outcomes(
-                                queue,
-                                t.digest,
-                                expect=count,
-                                within=0.0,
-                                known=t.outcomes,
-                            )
+                        found = self.pool.outcomes(
+                            queue,
+                            t.digest,
+                            expect=count,
+                            within=0.0,
+                            known=t.outcomes,
+                        )
                     except ListingBehind as behind:  # read at the next poll
                         t.outcomes = behind.found
                         continue
