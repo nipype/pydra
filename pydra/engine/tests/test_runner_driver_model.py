@@ -29,6 +29,7 @@ from pydra.engine.runner import (
 from pydra.engine.store import SUCCESS_DIR, PickleStore, ResultStore
 from pydra.engine.submitter import RunIncomplete, Submitter, WorkflowError
 from pydra.engine.tests.utils import FunAddVar, ListSum
+from pydra.utils.general import asdict
 from pydra.workers import base
 
 # -- an in-memory store and a driver that computes outputs itself ------------------------------------
@@ -88,12 +89,12 @@ class MemoryStore(ResultStore):
 
 
 def compute(job) -> Result:
-    """The outcome of a job, computed by the driver without the store"""
+    """The outcome of a job of a Python task whose one output is ``out``, computed by the
+    driver without the store"""
     task = job.task
-    if isinstance(task, ListSum):
-        out = sum(task.x)
-    else:
-        out = task.a + task.b
+    inputs = asdict(task)
+    del inputs["function"]
+    out = task.function(**inputs)
     return Result(cache_dir=job.cache_dir, outputs=task.Outputs(out=out), task=task)
 
 

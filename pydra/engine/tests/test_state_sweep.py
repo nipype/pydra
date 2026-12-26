@@ -1,7 +1,7 @@
 """Generated reader shapes against an independent oracle (`state_oracle`): every shape
 gives the oracle's elements and values, or is refused with a `PydraStateError` whose
-reason is on the allowlist. The shapes of one choice of upstreams are one test and share a
-cache, so each upstream job runs once."""
+reason is on the allowlist. The runner is driven in memory, so no job touches the disk;
+the shapes of one choice of upstreams are one test."""
 
 import itertools
 import re
@@ -9,10 +9,10 @@ import re
 import pytest
 
 from pydra.engine.absent import Absent
-from pydra.engine.runner import Failed, GraphRunner
+from pydra.engine.runner import GraphRunner
 from pydra.engine.state import PydraStateError
-from pydra.engine.submitter import Submitter
 from pydra.engine.tests import state_oracle as oracle
+from pydra.engine.tests.test_runner_driver_model import MemoryStore, compute
 
 # why a shape may be refused
 ALLOWED_REFUSALS = {
@@ -50,43 +50,31 @@ def _flatten(value):
     return [v for item in value for v in _flatten(item)]
 
 
-def _run(task, cache):
+def _run(task, root):
     """The reader's values, sorted, or the `PydraStateError` that refused the shape"""
-    with Submitter(worker="debug", cache_root=cache) as sub:
-        try:
-            runner = GraphRunner(
-                task, sub.store, submitter=sub, on_error="raise_at_end"
-            )
-            while jobs := runner.ready().dispatch:
-                for job in jobs:
-                    try:
-                        result = job.run()
-                    except Exception as exc:
-                        runner.complete(job, Failed(exc))
-                    else:
-                        runner.complete(job, result)
-        except PydraStateError as error:
-            return error
-        if runner.failed:
-            errors = [
-                e for node in runner.exec_graph.nodes for e in node.errored.values()
-            ]
-            assert errors and all(
-                isinstance(e, PydraStateError) for e in errors
-            ), errors
-            return errors[0]
-        wf = runner.workflow
-        out = wf.outputs.out._get_value(workflow=wf, graph=runner.exec_graph)
-        return sorted(_flatten(out))
+    try:
+        runner = GraphRunner(task, MemoryStore(root), on_error="raise_at_end")
+        while jobs := runner.ready().dispatch:
+            for job in jobs:
+                runner.complete(job, compute(job))
+    except PydraStateError as error:
+        return error
+    if runner.failed:
+        errors = [e for node in runner.exec_graph.nodes for e in node.errored.values()]
+        assert errors and all(isinstance(e, PydraStateError) for e in errors), errors
+        return errors[0]
+    wf = runner.workflow
+    out = wf.outputs.out._get_value(workflow=wf, graph=runner.exec_graph)
+    return sorted(_flatten(out))
 
 
-def _mismatch(chosen, mode, rs, cache) -> str | None:
+def _mismatch(chosen, mode, rs, root) -> str | None:
     """Why the shape neither matches the oracle nor is refused as allowed, None if it does"""
     want = oracle.expected(chosen, mode, rs)
     if want is None:  # not a valid request
         return None
     task = oracle.build(chosen, mode, "Sweep_" + "_".join(chosen) + "_" + mode)(r=rs)
-    got = _run(task, cache)
+    got = _run(task, root)
     if isinstance(got, PydraStateError):
         allowed = any(p.search(str(got)) for p in ALLOWED_REFUSALS.values())
         return None if allowed else f"refused: {got}"
@@ -100,7 +88,7 @@ def test_shapes_match_oracle_or_are_refused(chosen, tmp_path):
     wrong = {}
     for mode, (data, rs) in itertools.product(MODES[chosen], oracle.DATA.items()):
         try:
-            why = _mismatch(chosen, mode, rs, tmp_path / "cache")
+            why = _mismatch(chosen, mode, rs, tmp_path)
         except Exception as error:
             error.add_note(f"in shape {'-'.join((*chosen, mode, data))}")
             raise
