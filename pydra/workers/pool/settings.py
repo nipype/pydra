@@ -5,6 +5,7 @@ from __future__ import annotations
 import attrs
 
 from pydra.engine.lease import LeaseSettings
+from pydra.utils.retry import Backoff
 
 __all__ = ["PoolSettings"]
 
@@ -29,9 +30,13 @@ class PoolSettings:
     lease : LeaseSettings
         The pool's lease settings; a worker whose staleness fields differ refuses to start.
     poll_s : float
-        Seconds between claim attempts while nothing is claimable.
+        Most seconds between two polls: a worker's for a claim, the coordinator's for outcomes. The
+        coordinator lists the workers and the stop mark is looked for this often.
+    first_poll_s : float
+        Seconds to the first poll after progress (a claim, a ticket written, an outcome read),
+        doubled at each poll up to ``poll_s``.
     idle_polls : int
-        Empty polls after which a worker exits.
+        Polls of ``poll_s`` with nothing to claim after which a worker exits.
     orphan_after_s : float
         Seconds without a live coordinator after which a substrate's worker exits.
     call_timeout : float, optional
@@ -79,6 +84,7 @@ class PoolSettings:
 
     lease: LeaseSettings = attrs.field(factory=LeaseSettings)
     poll_s: float = attrs.field(default=5.0, validator=_positive)
+    first_poll_s: float = attrs.field(default=0.25, validator=_positive)
     idle_polls: int = attrs.field(default=12, validator=_positive)
     orphan_after_s: float = attrs.field(default=600.0, validator=_positive)
     call_timeout: float | None = attrs.field(default=None, validator=_positive)
@@ -98,6 +104,10 @@ class PoolSettings:
     probe_gain: float = attrs.field(default=0.05, validator=_fraction)
     by_reference: bool = False
     store: dict | None = None
+
+    def polling(self) -> Backoff:
+        """The waits between polls after progress: ``first_poll_s``, doubling up to ``poll_s``."""
+        return Backoff(first=min(self.first_poll_s, self.poll_s), cap=self.poll_s)
 
     def to_json(self) -> dict:
         record = attrs.asdict(self, recurse=False)

@@ -2308,3 +2308,58 @@ def test_a_class_requiring_mem_refuses_to_start_without_it(pool):
     assert code == 0 and shared.cls.mem == 4 << 30
     declared = _class("cpu", mem="2G", mem_required=True)
     assert check_hardware(declared, hardware()).mem == 2 << 30
+
+
+class _FakeStop(threading.Event):
+    """The worker's stop event on a fake clock: a wait takes its seconds at once, and calls
+    ``due[n]`` during the n-th."""
+
+    def __init__(self, due=None):
+        super().__init__()
+        self.waits: list[float] = []
+        self.due = due or {}
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        self.due.get(len(self.waits), lambda: None)()
+        return self.is_set()
+
+
+def _waits(pool, due=None, **kwargs):
+    from pydra.workers.pool.worker import Worker
+
+    settings = _settings(poll_s=30.0, **kwargs)
+    worker = Worker(pool.path, _class(), settings=settings, device_memory=lambda: None)
+    worker.stop = _FakeStop(due)
+    assert worker.run() == 0
+    return worker, worker.stop.waits
+
+
+FIRST_INTERVAL = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 14.25]  # sums to poll_s
+
+
+def test_idle_exit_takes_idle_polls_of_poll_s(pool):
+    """The short first waits subdivide one ``poll_s``: a worker is idle for the same seconds
+    before it exits, and polls once per ``poll_s`` after the first."""
+    worker, waits = _waits(pool, idle_polls=4)
+    assert waits == [*FIRST_INTERVAL, 30.0, 30.0]
+    assert sum(waits) == 3 * 30.0
+
+
+def test_a_claim_restarts_the_short_waits_and_the_idle_count(pool, tasks):
+    """The next job of a chain, put 0.75 s after the one before it ended, waits for no full
+    interval; the worker then stays idle its whole bound again."""
+    pool.put([pool.job(tasks.Echo(x=1), "one")])
+    second = pool.job(tasks.Echo(x=2), "two")
+    late = pool.job(tasks.Echo(x=3), "three")
+    due = {2: lambda: pool.put([second]), 10: lambda: pool.put([late])}
+    worker, waits = _waits(pool, due, idle_polls=3)
+    assert waits == [
+        0.25,
+        0.5,  # the second job is put during this wait
+        *FIRST_INTERVAL,
+        30.0,  # the third during this one, the last before the exit
+        *FIRST_INTERVAL,
+        30.0,
+    ]
+    assert pool.kinds() == ["done"] * 3

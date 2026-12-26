@@ -151,7 +151,7 @@ a node that can call ``sbatch`` (a compute node of an allocation, not a login no
 Each job is placed on a class at submission, written into a queue of the pool as part of a ticket,
 claimed by a worker and run there; its result is published to the store and read back by the
 submitting process. ``pool.close()`` cancels the workers' Slurm jobs. A worker also exits by itself
-after ``idle_polls`` polls with nothing to claim, and after ``orphan_after_s`` with no live
+after ``idle_polls`` polls of ``poll_s`` with nothing to claim, and after ``orphan_after_s`` with no live
 coordinator.
 
 
@@ -221,7 +221,9 @@ Settings that matter on a cluster
     this delay; a worker that dies is taken over ``stale_after`` after its last heartbeat.
 ``PoolSettings.poll_s``
     How often the coordinator lists the queues and the Slurm queue (one ``squeue`` per poll for the
-    whole process).
+    whole process), and an idle worker looks for a claim. After a ticket is written, claimed or
+    settled they poll sooner, from ``PoolSettings.first_poll_s`` doubling back up to ``poll_s``, so a
+    short call is not held for a whole ``poll_s``.
 ``WorkerClass.quantum_jobs`` and ``quantum_s``
     How long a worker serving several models stays on one before yielding to the queue whose work
     has waited longest.

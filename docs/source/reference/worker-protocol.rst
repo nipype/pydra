@@ -200,7 +200,7 @@ The worker
 4. **Run** each job under the attempt of its newest generation, with the claim as its
    de-duplication lease, proved before the result is published to the store.
 5. **Settle** each job as it finishes: its sample, its outcome, the ticket's settled mark.
-6. **Exit** after ``idle_polls`` empty polls; on SIGTERM after settling the finished jobs and
+6. **Exit** after ``idle_polls`` empty polls of ``poll_s``; on SIGTERM after settling the finished jobs and
    releasing the rest; when started by a substrate, after ``orphan_after_s`` with no live
    coordinator; and recycling (exit 5) after a call's deadline passed or the beater died. Resident
    state is closed on exit, process groups included.

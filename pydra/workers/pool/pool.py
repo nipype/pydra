@@ -574,13 +574,15 @@ class WarmPool:
         self._failed_at: dict[str, float] = {}
         # class -> when its starts began failing in a row
         self._failing_since: dict[str, float] = {}
-        # queue -> when its ticket writes began failing in a row, how many, and the latest error
-        self._write_failing: dict[str, tuple[float, int, str]] = {}
+        # queue -> when its ticket writes began failing in a row, how many failures count (one per
+        # ``poll_s``), and when the latest counted
+        self._write_failing: dict[str, tuple[float, int, float]] = {}
         self._cause: dict[str, str] = {}
         self._broken: dict[str, str] = {}
         # class -> the jobs held because it broke: a retry of one of them lifts the break
         self._break_held: dict[str, set[JobKey]] = collections.defaultdict(set)
         self._listing_failures: dict[str, int] = collections.defaultdict(int)
+        self._listing_counted: float | None = None  # when a failed listing last counted
         # when the substrate was last listed (or, never listed, first failed to be), and the
         # classes a ticket of which settled since then
         self._listed_at: float | None = None
@@ -591,7 +593,10 @@ class WarmPool:
         self._lease_seen: dict[str, tuple[float | None, float]] = {}
         # (queue, residency label) a worker held in this epoch, and why
         self._held: dict[tuple[str, str], str] = {}
-        self._idle: dict[str, int] = collections.defaultdict(int)
+        # class -> when a poll first wanted no worker of it, since one last did
+        self._idle_since: dict[str, float] = {}
+        # the follower's waits since its last progress
+        self._waits = settings.polling().tries()
         self._fenced: str | None = None
         self._closed = False
         self.epoch: int | None = None
@@ -1153,6 +1158,7 @@ class WarmPool:
         t.jobs[j.key] = j
         t.recheck = True
         j.ticket = t
+        self._restart_waits()
 
     def _follow_key(self, queue: str, digest: str, key: JobKey, job: ty.Any) -> None:
         """Follow a job by its key alone (for tests of the follower's cost)."""
@@ -1277,14 +1283,19 @@ class WarmPool:
 
     # -- writing tickets -----------------------------------------------------------------------
 
-    def _write(self) -> None:
-        """Write waiting jobs as tickets, up to ``max_queued_jobs`` unsettled jobs per queue."""
+    def _write(self, retry: bool = True) -> None:
+        """Write waiting jobs as tickets, up to ``max_queued_jobs`` unsettled jobs per queue; without
+        ``retry``, not those of a queue whose latest write failed."""
         self._resume()
         with self._lock:
             batches = []
+            writing = set()
             for queue, waiting in self._waiting.items():
                 if _queue_class(queue) in self._broken:
                     continue  # held by `_hold_broken`, as are jobs of a held residency
+                if not retry and queue in self._write_failing:
+                    writing.add(queue)
+                    continue
                 room = self._max_queued(queue) - self._queued(queue)
                 taken = []
                 while waiting and room > 0:
@@ -1294,8 +1305,8 @@ class WarmPool:
                     room -= 1
                 if taken:
                     batches.append((queue, taken))
+                    writing.add(queue)
             self._waiting = {q: w for q, w in self._waiting.items() if w}
-            writing = {queue for queue, _ in batches}
             for queue in list(self._write_failing):
                 if queue not in writing:  # nothing waits to be written: the streak ends
                     self._write_failing.pop(queue, None)
@@ -1333,8 +1344,10 @@ class WarmPool:
                 **dict.fromkeys(back),
                 **self._waiting.get(queue, {}),
             }
-            since, failures, _ = self._write_failing.get(queue, (now, 0, cause))
-            self._write_failing[queue] = (since, failures + 1, cause)
+            since, failures, counted = self._write_failing.get(queue, (now, 0, None))
+            if counted is None or now - counted >= self.settings.poll_s:
+                failures, counted = failures + 1, now
+            self._write_failing[queue] = (since, failures, counted)
         logger.warning(
             "writing a ticket on %r failed (%s): %d job(s) wait for the next write",
             queue,
@@ -1346,11 +1359,11 @@ class WarmPool:
         if (
             cls is not None
             and cls.name not in self._broken
-            and self._deadline_passed(since, failures + 1, now)
+            and self._deadline_passed(since, failures, now)
         ):
             self._break(
                 cls,
-                f"writing tickets on queue {queue!r} failed {failures + 1} times over "
+                f"writing tickets on queue {queue!r} failed {failures} times over "
                 f"{now - since:.0f}s; the latest: {cause}",
             )
 
@@ -1440,10 +1453,18 @@ class WarmPool:
                 )
                 self._thread.start()
 
+    def _restart_waits(self) -> None:
+        """Take the follower's next waits from ``first_poll_s`` again, after progress."""
+        self._waits = self.settings.polling().tries()
+
     def _follow_loop(self) -> None:
+        """Poll, scaling the workers when woken and every ``poll_s``; while jobs are open, poll
+        for outcomes and room between those too, after waits doubling since the last progress.
+        """
+        scale, due = True, 0.0
         while not self._stop.is_set():
             try:
-                self._poll()
+                self._poll(scale=scale)
             except Exception as err:  # a storage error: the next poll tries again
                 logger.exception(
                     "the pool's follower failed a poll; retrying",
@@ -1452,22 +1473,35 @@ class WarmPool:
                         "cause": f"{type(err).__name__}: {err}",
                     },
                 )
-            self._wake.wait(self.settings.poll_s)
-            self._wake.clear()
+            left = self.settings.poll_s
+            if scale:
+                due = time.monotonic() + left
+            else:
+                left = max(0.0, due - time.monotonic())
+            busy = self._tickets or self._waiting
+            wait = min(self._waits.next_wait(), left) if busy else left
+            self._wake.wait(wait)
+            scale = wait >= left
+            if self._wake.is_set():  # a set after this check ends the next wait
+                self._wake.clear()
+                scale = True
 
-    def _poll(self, now: float | None = None) -> None:
+    def _poll(self, now: float | None = None, scale: bool = True) -> None:
         """One pass: the fence, broken classes' jobs held, the waiting jobs written, each queue's
         settled marks listed once and the outcomes of tickets whose count moved read, followed claims
-        judged, the workers scaled. Storage and results are read without the lock."""
+        judged, the workers scaled. Storage and results are read without the lock. Without ``scale``
+        the workers and hold marks are not listed and failed ticket writes not tried again.
+        """
         if self._fenced is not None or self.epoch is None:
             return
         if self.pool.fenced(self.epoch):
             self._fence()
             return
         now = time.monotonic() if now is None else now
-        self._drop_lifted_holds()
+        if scale:
+            self._drop_lifted_holds()
         self._hold_broken()
-        self._write()
+        self._write(retry=scale)
         reports: list[tuple["Job", _Job | None, "Outcome"]] = []
         with self._lock:
             queues = list(self._queues)
@@ -1486,12 +1520,15 @@ class WarmPool:
                         )
                     except ListingBehind:
                         continue  # read at the next poll
+                    if count > t.seen:
+                        self._restart_waits()
                     with self._lock:
                         t.seen, t.recheck, t.moved = count, False, now
                     self._read(t, found, reports)
                 elif t.foreign:
                     self._judge(t, now)
-        self._scale(now)
+        if scale:
+            self._scale(now)
         self._hold_broken()
         self._deliver(reports)
 
@@ -1910,6 +1947,7 @@ class WarmPool:
             self._listing_failed(err, now)
             return
         self._listing_failures.clear()
+        self._listing_counted = None
         self._listed_at = now
         live_ids = {id(h) for h in live}
         failed_now: set[str] = set()  # classes with a failed start in this pass
@@ -1919,6 +1957,7 @@ class WarmPool:
                     token, "ready.json"
                 ):
                     self._ready.add(token)
+                    self._restart_waits()
                     self._failures[h.worker_class] = 0
                     self._failing_since.pop(h.worker_class, None)
                 continue
@@ -1937,6 +1976,8 @@ class WarmPool:
             )
             failed_now.add(h.worker_class)
         wanted = self._demand()
+        # ``idle_polls`` polls, the first at once, as a worker counts them
+        idle_bound = (self.settings.idle_polls - 1) * self.settings.poll_s
         for cls in self.classes:
             name = cls.name
             if name in self._broken:
@@ -1946,9 +1987,11 @@ class WarmPool:
                 continue
             mine = [h for h in live if h.worker_class == name]
             want = wanted.get(name, 0)
-            if not want:  # no waiting work: a failure streak never outlives it
+            if want:
+                self._idle_since.pop(name, None)
+            else:  # no waiting work: a failure streak never outlives it
                 self._end_streaks(name)
-            self._idle[name] = 0 if want else self._idle[name] + 1
+                self._idle_since.setdefault(name, now)
             if len(mine) < want and self._may_start(name, now):
                 for _ in range(want - len(mine)):
                     if self.substrate.can_start(cls) is not True:
@@ -1986,7 +2029,7 @@ class WarmPool:
             if len(mine) > want:
                 pending = [h for h in mine if h.token not in self._ready]
                 surplus = pending[: len(mine) - want]
-                if not want and self._idle[name] >= self.settings.idle_polls:
+                if not want and now - self._idle_since[name] >= idle_bound:
                     surplus = mine
                 if surplus:
                     self._stopped.update(h.token for h in surplus)
@@ -1995,15 +2038,20 @@ class WarmPool:
     def _listing_failed(self, err: Exception, now: float) -> None:
         """Count a failed listing against each class with work that shows no progress: no live
         ready worker (one whose worker lease moved within ``stale_after``) and no ticket settled
-        within ``stale_after``. Once ``listing_failures`` polls in a row have failed and
-        ``stale_after`` has passed since the last good listing, such a class is broken, so its
-        jobs are held rather than left waiting. Everything is read from storage."""
+        within ``stale_after``; at most one count per ``poll_s``. Once ``listing_failures`` in a row
+        are counted and ``stale_after`` has passed since the last good listing, such a class is
+        broken, so its jobs are held rather than left waiting. Everything is read from storage.
+        """
         cause = f"{type(err).__name__}: {err}"
         logger.warning(
             "listing the substrate's workers failed: %s",
             cause,
             extra={"event": "listing_failed", "cause": cause},
         )
+        last = self._listing_counted
+        if last is not None and now - last < self.settings.poll_s:
+            return
+        self._listing_counted = now
         stale = self.settings.lease.stale_after
         if self._listed_at is None:
             self._listed_at = now
