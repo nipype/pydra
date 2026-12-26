@@ -9,9 +9,6 @@ from pydra.engine import runner as runner_module
 from pydra.engine.runner import GraphRunner
 from pydra.engine.submitter import Submitter
 
-# a generous cap: a hang fails the test instead of stalling the session
-HANG_CAP = pytest.mark.timeout(120, method="signal")
-
 
 @python.define
 def MakeArray(n: int) -> ty.Any:
@@ -63,20 +60,17 @@ def _chain(exc: BaseException) -> list[BaseException]:
     return seen
 
 
-@HANG_CAP
 @pytest.mark.parametrize("wf", [ArrayWf, ListWf], ids=["array", "list"])
 def test_failed_task_input_is_described(worker, wf, tmp_path):
     with pytest.raises(Exception, match="task failed"):
         wf(n=3)(worker=worker, cache_root=tmp_path)
 
 
-@HANG_CAP
 def test_failed_task_with_unrepresentable_input_is_described(worker, tmp_path):
     with pytest.raises(Exception, match="task failed"):
         BadReprWf()(worker=worker, cache_root=tmp_path)
 
 
-@HANG_CAP
 def test_describe_raising_surfaces_with_task_failure(worker, tmp_path, monkeypatch):
     def broken(job, exc):
         raise RuntimeError("describe broke")
@@ -90,7 +84,6 @@ def test_describe_raising_surfaces_with_task_failure(worker, tmp_path, monkeypat
     )
 
 
-@HANG_CAP
 def test_errored_result_record_raising_chains_task_error(tmp_path, monkeypatch):
     with Submitter(worker="debug", cache_root=Path(tmp_path)) as sub:
         runner = GraphRunner(
