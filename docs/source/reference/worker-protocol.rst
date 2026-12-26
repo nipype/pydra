@@ -161,9 +161,9 @@ The coordinator
    wait, or the whole queue, when that is fewer).
 4. **Scale.** Every ``poll_s``, and when jobs are submitted, the coordinator lists its substrate's
    workers and starts the ones each class's waiting jobs want, while the substrate allows. A worker
-   that leaves without a ready mark is a failed start; the class backs off. It is broken, and its jobs are held with the latest
-   start error, after ``start_failures`` failed starts in a row, or at a failed start once the
-   streak has ``start_deadline_failures`` failures and ``start_deadline_s`` has passed since its
+   that leaves without a ready mark is a failed start; the class backs off. It is broken, and its
+   jobs are held with the latest start error, after ``start_failures`` failed starts in a row, or at
+   a failed start once the streak has ``start_deadline_failures`` failures and ``start_deadline_s`` has passed since its
    first, with no worker of the class live. A streak ends when the class has no waiting jobs. A
    ticket write that fails puts its jobs back to wait for the next write, and a queue's writes
    failing by the same rule break its class too; a job its codec cannot encode is ``Failed`` on its
