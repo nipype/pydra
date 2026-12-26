@@ -1491,9 +1491,12 @@ class WarmPool:
     def _follow_loop(self) -> None:
         """Poll, scaling the workers when woken and every ``poll_s``; while jobs are open, poll
         for outcomes and room between those too, after waits doubling since the last progress and no
-        shorter than `PoolSettings.cost_wait`, before which a wake does not list the queues either.
+        shorter than `PoolSettings.cost_wait`. A wake lists the queues only once that wait is over;
+        progress may shorten it.
         """
-        scale, due, listing, list_after = True, 0.0, True, 0.0
+        scale, due, listing = True, 0.0, True
+        list_due = floor = 0.0
+        waits = None
         while not self._stop.is_set():
             with self._retrying("a poll"):
                 self._poll(scale=scale, listing=listing)
@@ -1501,15 +1504,19 @@ class WarmPool:
             if scale:
                 due = now + self.settings.poll_s
             if listing:
-                list_after = now + self.settings.cost_wait(self._poll_cost)
+                floor = now + self.settings.cost_wait(self._poll_cost)
+                list_due = math.inf
+            if listing or waits is not self._waits:
+                waits = self._waits
+                list_due = min(list_due, max(now + waits.next_wait(), floor))
             wait = left = max(0.0, due - now)
             if self._tickets or self._waiting:
-                wait = min(max(self._waits.next_wait(), list_after - now), left)
+                wait = min(max(0.0, list_due - now), left)
             self._wake.wait(wait)
             scale, listing = wait >= left, True
             if self._wake.is_set():  # a set after this check ends the next wait
                 self._wake.clear()
-                scale, listing = True, time.monotonic() >= list_after
+                scale, listing = True, time.monotonic() >= list_due
 
     @contextlib.contextmanager
     def _retrying(self, what: str) -> ty.Iterator[None]:

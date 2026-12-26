@@ -2817,6 +2817,76 @@ def test_a_submission_does_not_bring_the_listings_forward(
     assert listed == [0.0, 10.5, 21.0]
 
 
+def test_submissions_a_full_queue_cannot_take_use_up_no_short_wait(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """Submissions that write nothing leave the next listing when it was due: a job settled soon
+    after them is read soon."""
+    sub = _submitter(tmp_path)
+    settings = _settings(poll_s=30.0, max_queued_jobs=1)
+    pool = _polling_pool(tmp_path, pools, sub, settings=settings)
+    reported = []
+    pool.bind(lambda job, outcome: reported.append(wake.now))
+    jobs = _round(sub, tasks, list(range(9)))
+    pool.submit([jobs.pop()])
+    events = [(n / 8, lambda: pool.submit([jobs.pop()])) for n in range(1, 9)]
+    events.append((3.0, lambda: _settle_open(pool)))
+    wake = _FakeWake(pool, monkeypatch, 4.0, events)
+    pool._follow_loop()
+    assert jobs == [] and reported == [3.75]
+
+
+def test_submissions_without_a_pause_do_not_put_off_the_listings(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """With a submission always waiting when a poll ends, the queues are still listed once the
+    first wait has passed."""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    pool.bind(lambda job, outcome: None)
+    listed = []
+    settled = pool.pool.settled
+
+    def recording(queue):
+        listed.append(wake.now)
+        return settled(queue)
+
+    jobs = _round(sub, tasks, list(range(17)))
+    pool.submit([jobs.pop()])
+    events = [(n / 8, lambda: pool.submit([jobs.pop()])) for n in range(1, 17)]
+    wake = _FakeWake(pool, monkeypatch, 2.0, events)
+    pool.pool.put = _costing(wake, 0.125, pool.pool.put)
+    pool.pool.settled = recording
+    pool._follow_loop()
+    assert jobs == []
+    assert max(b - a for a, b in zip(listed, listed[1:])) <= 0.375
+
+
+def test_the_bound_never_puts_the_listings_off_past_poll_s(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """Submissions scale the workers and so put off the poll due every ``poll_s``, but not the
+    listings, however long the last ones took."""
+    sub = _submitter(tmp_path)
+    settings = _settings(poll_s=30.0, poll_cost_factor=20.0)
+    pool = _polling_pool(tmp_path, pools, sub, settings=settings)
+    pool.bind(lambda job, outcome: None)
+    pool._follow_key("cpu", "0" * 64, ("c", "f"), None)
+    jobs = _round(sub, tasks, list(range(8)))
+    events = [(10.0 * n, lambda: pool.submit([jobs.pop()])) for n in range(1, 9)]
+    wake = _FakeWake(pool, monkeypatch, 90.0, events)
+    listed = []
+    settled = _costing(wake, 4.0, pool.pool.settled)
+
+    def recording(queue):
+        listed.append(wake.now)
+        return settled(queue)
+
+    pool.pool.settled = recording
+    pool._follow_loop()
+    assert listed == [0.0, 34.0, 68.0]
+
+
 def test_reading_outcomes_does_not_lengthen_the_wait(
     tmp_path, tasks, pools, monkeypatch
 ):
