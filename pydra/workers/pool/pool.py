@@ -1655,7 +1655,19 @@ class WarmPool:
         for j in jobs:
             read = False
             with self._retrying(f"job {j.key[0]} of ticket {t.digest}"):
-                self._read_job(t, j, found, reports)
+                try:
+                    self._read_job(t, j, found, reports)
+                except (
+                    OSError,
+                    LookupError,
+                ):  # the storage: read again at the next poll
+                    raise
+                except Exception as err:  # a fault in the code, the same at every poll
+                    logger.exception("reading the outcome of job %s failed", j.key[0])
+                    with self._lock:
+                        if j.job in self._open:
+                            self._forget(j)
+                            reports.append((j.job, j, Failed(err)))
                 read = True
             every = every and read
         return every
@@ -2079,6 +2091,9 @@ class WarmPool:
         self._listed_at = now
         live_ids = {id(h) for h in live}
         failed_now: set[str] = set()  # classes with a failed start in this pass
+        unread: set[str] = (
+            set()
+        )  # classes with a worker gone, its ready mark not readable
         for token, h in list(self._started.items()):
             with self._retrying(f"the ready mark of worker {token}"):
                 if id(h) in live_ids:
@@ -2100,6 +2115,8 @@ class WarmPool:
                     f"worker {token} left without a ready mark",
                 )
                 failed_now.add(h.worker_class)
+            if id(h) not in live_ids and token in self._started:
+                unread.add(h.worker_class)
         wanted = self._demand()
         # ``idle_polls`` polls, the first at once, as a worker counts them
         idle_bound = (self.settings.idle_polls - 1) * self.settings.poll_s
@@ -2117,7 +2134,7 @@ class WarmPool:
             else:  # no waiting work: a failure streak never outlives it
                 self._end_streaks(name)
                 self._idle_since.setdefault(name, now)
-            if len(mine) < want and self._may_start(name, now):
+            if len(mine) < want and name not in unread and self._may_start(name, now):
                 for _ in range(want - len(mine)):
                     if self.substrate.can_start(cls) is not True:
                         break

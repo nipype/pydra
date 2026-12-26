@@ -1169,16 +1169,10 @@ class PoolRoot:
             return None
         if _read(q.tickets, f"{digest}.json") is None:
             return None
-        d = _child(q.outcome, digest)
-        if d is None:
-            return digest
-        name = _outcome_name(job, record["attempt"])
-        with d:
-            data = _read(d, name)
-        if data is None:
-            return digest
-        found, _ = _outcome_or_fault(data, q.outcome_path(digest, name))
-        return None if found["outcome"] in FINAL else digest
+        found = self._read_outcome(q, digest, job, record["attempt"])
+        if found is not None and found["outcome"] in FINAL:
+            return None
+        return digest
 
     def follow(self, checksum: str, fingerprint: str) -> str | None:
         """The digest of the live ticket that holds a job, None when nothing does: the job has no
@@ -1446,7 +1440,9 @@ class PoolRoot:
     def read_outcome(
         self, queue: str, digest: str, job: "TicketJob | JobKey", attempt: str
     ) -> dict | None:
-        """A job's outcome record under ``attempt`` in ticket ``digest``; None while it has none."""
+        """A job's outcome record under ``attempt`` in ticket ``digest``; None while it has none. For
+        a file that is not an outcome record, even when read again, a ``failed`` one whose fault
+        says so."""
         return self._read_outcome(self.queue(queue), digest, _key(job), attempt)
 
     def _read_outcome(
@@ -1455,8 +1451,16 @@ class PoolRoot:
         d = _child(q.outcome, digest)
         if d is None:
             return None
+        name = _outcome_name(job, attempt)
         with d:
-            return _read_record(d, _outcome_name(job, attempt))
+            for _ in range(2):
+                data = _read(d, name)
+                if data is None:
+                    return None
+                record, valid = _outcome_or_fault(data, q.outcome_path(digest, name))
+                if valid:
+                    break
+        return record
 
     def outcomes(
         self,

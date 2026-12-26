@@ -3245,30 +3245,152 @@ def test_an_error_that_comes_back_after_a_good_read_is_logged_again(
     assert len(_named(events, "poll_failed")) == 2
 
 
-def test_a_malformed_record_of_an_attempt_run_again_is_passed_over(
-    tmp_path, tasks, pools
+MALFORMED = [b"{", b'{"outcome": "unheard-of", "format": "pool-outcome@2"}']
+
+
+@pytest.mark.parametrize("content", MALFORMED, ids=["torn", "unknown"])
+def test_a_malformed_record_is_final_for_the_worker_too(
+    tmp_path, tasks, pools, content
 ):
-    """A worker runs again a job whose outcome record it cannot read: the outcome of the newest
-    attempt is the job's."""
+    """The worker that takes a ticket does not run again a job whose outcome file is malformed, as
+    the coordinator fails that job: the ticket is resolved."""
     sub = _submitter(tmp_path)
     pool = _polling_pool(tmp_path, pools, sub)
-    reported = []
-    pool.bind(lambda job, outcome: reported.append(outcome))
     pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
-    pool._poll()
+    pool._write()
+    _malform(pool, content)
     [t] = pool._tickets.values()
-    _settle_ticket(pool.root, t.queue, t.digest, fault=NOT_CONTENT)
-    [record] = pool.root.glob(f"queues/*/outcome/{t.digest}/*.json")
-    record.chmod(0o600)
-    record.write_bytes(b"{")
+    with _raw(pool.root) as raw:
+        assert raw.take(t.queue, t.digest) is None
+
+
+def _malform(pool, content):
+    """Settle the one job of the one open ticket with ``content`` as its outcome record, before the
+    ticket is resolved"""
+    [t] = pool._tickets.values()
     with _raw(pool.root) as raw:
         claim = raw.take(t.queue, t.digest)
         [entry] = claim.open_jobs()
-        claim.outcome(entry, claim.restart(entry), "failed", fault=NOT_CONTENT)
+        attempt = claim.current(entry)[1]["attempt"]
+        claim.outcome(entry, attempt, "failed", fault=NOT_CONTENT)
+        [record] = pool.root.glob(f"queues/*/outcome/{t.digest}/*.json")
+        record.chmod(0o600)
+        record.write_bytes(content)
         claim.release()
+
+
+def test_an_outcome_a_worker_reads_torn_is_read_again(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """An ``expired`` record is not taken for a final one when its first read is torn."""
+    from pydra.workers.pool import storage
+
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    pool._write()
+    [t] = pool._tickets.values()
+    _settle_ticket(pool.root, t.queue, t.digest, kind="expired")
+    read_file, read = storage._read, []
+
+    def torn_once(d, name):
+        read.append(name)
+        torn = name.endswith(".json") and "-" in name and read.count(name) == 1
+        return b"{" if torn else read_file(d, name)
+
+    monkeypatch.setattr(storage, "_read", torn_once)
+    [key] = t.jobs
+    assert pool.pool.follow(*key) == t.digest
+
+
+@pytest.mark.parametrize("content", MALFORMED, ids=["torn", "unknown"])
+def test_a_worker_runs_a_job_submitted_again_after_a_malformed_outcome(
+    tmp_path, tasks, pools, processes, content
+):
+    """The old ticket, its outcome malformed before a worker resolved it, keeps no worker from the
+    ticket of the job submitted again, nor from another job's."""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub, classes=[_class(quantum_jobs=1)])
+    reported = []
+    pool.bind(lambda job, outcome: reported.append((job, outcome)))
+    again, other = _round(sub, tasks, [1, 2])
+    pool._queue_jobs([again], handle=None)
+    pool._write()
+    _malform(pool, content)
     pool._poll()
-    [outcome] = reported
-    assert outcome.error.fault["type"] == "Probe"
+    pool._poll()
+    assert [job for job, _ in reported] == [again]
+    reported.clear()
+    pool._queue_jobs([again, other], handle=None)
+    pool._write()
+    _hand_worker(pool.root, _class(quantum_jobs=1), processes, tmp_path)
+
+    def both():
+        pool._poll()
+        return len(reported) == 2
+
+    _wait(both, "both jobs", bound=40.0)
+    assert {job for job, _ in reported} == {again, other}
+    assert not any(isinstance(outcome, Failed) for _, outcome in reported)
+
+
+def test_a_fault_in_reading_a_job_fails_it(tmp_path, tasks, pools, monkeypatch):
+    """An error that is not of the storage would come back at every poll: the job is reported
+    ``Failed`` with it, once, and the ticket's other job as usual."""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    reported = []
+    pool.bind(lambda job, outcome: reported.append((job, outcome)))
+    jobs = _round(sub, tasks, [1, 2])
+    pool._queue_jobs(jobs, handle=None)
+    pool._write()
+    _settle_open(pool)
+    verdict = pool._verdict
+
+    def faulty(t, outcome, attempt, j):
+        if j.job is jobs[0]:
+            raise TypeError("a fault")
+        return verdict(t, outcome, attempt, j)
+
+    monkeypatch.setattr(pool, "_verdict", faulty)
+    pool._poll()
+    pool._poll()
+    assert [job for job, _ in reported] == jobs
+    assert isinstance(reported[0][1].error, TypeError)
+    assert pool._tickets == {} and pool._open == {}
+
+
+def test_no_worker_is_started_while_a_departed_ones_record_is_unreadable(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """Workers that leave at once, their records unreadable for an hour: the class starts no other
+    until the first's can be read, then goes on as after any failed start."""
+    sub = _submitter(tmp_path)
+    substrate = NeverStarts()
+    started = []
+    start = substrate.start
+
+    def recording(cls, n):
+        started.append(wake.now)
+        return start(cls, n)
+
+    substrate.start = recording
+    pool = _polling_pool(tmp_path, pools, sub, substrate)
+    pool.bind(lambda job, outcome: None)
+    pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    wake = _FakeWake(pool, monkeypatch, 3700.0)
+    worker_record = pool.pool.worker_record
+
+    def failing(*args):
+        if wake.now < 3600.0:
+            raise OSError(errno.EIO, "no")
+        return worker_record(*args)
+
+    pool.pool.worker_record = failing
+    with _Events() as events:
+        pool._follow_loop()
+    assert started == [0.0, 3630.0]
+    assert len(_named(events, "poll_failed")) > 1
 
 
 def test_an_unreadable_ticket_does_not_hide_a_broken_class(
