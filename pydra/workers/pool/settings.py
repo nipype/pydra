@@ -23,7 +23,8 @@ def _positive(_inst, attribute, value) -> None:
 def _within_poll_s(inst, attribute, value) -> None:
     if value > inst.poll_s:
         raise ValueError(
-            f"{attribute.name} is at most poll_s ({inst.poll_s!r}), not {value!r}"
+            f"{attribute.name} ({value!r}) must not exceed poll_s ({inst.poll_s!r}): "
+            "lower it with poll_s"
         )
 
 

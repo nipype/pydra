@@ -19,6 +19,7 @@ import textwrap
 import threading
 from pathlib import Path
 
+import attrs
 import pytest
 
 from pydra.engine.drivers import drive
@@ -779,7 +780,7 @@ def test_follower_cost_10k_jobs(tmp_path, tasks, pools, monkeypatch):
     for t in pool._tickets.values():
         t.claimed = True
     listed.clear()
-    pool._poll()
+    pool._poll(scale=False)
     assert len(listed) == 2 + 1  # every ticket was seen claimed
 
 
@@ -2975,6 +2976,33 @@ def test_a_ticket_seen_claimed_restarts_the_short_waits(
     assert listed == [0.0, 0.25, 0.75, 1.75, 3.75, 7.75, 15.75, 30.0]
 
 
+def test_a_ticket_claimed_again_restarts_the_short_waits(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """A ticket whose claim was released (a drained worker) and which another worker claims a while
+    later is seen claimed again: its 3 s call, ended at 91 s, is read at 91.75 s."""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    reported, claims = [], []
+    pool.bind(lambda job, outcome: reported.append(wake.now))
+    pool.submit(_round(sub, tasks, [1]))
+
+    def claim():
+        [t] = pool._tickets.values()
+        claims.append(raw.take(t.queue, t.digest))
+
+    events = [
+        (1.0, claim),
+        (2.0, lambda: claims.pop().release()),
+        (88.0, claim),
+        (91.0, lambda: (claims.pop().release(), _settle_open(pool))),
+    ]
+    with _raw(pool.root) as raw:
+        wake = _FakeWake(pool, monkeypatch, 120.0, events)
+        pool._follow_loop()
+    assert reported == [91.75]
+
+
 def test_a_worker_seen_ready_restarts_the_short_waits(
     tmp_path, tasks, pools, monkeypatch
 ):
@@ -3280,8 +3308,11 @@ def test_a_failed_ticket_write_waits_for_the_poll_interval(
 
 
 def test_first_poll_s_is_refused_above_poll_s():
-    with pytest.raises(ValueError, match="first_poll_s"):
+    both = r"first_poll_s \(6.0\) .* poll_s \(5.0\)"
+    with pytest.raises(ValueError, match=both):
         _settings(poll_s=5.0, first_poll_s=6.0)
+    with pytest.raises(ValueError, match=both):
+        attrs.evolve(_settings(poll_s=10.0, first_poll_s=6.0), poll_s=5.0)
     assert _settings(poll_s=5.0).first_poll_s == 0.25
     assert _settings(poll_s=0.05).first_poll_s == 0.05  # the default never exceeds it
 

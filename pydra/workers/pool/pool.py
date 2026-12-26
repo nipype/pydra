@@ -241,7 +241,7 @@ class _Ticket:
     moved: float = attrs.field(factory=time.monotonic)
     judged: float = 0.0
     recheck: bool = False
-    claimed: bool = False  # seen under a claim, or with a job settled
+    claimed: bool = False  # under a claim, or with a job settled, when last looked for
     foreign: bool = False  # of a class this coordinator does not start
 
 
@@ -1541,14 +1541,14 @@ class WarmPool:
         reports: list[tuple["Job", _Job | None, "Outcome"]] = []
         try:
             if listing:
-                self._read_queues(now, reports)
+                self._read_queues(now, scale, reports)
             if scale:
                 self._scale(now)
             self._hold_broken()
         finally:  # a job read is no longer followed: its outcome is reported, whatever failed
             self._deliver(reports)
 
-    def _read_queues(self, now: float, reports: list) -> None:
+    def _read_queues(self, now: float, scale: bool, reports: list) -> None:
         """List each queue's settled marks and new claims, and read the outcomes of the tickets whose
         count moved into ``reports``."""
         with self._lock:
@@ -1585,19 +1585,21 @@ class WarmPool:
                     t.recheck = False
                 elif t.foreign:
                     self._judge(t, now)
-            self._see_claims(queue, [t for t in tickets if t.jobs and not t.claimed])
+            self._see_claims(queue, [t for t in tickets if t.jobs], released=scale)
 
-    def _see_claims(self, queue: str, unclaimed: list[_Ticket]) -> None:
-        """Restart the waits when one of ``unclaimed`` is first seen claimed; a worker may claim a
-        ticket up to ``poll_s`` after it was written."""
-        if not unclaimed:
+    def _see_claims(self, queue: str, tickets: list[_Ticket], released: bool) -> None:
+        """Restart the waits when one of ``tickets`` is seen claimed that was not; a worker may claim
+        a ticket up to ``poll_s`` after it was written. The claims are listed while a ticket is not
+        claimed, and with ``released`` to see a claim let go."""
+        if not tickets or (not released and all(t.claimed for t in tickets)):
             return
         with self._costing():
             claimed = self.pool.claimed(queue)
-        for t in unclaimed:
-            if t.digest in claimed:
-                t.claimed = True
+        for t in tickets:
+            held = t.digest in claimed
+            if held and not t.claimed:
                 self._restart_waits()
+            t.claimed = held
 
     def _read(self, t: _Ticket, found: dict[str, dict], reports: list) -> None:
         """Settle or retarget each followed job of ``t`` that has an outcome record in it (a job that
