@@ -784,6 +784,8 @@ outcomes per job and attempt (§4.3 step 5), probe marks left to clients, and th
   stays near `1 / poll_cost_factor` as `settled/` grows; the poll due every `poll_s` is not delayed. A
   submission before then writes its tickets and scales the workers at once, and leaves the listings.
   Outcome reads do not count: each record is read once, so a longer wait would save none of that time.
+  A queue or ticket that cannot be read is read again at the next poll and does not hold up the others; a
+  job whose newest outcome is a file that is not an outcome record is `Failed`, naming the file.
   Every `poll_s`, and at each poll while a ticket followed is not claimed, `claims/` is listed too; it
   holds live claims only. A worker's claim poll keeps the same waits, restarted after the tickets it
   claimed have run; a worker idle for longer than `poll_s` may take up to `poll_s` to notice a new
@@ -981,7 +983,7 @@ unmeasured unless stated.
 |---|---|---|
 | `poll_s` | 5 s | the longest wait between polls: a claim by an idle worker waits at most this |
 | `first_poll_s` | 0.25 s, or `poll_s` when less | about the 0.10-0.26 s a call costs beside its own work, so a shorter wait gains little; it says nothing about load, which `poll_cost_factor` bounds |
-| `poll_cost_factor` | 20 | a chosen duty: about 1/20 (5 %) of a process's time spent on listings; the measurement on cluster storage is pending |
+| `poll_cost_factor` | 20 | a chosen duty: at most about 1/20 (5 %) of a process's time spent on listings. Measured on one cluster's NFS 4.2 (over RDMA; medians of 20 listings, one queue, 3 jobs settling per second from another node), a poll's listings take 2 ms with 100 marks in `settled/`, 7 ms with 1,000, 54 ms with 10,000 and 313 ms with 100,000, so the shortest wait is `first_poll_s` up to 1,000 marks, then 1.1 s and 6.3 s |
 | `max_queued_jobs` | 4 × `quantum_jobs` × `max_workers` | unmeasured; at least `quantum_jobs` × `max_workers` keeps an idle worker from waiting for room |
 | `idle_polls` | 12 | a worker with nothing to claim for a minute exits |
 | `orphan_after_s` | 600 s | the lease `timeout`: a coordinator unseen that long is gone |
