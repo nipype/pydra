@@ -708,8 +708,9 @@ def test_job_outlives_stale_after(tmp_path, tasks, pools, processes):
 
 
 def test_follower_cost_10k_jobs(tmp_path, tasks, pools, monkeypatch):
-    """Following 10 000 jobs in 200 tickets on two queues lists one directory per queue per poll (the
-    settled marks), plus the epoch fence; a ticket's outcomes (and its jobs' newest generations) are
+    """Following 10 000 jobs in 200 tickets on two queues lists two directories per queue per poll (the
+    settled marks, and the live claims while a ticket has not been seen claimed), plus the epoch
+    fence; a ticket's outcomes (and its jobs' newest generations) are
     listed only when its settled count moved."""
     import hashlib
 
@@ -757,8 +758,8 @@ def test_follower_cost_10k_jobs(tmp_path, tasks, pools, monkeypatch):
         listed.clear()
         entries.clear()
         pool._poll()
-        # settled/ of each queue, and coordinator/ for the fence; nothing is settled yet
-        assert len(listed) == 2 + 1 and sum(entries) == 1
+        # settled/ and claims/ of each queue, and coordinator/ for the fence; nothing is settled yet
+        assert len(listed) == 4 + 1 and sum(entries) == 1
     claim = pool.pool.take("cpu", digest)
     entry = [e for e in claim.ticket.jobs if e.checksum == jobs[0].checksum][0]
     claim.outcome(
@@ -769,11 +770,16 @@ def test_follower_cost_10k_jobs(tmp_path, tasks, pools, monkeypatch):
     pool._poll()
     # and, once, that ticket's outcome directory and the settled job's follow directory (not
     # its two open neighbours')
-    assert len(listed) == 2 + 1 + 2
+    assert len(listed) == 4 + 1 + 2
     assert [j for j, _ in reported] == [jobs[0]]
     listed.clear()
     pool._poll()
-    assert len(listed) == 2 + 1
+    assert len(listed) == 4 + 1
+    for t in pool._tickets.values():
+        t.claimed = True
+    listed.clear()
+    pool._poll()
+    assert len(listed) == 2 + 1  # every ticket was seen claimed
 
 
 # -- substrates, scaling and failed starts -------------------------------------------------------
@@ -2817,6 +2823,44 @@ def test_a_settled_ticket_restarts_the_short_waits(tmp_path, tasks, pools, monke
     wake = _FakeWake(pool, monkeypatch, 14.0, [(5.0, settle_one)])
     pool._follow_loop()
     assert wake.waits == [0.25, 0.5, 1.0, 2.0, 4.0, 0.25, 0.5, 1.0, 2.0, 4.0]
+
+
+def test_a_ticket_seen_claimed_restarts_the_short_waits(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """An idle worker claims a ticket 28 s after it was written and runs it for 3 s: the poll that
+    first sees the claim, at 30 s, restarts the waits, and the outcome is read at 31.75 s. The
+    claims are listed only until every ticket followed has been seen claimed."""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    reported, listed = [], []
+    pool.bind(lambda job, outcome: reported.append(wake.now))
+    pool.submit(_round(sub, tasks, [1]))
+    claims = []
+
+    def claim():
+        [t] = pool._tickets.values()
+        claims.append(raw.take(t.queue, t.digest))
+
+    def settle():
+        [taken] = claims
+        [entry] = taken.open_jobs()
+        attempt = taken.current(entry)[1]["attempt"]
+        taken.outcome(entry, attempt, "failed", fault=NOT_CONTENT)
+        taken.release()
+
+    claimed = pool.pool.claimed
+
+    def recording(queue):
+        listed.append(wake.now)
+        return claimed(queue)
+
+    pool.pool.claimed = recording
+    with _raw(pool.root) as raw:
+        wake = _FakeWake(pool, monkeypatch, 60.0, [(28.0, claim), (31.0, settle)])
+        pool._follow_loop()
+    assert reported == [31.75]
+    assert listed == [0.0, 0.25, 0.75, 1.75, 3.75, 7.75, 15.75, 30.0]
 
 
 def test_a_worker_seen_ready_restarts_the_short_waits(

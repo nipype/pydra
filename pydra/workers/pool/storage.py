@@ -1503,6 +1503,13 @@ class PoolRoot:
                 found[m.group(1)] = max(found.get(m.group(1), 0), int(m.group(2)))
         return found
 
+    def claimed(self, queue: str) -> set[str]:
+        """The tickets of ``queue`` under a claim: one listing, of the claims now held."""
+        found = {
+            name.removesuffix(".lease") for name in _names(self.queue(queue).claims)
+        }
+        return {digest for digest in found if FINGERPRINT.fullmatch(digest)}
+
     def losses(self, queue: str, digest: str) -> list[dict]:
         """The takeovers of ticket ``digest``, in order."""
         d = _child(self.queue(queue).losses, digest)

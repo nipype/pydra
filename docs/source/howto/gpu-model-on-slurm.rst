@@ -220,10 +220,13 @@ Settings that matter on a cluster
     refuses a root whose measured delay is larger. ``stale_after`` must exceed two renewals plus
     this delay; a worker that dies is taken over ``stale_after`` after its last heartbeat.
 ``PoolSettings.poll_s``
-    How often the coordinator lists the queues and the Slurm queue (one ``squeue`` per poll for the
-    whole process), and an idle worker looks for a claim. After a ticket is written, claimed or
-    settled they poll sooner, from ``PoolSettings.first_poll_s`` doubling back up to ``poll_s``, so a
-    short call is not held for a whole ``poll_s``.
+    The longest wait between two polls: the coordinator's of the queues and the Slurm queue (one
+    ``squeue`` per ``poll_s`` for the whole process), and an idle worker's for a claim. The
+    coordinator polls the queues sooner after it writes a ticket, first sees one claimed or reads an
+    outcome, from ``PoolSettings.first_poll_s`` doubling back up to ``poll_s``; so does a worker
+    after the tickets it claimed have run. A worker idle for longer than ``poll_s`` may
+    still take up to ``poll_s`` to notice a new ticket, so the first call after a pause can wait that
+    long before it starts.
 ``PoolSettings.poll_cost_factor``
     The least wait between two polls, as a multiple of the seconds the last one spent listing marks
     and reading outcomes, up to ``poll_s``: on a long run, whose listings grow, the polls space

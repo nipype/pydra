@@ -241,6 +241,7 @@ class _Ticket:
     moved: float = attrs.field(factory=time.monotonic)
     judged: float = 0.0
     recheck: bool = False
+    claimed: bool = False  # seen under a claim, or with a job settled
     foreign: bool = False  # of a class this coordinator does not start
 
 
@@ -1511,8 +1512,9 @@ class WarmPool:
     def _poll(self, now: float | None = None, scale: bool = True) -> None:
         """One pass: the fence, broken classes' jobs held, the waiting jobs written, each queue's
         settled marks listed once and the outcomes of tickets whose count moved read, followed claims
-        judged, the workers scaled. Storage and results are read without the lock. Without ``scale``
-        the workers and hold marks are not listed and failed ticket writes not tried again.
+        judged, new ones looked for, the workers scaled. Storage and results are read without the lock.
+        Without ``scale`` the workers and hold marks are not listed and failed ticket writes not
+        tried again.
         """
         self._poll_cost = 0.0
         if self._fenced is not None or self.epoch is None:
@@ -1539,6 +1541,7 @@ class WarmPool:
                 count = settled.get(t.digest, 0)
                 if count > t.seen:
                     self._progress[_queue_class(queue)] = now
+                    t.claimed = True
                 if count > t.seen or (t.recheck and count > 0):
                     try:
                         with self._costing():
@@ -1560,10 +1563,23 @@ class WarmPool:
                     self._read(t, found, reports)
                 elif t.foreign:
                     self._judge(t, now)
+            self._see_claims(queue, [t for t in tickets if t.jobs and not t.claimed])
         if scale:
             self._scale(now)
         self._hold_broken()
         self._deliver(reports)
+
+    def _see_claims(self, queue: str, unclaimed: list[_Ticket]) -> None:
+        """Restart the waits when one of ``unclaimed`` is first seen claimed; a worker may claim a
+        ticket up to ``poll_s`` after it was written."""
+        if not unclaimed:
+            return
+        with self._costing():
+            claimed = self.pool.claimed(queue)
+        for t in unclaimed:
+            if t.digest in claimed:
+                t.claimed = True
+                self._restart_waits()
 
     def _read(self, t: _Ticket, found: dict[str, dict], reports: list) -> None:
         """Settle or retarget each followed job of ``t`` that has an outcome record in it (a job that

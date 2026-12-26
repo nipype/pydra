@@ -38,10 +38,13 @@ class PoolSettings:
         The pool's lease settings; a worker whose staleness fields differ refuses to start.
     poll_s : float
         Most seconds between two polls: a worker's for a claim, the coordinator's for outcomes. The
-        coordinator lists the workers and the stop mark is looked for this often.
+        coordinator lists the workers and the stop mark is looked for this often. A worker with
+        nothing to claim for longer than this may take up to ``poll_s`` to notice a new ticket.
     first_poll_s : float
-        Seconds to the first poll after progress (a claim, a ticket written, an outcome read),
-        doubled at each poll up to ``poll_s``; default 0.25, or ``poll_s`` when that is less.
+        Seconds to the first poll after progress, doubled at each poll up to ``poll_s``; default
+        0.25, or ``poll_s`` when that is less. Progress is, for a worker, a ticket claimed and run;
+        for the coordinator, a ticket written, first seen claimed or settling a job, or a worker
+        first seen ready.
     poll_cost_factor : float
         A wait is at least this many times the seconds the last poll spent listing marks and
         reading outcomes, up to ``poll_s``: a process polls for about ``1 / poll_cost_factor`` of
