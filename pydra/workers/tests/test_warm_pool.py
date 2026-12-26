@@ -7,6 +7,7 @@ a worker in another process imports them as this one does.
 """
 
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -2785,6 +2786,74 @@ def test_reading_outcomes_does_not_lengthen_the_wait(
     pool._follow_loop()
     # the poll after the third wait reads the outcome, which restarts the waits
     assert wake.waits == [0.25, 0.5, 1.0, 0.25, 0.5, 1.0, 2.0]
+
+
+@pytest.mark.parametrize("fails", ["settled", "claimed", "worker_record", "newest"])
+def test_an_outcome_read_is_reported_whatever_fails_after_it(
+    tmp_path, tasks, pools, monkeypatch, fails
+):
+    """A storage error after an outcome was read (listing the next queue's marks or claims, reading
+    a worker's ready mark, reading the ticket's next job) loses no outcome: each job is reported
+    once."""
+    sub = _submitter(tmp_path)
+    classes = [_class("cpu"), _class("other")]
+    pool = _polling_pool(tmp_path, pools, sub, Pending(), classes=classes)
+    reported, read, failed = [], [], []
+    pool.bind(lambda job, outcome: reported.append(job))
+    jobs = _round(sub, tasks, [1, 2])
+    pool._queue_jobs(jobs, handle=None)
+    pool._write()  # one ticket on cpu; the queue polled after it has a ticket too
+    pool._follow_key("other", "0" * 64, ("c", "f"), None)
+    verdict, call = pool._verdict, getattr(pool.pool, fails)
+
+    def judged(*args):
+        read.append(args)
+        return verdict(*args)
+
+    def failing(*args):
+        if read and not failed:
+            failed.append(args)
+            raise OSError(errno.EIO, "Input/output error")
+        return call(*args)
+
+    pool._verdict = judged
+    setattr(pool.pool, fails, failing)
+    settle = (29.0, lambda: _settle_ticket(pool.root, "cpu", digest, fault=NOT_CONTENT))
+    [digest] = [d for q, d in pool._tickets if q == "cpu"]
+    wake = _FakeWake(pool, monkeypatch, 90.0, [settle])
+    pool._follow_loop()
+    assert failed
+    assert sorted(map(id, reported)) == sorted(map(id, jobs))
+
+
+def test_a_ticket_whose_move_fails_is_moved_at_a_later_poll(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """A resumed job whose ticket cannot be taken for a storage error is checked again, not lost"""
+    sub = _submitter(tmp_path)
+    first = _polling_pool(tmp_path, pools, sub, classes=[_class("cpu-a")])
+    first.bind(lambda job, outcome: None)
+    first._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    first._write()
+    first.close()
+    second = _polling_pool(tmp_path, pools, sub, Recording(), classes=[_class("cpu-b")])
+    reported, failed = [], []
+    second.bind(lambda job, outcome: reported.append(job))
+    jobs = _round(sub, tasks, [1])
+    take = second.pool.take
+
+    def failing(*args, **kwargs):
+        if not failed:
+            failed.append(args)
+            raise OSError(errno.EIO, "Input/output error")
+        return take(*args, **kwargs)
+
+    second.pool.take = failing
+    second._queue_jobs(jobs, handle=None)
+    wake = _FakeWake(second, monkeypatch, 90.0, [(40.0, lambda: _settle_open(second))])
+    second._follow_loop()
+    assert failed and wake.events == []
+    assert reported == jobs
 
 
 def test_dependent_calls_each_restart_the_short_waits(

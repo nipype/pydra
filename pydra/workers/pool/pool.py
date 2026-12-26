@@ -1071,9 +1071,16 @@ class WarmPool:
                 if verdict[0] == "refused" and not self._climb(j, verdict[1], reports):
                     continue
                 self._enqueue(j)
-        for (queue, digest), group in moves.items():
-            self._move_foreign(queue, digest, group)
         self._deliver(reports)
+        for (queue, digest), group in moves.items():
+            try:
+                self._move_foreign(queue, digest, group)
+            except Exception as err:  # the storage: checked again at the next write
+                logger.warning("moving ticket %s of %r failed: %s", digest, queue, err)
+                with self._lock:
+                    self._unchecked.update(
+                        (j, None) for j in group if j.job in self._open
+                    )
 
     def _enqueue(self, j: _Job) -> None:
         """Put ``j`` last among its queue's waiting jobs."""
@@ -1530,6 +1537,17 @@ class WarmPool:
         self._hold_broken()
         self._write(retry=scale)
         reports: list[tuple["Job", _Job | None, "Outcome"]] = []
+        try:
+            self._read_queues(now, reports)
+            if scale:
+                self._scale(now)
+            self._hold_broken()
+        finally:  # a job read is no longer followed: its outcome is reported, whatever failed
+            self._deliver(reports)
+
+    def _read_queues(self, now: float, reports: list) -> None:
+        """List each queue's settled marks and new claims, and read the outcomes of the tickets whose
+        count moved into ``reports``."""
         with self._lock:
             queues = list(self._queues)
         for queue in queues:
@@ -1557,16 +1575,14 @@ class WarmPool:
                     if count > t.seen:
                         self._restart_waits()
                     with self._lock:
-                        t.seen, t.recheck, t.moved = count, False, now
+                        # read again at the next poll, unless `_read` reaches its last job
+                        t.seen, t.recheck, t.moved = count, True, now
                         t.outcomes = found
                     self._read(t, found, reports)
+                    t.recheck = False
                 elif t.foreign:
                     self._judge(t, now)
             self._see_claims(queue, [t for t in tickets if t.jobs and not t.claimed])
-        if scale:
-            self._scale(now)
-        self._hold_broken()
-        self._deliver(reports)
 
     def _see_claims(self, queue: str, unclaimed: list[_Ticket]) -> None:
         """Restart the waits when one of ``unclaimed`` is first seen claimed; a worker may claim a
