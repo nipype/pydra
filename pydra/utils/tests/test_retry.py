@@ -90,3 +90,11 @@ def test_next_wait_leaves_the_sleep_to_the_caller():
     tries = Backoff(first=1, cap=2, attempts=3).tries(clock=clock, sleep=clock.sleep)
     assert [tries.next_wait(), tries.next_wait(), tries.next_wait()] == [1, 2, None]
     assert clock.waits == []
+
+
+def test_an_uncounted_wait_stays_at_the_cap():
+    """Tries with no count and no deadline go on for as long as a poller lives"""
+    tries = Backoff(first=0.25, cap=30.0).tries()
+    waits = [tries.next_wait() for _ in range(5000)]
+    assert waits[:8] == [0.25, 0.5, 1, 2, 4, 8, 16, 30]
+    assert set(waits[7:]) == {30.0}
