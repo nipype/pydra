@@ -2948,55 +2948,189 @@ def _named(events, event):
     return [r.getMessage() for r in events.named(event)]
 
 
-@pytest.mark.parametrize("fails", ["outcomes", "newest", "settled"])
-def test_a_ticket_or_queue_that_stays_unreadable_stops_no_other(
-    tmp_path, tasks, pools, monkeypatch, fails
+class Leaving(Pending):
+    """Workers that are ready once live; `leave` ends those of one class."""
+
+    def __init__(self, now):
+        super().__init__()
+        self.now, self.started = now, []
+
+    def start(self, cls, n):
+        self.started.append((cls.name, self.now()))
+        handles = super().start(cls, n)
+        for h in handles:
+            self.pool.pool.write_worker_record(
+                h.token, "ready.json", {"class": cls.name}
+            )
+        return handles
+
+    def leave(self, name):
+        self.handles[:] = [h for h in self.handles if h.worker_class != name]
+
+
+READERS = [
+    "settled",
+    "claimed",
+    "holds",
+    "outcomes",
+    "outcome file",
+    "outcome file absent",
+    "newest",
+    "newest unknown",
+    "moved queue",
+    "refused ticket",
+    "ready worker",
+    "left worker",
+]
+
+
+@pytest.mark.parametrize("until", [None, 400.0], ids=["once", "lasting"])
+@pytest.mark.parametrize("reader", READERS)
+def test_a_read_that_fails_holds_up_nothing_else(
+    tmp_path, tasks, pools, monkeypatch, reader, until
 ):
-    """While one ticket's outcomes, one job's generations or one queue's marks cannot be read, the
-    other jobs are reported on time and the workers scaled every ``poll_s``. The error is logged
-    once, and again when it changes; once it is gone the ticket's job is reported."""
+    """One item that a poll's reader cannot read, once or for 400 s, leaves the others on time: the
+    jobs reported, a later job written, its worker started. The item's own job is reported once it
+    can be read, and an error that lasts is logged again, at most every ``stale_after``.
+    """
+    from pydra.workers.pool import storage
+
     sub = _submitter(tmp_path)
-    scaled, reported = [], {}
-
-    class Listed(Recording):
-        def live(self):
-            scaled.append(wake.now)
-            return []
-
-    classes = [_class("cpu", quantum_jobs=1), _class("other", quantum_jobs=1)]
-    pool = _polling_pool(tmp_path, pools, sub, Listed(), classes=classes)
+    workers = Leaving(lambda: wake.now)
+    classes = [_class("cpu", quantum_jobs=5), _class("other", quantum_jobs=1)]
+    pool = _polling_pool(tmp_path, pools, sub, workers, classes=classes)
+    workers.pool = pool
+    reported, failures, logged = {}, [], []
     pool.bind(lambda job, outcome: reported.setdefault(job, []).append(wake.now))
-    jobs = _round(sub, tasks, [1, 2, 3])
-    if fails == "settled":
-        pool._follow_key("other", "0" * 64, ("c", "f"), None)  # listed before cpu
+    *jobs, elsewhere, later = _round(sub, tasks, list(range(7)))
+    pool._queue_jobs([elsewhere], handle=None)
+    [j] = pool._unchecked
+    j.queue = "other"
     pool._queue_jobs(jobs, handle=None)
     pool._write()
-    bad = jobs[0]
-    [(queue, digest)] = [k for k, t in pool._tickets.items() if (bad in _jobs(t))]
-    names = {"outcomes": digest, "newest": bad.checksum, "settled": "other"}
-    call = getattr(pool.pool, fails)
+    [apart] = [t for t in pool._tickets.values() if t.queue == "other"]
+    [ticket] = [t for t in pool._tickets.values() if t.queue == "cpu"]
+    held = "0" * 64
+    pool.pool.hold("other", pool.epoch, held)
+    pool._held[("other", held)] = "held"
+    one = jobs[1]
+    key = next(k for k, j in ticket.jobs.items() if j.job is one)
+    name = storage._outcome_name(key, pool.pool.newest(*key)[1]["attempt"])
 
-    def failing(*args, **kwargs):
-        if names[fails] in args and wake.now < 100.0:
-            raise OSError(errno.EIO if wake.now < 50.0 else errno.EACCES, "no")
-        return call(*args, **kwargs)
+    # claims are looked for before the jobs settle, at 1.0
+    since = -1.0 if reader == "claimed" else 1.0
 
-    setattr(pool.pool, fails, failing)
+    def failing(owner, attr, matches, absent=False):
+        call = getattr(owner, attr)
+
+        def read(*args, **kwargs):
+            due = wake.now < until if until else not failures
+            if wake.now > since and due and matches(*args):
+                failures.append(wake.now)
+                if absent:
+                    return None
+                raise OSError(errno.EIO, "no")
+            return call(*args, **kwargs)
+
+        monkeypatch.setattr(owner, attr, read)
+
+    def of_other(token, record):
+        return token in {
+            h.token for h in pool._started.values() if h.worker_class == "other"
+        }
+
+    late = one
+    if reader in ("settled", "claimed", "holds"):
+        failing(pool.pool, reader, lambda queue, *a: queue == "other")
+        if reader == "settled" or (reader == "claimed" and until):
+            late = elsewhere
+        else:
+            late = None
+    elif reader == "outcomes":
+        failing(pool.pool, reader, lambda queue, digest: digest == apart.digest)
+        late = elsewhere
+    elif reader.startswith("outcome file"):
+        failing(storage, "_read", lambda d, n: n == name, "absent" in reader)
+    elif reader.startswith("newest"):
+        failing(pool.pool, "newest", lambda *k: k == key, "unknown" in reader)
+    elif reader == "moved queue":
+        label = "f" * 64
+        failing(pool.pool, "_by_label", lambda q: q == label, absent=True)
+    elif reader == "refused ticket":
+        failing(pool.pool, "ticket", lambda queue, digest: digest == ticket.digest)
+    else:
+        failing(pool.pool, "worker_record", of_other)
+        late = None
 
     def settle():
-        for queue, digest in [k for k in pool._tickets if k[0] != "other"]:
-            _settle_ticket(pool.root, queue, digest, fault=NOT_CONTENT)
+        with _raw(pool.root) as raw:
+            # claims are listed for a ticket with an open job: its job settles once they can be
+            for t in [ticket] if reader == "claimed" and until else [ticket, apart]:
+                claim = raw.take(t.queue, t.digest)
+                for entry in claim.open_jobs():
+                    if reader == "refused ticket" and entry.key == key:
+                        claim.withdraw(entry, "refused")
+                        continue
+                    attempt = claim.current(entry)[1]["attempt"]
+                    claim.outcome(entry, attempt, "failed", fault=NOT_CONTENT)
+                claim.release()
+        if reader == "moved queue":
+            moved_newest()
 
-    wake = _FakeWake(pool, monkeypatch, 130.0, [(1.0, settle)])
-    with _Events() as events:
+    def moved_newest():
+        """``one``'s newest generation names an unreadable queue until its label can be read"""
+        newest = pool.pool.newest
+
+        def read(*k, **kwargs):
+            found = newest(*k, **kwargs)
+            if k == key and (wake.now < until if until else not failures):
+                return found[0], {**found[1], "queue": label, "ticket": held}
+            return found
+
+        monkeypatch.setattr(pool.pool, "newest", read)
+
+    class Logged(_Events):
+        def emit(self, record):
+            if getattr(record, "event", None) == "poll_failed":
+                logged.append(wake.now)
+
+    events = [
+        (1.0, settle),
+        (2.0, lambda: workers.leave("other" if reader == "left worker" else "cpu")),
+        (3.0, lambda: pool.pool.release_holds("other")),
+        (32.0, lambda: workers.leave("cpu")),
+        (70.0, lambda: pool.submit([later])),
+        (71.0, lambda: _settle_open_of(pool, later)),
+        # a refused job moves up to ``other`` once its ticket is read
+        ((until or 0.0) + 2.75, lambda: _settle_open_of(pool, late, "other")),
+        ((until or 0.0) + 31.0, lambda: _settle_open_of(pool, late, "other")),
+    ]
+    wake = _FakeWake(pool, monkeypatch, 450.0, events)
+    with Logged():
         pool._follow_loop()
-    late = [] if fails == "settled" else [bad]
-    assert {j: at for j, at in reported.items() if j not in late} == {
-        j: [1.75] for j in jobs if j not in late
+    assert failures
+    on_time = [job for job in (*jobs, elsewhere) if job is not late]
+    assert {job: reported.get(job) for job in on_time} == {
+        job: [1.75] for job in on_time
     }
-    assert all(reported[j] == [120.0] for j in late)
-    assert scaled == [0.0, 30.0, 60.0, 90.0, 120.0]
-    assert len(_named(events, "poll_failed")) == 2
+    assert reported[later] == [71.75]
+    assert [at for name, at in workers.started if name == "cpu" and 32.0 < at <= 70.0]
+    if late is not None:
+        [at] = reported[late]
+        assert at <= (until + 35.0 if until else 4.0)
+    assert pool._tickets == {} and pool._held == {}
+    if until:
+        gaps = [b - a for a, b in zip(logged, logged[1:])]
+        assert len(logged) > 5 and min(gaps) >= LEASE.stale_after
+    else:
+        assert len(logged) <= 1
+
+
+def _settle_open_of(pool, job, queue="cpu"):
+    """Settle the ticket of ``queue`` that ``job`` is in, if any, as a worker would"""
+    for t in list(pool._tickets.values()):
+        if t.queue == queue and job in _jobs(t):
+            _settle_ticket(pool.root, t.queue, t.digest, fault=NOT_CONTENT)
 
 
 @pytest.mark.parametrize(
@@ -3006,13 +3140,14 @@ def test_a_ticket_or_queue_that_stays_unreadable_stops_no_other(
         b"{",
         b"[]",
         b"{}",
-        b'{"outcome": "unheard-of"}',
+        b'{"outcome": "unheard-of", "format": "pool-outcome@2"}',
         b'{"outcome": "failed", "fault": "text"}',
     ],
 )
 def test_a_malformed_outcome_record_fails_its_job(tmp_path, tasks, pools, content):
-    """An outcome record that is there but is not one will never be readable: its job is reported
-    ``Failed`` naming it, once, and the ticket's other job as usual."""
+    """A file that is still not an outcome record at a second poll fails its job, once, naming the
+    file; the ticket's other job is reported at the first. The job submitted again gets a new
+    ticket."""
     from pydra.workers.pool.storage import _outcome_name
 
     sub = _submitter(tmp_path)
@@ -3030,10 +3165,23 @@ def test_a_malformed_outcome_record_fails_its_job(tmp_path, tasks, pools, conten
     record.chmod(0o600)
     record.write_bytes(content)
     pool._poll()
+    assert [job for job, _ in reported] == jobs[1:]
     pool._poll()
-    assert sorted(id(j) for j, _ in reported) == sorted(map(id, jobs))
-    outcome = dict(reported)[jobs[0]]
-    assert isinstance(outcome, Failed) and name in str(outcome.error)
+    pool._poll()
+    assert [job for job, _ in reported] == [jobs[1], jobs[0]]
+    _, outcome = reported[1]
+    assert isinstance(outcome, Failed) and f"{record} " in str(outcome.error)
+    assert "resubmit the job" in str(outcome.error)
+    unknown = "'unheard-of' in format 'pool-outcome@2'" in str(outcome.error)
+    assert unknown == (b"unheard-of" in content)
+
+    pool._queue_jobs([jobs[0]], handle=None)
+    pool._poll()
+    [again] = pool._tickets.values()
+    assert again.digest != t.digest
+    _settle_open(pool)
+    pool._poll()
+    assert reported[2][1].error.fault["type"] == "Probe"
 
 
 def test_a_fault_that_is_not_a_fault_record_fails_its_job(
@@ -3079,6 +3227,8 @@ def test_an_outcome_record_that_parses_when_read_again_is_the_outcome(
 
     monkeypatch.setattr(storage, "_read", torn_once)
     pool._poll()
+    assert reported == []
+    pool._poll()
     [outcome] = reported
     assert outcome.error.fault["type"] == "Probe"
 
@@ -3119,6 +3269,52 @@ def test_a_malformed_record_of_an_attempt_run_again_is_passed_over(
     pool._poll()
     [outcome] = reported
     assert outcome.error.fault["type"] == "Probe"
+
+
+def test_an_unreadable_ticket_does_not_hide_a_broken_class(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """A settled ticket whose outcomes cannot be read is no progress: with the workers' listing
+    failing too, the class breaks and its jobs are held."""
+    sub = _submitter(tmp_path)
+    substrate = Recording()
+    pool = _polling_pool(tmp_path, pools, sub, substrate)
+    reported = []
+    pool.bind(lambda job, outcome: reported.append((wake.now, outcome)))
+    pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    pool._write()
+    _settle_open(pool)
+
+    def failing(*args, **kwargs):
+        raise OSError(errno.EIO, "no")
+
+    substrate.live = pool.pool.outcomes = failing
+    wake = _FakeWake(pool, monkeypatch, 400.0)
+    pool._follow_loop()
+    [(at, outcome)] = reported
+    assert at == 180.0 and outcome.held and "is broken" in outcome.reason
+
+
+def test_a_ticket_with_an_outcome_missing_is_logged_once_it_lasts(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """An outcome file removed by hand never comes back: the wait is logged, but not at once."""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    pool.bind(lambda job, outcome: None)
+    pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    pool._write()
+    _settle_open(pool)
+    [record] = pool.root.glob("queues/*/outcome/*/*.json")
+    record.unlink()
+    wake = _FakeWake(pool, monkeypatch, 3.0)
+    with _Events() as events:
+        pool._follow_loop()
+        assert _named(events, "poll_failed") == []
+        pool._stop.clear()
+        wake.until = 60.0
+        pool._follow_loop()
+    assert _named(events, "poll_failed")
 
 
 def test_a_ticket_whose_move_fails_is_moved_at_a_later_poll(

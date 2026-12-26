@@ -166,12 +166,21 @@ class ListingBehind(LookupError):
     found : dict
         The records listed.
     expected : int
+    malformed : frozenset of str
+        The files listed that are not outcome records.
     """
 
-    def __init__(self, message: str, found: dict, expected: int):
+    def __init__(
+        self,
+        message: str,
+        found: dict,
+        expected: int,
+        malformed: ty.Iterable[str] = (),
+    ):
         super().__init__(message)
         self.found = found
         self.expected = expected
+        self.malformed = frozenset(malformed)
 
 
 class CorruptTicket(ValueError):
@@ -537,25 +546,27 @@ def _read_record(d: StorageDir, name: str) -> dict | None:
     return record
 
 
-def _listed_outcome(d: StorageDir, name: str) -> dict | None:
-    """The outcome record ``name``, None when absent; for a file that is not one, even when read
-    again, a ``failed`` record whose fault says so."""
-    for _ in range(2):
-        data = _read(d, name)
-        if data is None:
-            return None
-        record = _record(data) or {}
-        if record.get("outcome") in OUTCOMES and isinstance(
-            record.get("fault") or {}, dict
-        ):
-            return record
+def _outcome_or_fault(data: bytes, path: Path) -> tuple[dict, bool]:
+    """The outcome record ``data``, read from ``path``, and True; for one that is not an outcome of
+    this version, a ``failed`` record whose fault says so, and False."""
+    record = _record(data) or {}
+    kind = record.get("outcome")
+    if kind in OUTCOMES and isinstance(record.get("fault") or {}, dict):
+        return record, True
+    if isinstance(kind, str) and kind not in OUTCOMES:
+        name, what = "UnknownOutcome", (
+            f"has the outcome {kind!r} in format {record.get('format')!r}, which this version "
+            f"({OUTCOME_FORMAT}) does not know"
+        )
+    else:
+        name, what = "MalformedOutcome", "is not an outcome record"
     fault = {
         "kind": "infrastructure",
-        "type": "MalformedOutcome",
-        "message": f"{name} is not an outcome record",
+        "type": name,
+        "message": f"{path} {what}; resubmit the job",
         "phase": "pool",
     }
-    return {"outcome": "failed", "fault": fault}
+    return {"outcome": "failed", "fault": fault}, False
 
 
 def _count_outcomes(d: StorageDir | None) -> int:
@@ -629,6 +640,10 @@ class _Queue:
         )  # claim leases the storage refuses, since when
         self.missing: dict[str, float] = {}  # tickets found missing or corrupt, when
         self.faults: list[tuple[str, str]] = []
+
+    def outcome_path(self, digest: str, name: str) -> Path:
+        """The path of ticket ``digest``'s outcome record ``name``."""
+        return self.path / "outcome" / digest / name
 
     def close(self) -> None:
         for sub in self._SUBDIRS:
@@ -1143,7 +1158,8 @@ class PoolRoot:
 
     def _holder(self, newest: tuple[int, dict] | None, job: JobKey) -> str | None:
         """The ticket holding a job whose newest generation is ``newest``: None when it has none,
-        when that ticket was collected, or when the job has a final outcome there."""
+        when that ticket was collected, or when the job has a final outcome, or a file that is not
+        an outcome record, there."""
         if newest is None:
             return None
         _, record = newest
@@ -1153,10 +1169,16 @@ class PoolRoot:
             return None
         if _read(q.tickets, f"{digest}.json") is None:
             return None
-        found = self._read_outcome(q, digest, job, record["attempt"])
-        if found is not None and found.get("outcome") in FINAL:
-            return None
-        return digest
+        d = _child(q.outcome, digest)
+        if d is None:
+            return digest
+        name = _outcome_name(job, record["attempt"])
+        with d:
+            data = _read(d, name)
+        if data is None:
+            return digest
+        found, _ = _outcome_or_fault(data, q.outcome_path(digest, name))
+        return None if found["outcome"] in FINAL else digest
 
     def follow(self, checksum: str, fingerprint: str) -> str | None:
         """The digest of the live ticket that holds a job, None when nothing does: the job has no
@@ -1444,9 +1466,9 @@ class PoolRoot:
         expect: int | None = None,
         within: float | None = None,
         known: ty.Mapping[str, dict] = MappingProxyType({}),
+        malformed: ty.Collection[str] = (),
     ) -> dict[str, dict]:
-        """Every outcome record of ticket ``digest``, by file name; for a file that is not one, a
-        ``failed`` record whose fault is ``MalformedOutcome``.
+        """Every readable outcome record of ticket ``digest``, by file name.
 
         Parameters
         ----------
@@ -1457,42 +1479,71 @@ class PoolRoot:
             Seconds to keep listing; default ``attribute_delay + renew_interval``, at least 1 s.
         known : mapping, optional
             Records an earlier call returned, which are not read again: a record never changes.
+        malformed : collection of str, optional
+            `ListingBehind.malformed` of an earlier call. A file of it that is still not an outcome
+            record is returned as a ``failed`` one whose fault is ``MalformedOutcome``, or
+            ``UnknownOutcome`` when a newer version may have written it.
 
         Raises
         ------
         ListingBehind
-            Fewer than ``expect`` records could be read within ``within``.
+            Fewer than ``expect`` records could be read within ``within``; raised from the first
+            error reading one, if any.
         """
         if within is None:
             within = max(
                 1.0, self.settings.attribute_delay + self.settings.renew_interval
             )
         for _ in OUTCOME_LISTING.tries(within):
-            found = self._outcomes(queue, digest, known)
+            found, bad, error = self._outcomes(queue, digest, known, malformed)
+            if expect is None and error is not None:
+                raise error
             if expect is None or len(found) >= expect:
                 return found
         raise ListingBehind(
-            f"ticket {digest} of {queue!r} lists {len(found)} outcomes after {within:g} s, "
-            f"its settled mark {expect}",
+            f"{len(found)} outcomes of ticket {digest} of {queue!r} could be read after "
+            f"{within:g} s, its settled mark counts {expect}"
+            + (f"; the first error: {error}" if error is not None else ""),
             found,
             expect,
-        )
+            bad,
+        ) from error
 
     def _outcomes(
-        self, queue: str, digest: str, known: ty.Mapping[str, dict]
-    ) -> dict[str, dict]:
+        self,
+        queue: str,
+        digest: str,
+        known: ty.Mapping[str, dict],
+        malformed: ty.Collection[str],
+    ) -> tuple[dict[str, dict], set[str], OSError | None]:
+        """The ticket's records, the files that are not one, and the first error reading one."""
         q = self.queue(queue)
+        found: dict[str, dict] = {}
+        bad: set[str] = set()
+        error = None
         d = _child(q.outcome, digest)
         if d is None:
-            return {}
+            return found, bad, error
         with d:
-            found = {}
             for name in _names(d):
-                if name.endswith(".json"):
-                    record = known.get(name) or _listed_outcome(d, name)
-                    if record is not None:
-                        found[name] = record
-            return found
+                if not name.endswith(".json"):
+                    continue
+                if name in known:
+                    found[name] = known[name]
+                    continue
+                try:
+                    data = _read(d, name)
+                except OSError as err:
+                    error = error or err
+                    continue
+                if data is None:
+                    continue
+                record, valid = _outcome_or_fault(data, q.outcome_path(digest, name))
+                if valid or name in malformed:
+                    found[name] = record
+                else:
+                    bad.add(name)
+        return found, bad, error
 
     def settle(self, queue: str, digest: str) -> int:
         """Write ``settled/<digest>-<count>`` for the ticket's outcome count; return the count marked.

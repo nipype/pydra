@@ -175,9 +175,12 @@ The coordinator
    when its count moved, reporting each job's newest outcome: a ``done`` job's result is read back
    from the store, or, for a pool made with ``by_reference=True``, the job's commit record
    (``_committed.json``) is read and the ``Committed`` naming its entry reported, without reading
-   the entry. A job whose newest outcome is a file that is not an outcome record is ``Failed`` with
-   a ``MalformedOutcome`` fault naming the file. A queue or ticket that cannot be read is logged
-   (``poll_failed``, once per error) and read again at the next poll; the others are not held up.
+   the entry. A job whose newest outcome is a file that is still not an outcome record at a second
+   poll is ``Failed`` with a ``MalformedOutcome`` fault naming the file (``UnknownOutcome`` when its
+   kind is one this version does not know); submitted again, it gets a new ticket. What a poll cannot
+   read (a queue's marks, claims or holds, a ticket, an outcome, a job's generations, a worker's
+   ready mark) is read again at the next poll and holds up nothing else. The error is logged
+   (``poll_failed``), and again each ``stale_after`` while it lasts.
 6. **Close.** ``close`` writes the epoch's ``ended`` mark and, when the coordinator still holds the
    newest epoch, stops the workers its substrate lists.
 

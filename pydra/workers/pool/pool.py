@@ -240,6 +240,7 @@ class _Ticket:
     jobs: dict[JobKey, _Job] = attrs.field(factory=dict)
     seen: int = 0
     outcomes: dict[str, dict] = attrs.field(factory=dict)  # its records read so far
+    malformed: ty.Collection[str] = ()  # files that were not records at the last poll
     moved: float = attrs.field(factory=time.monotonic)
     judged: float = 0.0
     recheck: bool = False
@@ -602,7 +603,8 @@ class WarmPool:
         self._idle_since: dict[str, float] = {}
         # the follower's waits since its last progress
         self._waits = settings.polling()
-        self._poll_errors: dict[str, str] = {}  # what the last poll could not read
+        # what the last poll could not read: the error, and when it was logged
+        self._poll_errors: dict[str, tuple[str, float]] = {}
         self._poll_cost = 0.0  # seconds the last poll spent on its listings
         self._fenced: str | None = None
         self._closed = False
@@ -1521,13 +1523,20 @@ class WarmPool:
     @contextlib.contextmanager
     def _retrying(self, what: str) -> ty.Iterator[None]:
         """Log an error of the block, which reads ``what``, and go on: a later poll reads it again.
-        The same error of ``what`` in a row is logged once."""
+        The same error of ``what`` in a row is logged again each ``stale_after``; a listing that is
+        only behind is logged once it has been so for that long."""
         try:
             yield
         except Exception as err:
             cause = f"{type(err).__name__}: {err}"
-            if self._poll_errors.get(what) != cause:
-                self._poll_errors[what] = cause
+            now = time.monotonic()
+            last, logged = self._poll_errors.get(what, (None, now))
+            if last != cause:
+                behind = isinstance(err, ListingBehind) and err.__cause__ is None
+                logged = now if behind else -math.inf
+                self._poll_errors[what] = (cause, logged)
+            if now - logged >= self.settings.lease.stale_after:
+                self._poll_errors[what] = (cause, now)
                 logger.exception(
                     "the pool's follower failed to read %s; retrying",
                     what,
@@ -1588,30 +1597,37 @@ class WarmPool:
         self._see_claims(queue, [t for t in tickets if t.jobs], released=scale)
 
     def _read_ticket(self, t: _Ticket, count: int, now: float, reports: list) -> None:
-        """Read the outcomes of ``t`` when its settled ``count`` moved or its last read did not end;
+        """Read the outcomes of ``t`` when its settled ``count`` moved or its last read left some;
         else judge its claim if it is followed in a class this coordinator does not start.
         """
         if count > t.seen:
-            self._progress[_queue_class(t.queue)] = now
             t.claimed = True
-        if count > t.seen or (t.recheck and count > 0):
-            try:
-                found = self.pool.outcomes(
-                    t.queue, t.digest, expect=count, within=0.0, known=t.outcomes
-                )
-            except ListingBehind as behind:  # read at the next poll
-                t.outcomes = behind.found
-                return
-            if count > t.seen:
-                self._restart_waits()
-            with self._lock:
-                # read again at the next poll, unless `_read` reaches its last job
-                t.seen, t.recheck, t.moved = count, True, now
-                t.outcomes = found
-            self._read(t, found, reports)
-            t.recheck = False
-        elif t.foreign:
-            self._judge(t, now)
+        elif not (t.recheck and count > 0):
+            if t.foreign:
+                self._judge(t, now)
+            return
+        behind = None
+        try:
+            found = self.pool.outcomes(
+                t.queue,
+                t.digest,
+                expect=count,
+                within=0.0,
+                known=t.outcomes,
+                malformed=t.malformed,
+            )
+        except (
+            ListingBehind
+        ) as err:  # those listed are read now, the others at the next poll
+            behind, found, t.malformed = err, err.found, err.malformed
+        if len(found) > len(t.outcomes):
+            self._progress[_queue_class(t.queue)] = t.moved = now
+            self._restart_waits()
+        t.outcomes = found
+        t.recheck = not self._read(t, found, reports)
+        if behind is not None:
+            raise behind
+        t.seen = count
 
     def _see_claims(self, queue: str, tickets: list[_Ticket], released: bool) -> None:
         """Restart the waits when one of ``tickets`` is seen claimed that was not; a worker may claim
@@ -1627,51 +1643,63 @@ class WarmPool:
                 self._restart_waits()
             t.claimed = held
 
-    def _read(self, t: _Ticket, found: dict[str, dict], reports: list) -> None:
+    def _read(self, t: _Ticket, found: dict[str, dict], reports: list) -> bool:
         """Settle or retarget each followed job of ``t`` that has an outcome record in it (a job that
         moved has its withdrawal here); the others have nothing new, so their generations are not
         read. Generations and results are read without the lock; what they say is applied under it,
-        to jobs still followed in ``t``."""
+        to jobs still followed in ``t``. Return whether each could be read."""
         recorded = {_outcome_job(name) for name in found}
         with self._lock:
             jobs = [j for j in t.jobs.values() if job_name(*j.key) in recorded]
+        every = True
         for j in jobs:
-            newest = self.pool.newest(*j.key)
-            if newest is None:
-                continue
-            _, record = newest
-            if record.get("ticket") != t.digest:
-                q = self.pool._by_label(record.get("queue", ""))
-                if q is not None:
-                    with self._lock:
-                        if j.ticket is t:
-                            self._hold(j, q.name, record["ticket"])
-                continue
-            outcome = found.get(_outcome_name(j.key, record["attempt"]))
-            if outcome is None:
-                continue
-            verdict = self._verdict(t, outcome, record["attempt"], j)
-            if verdict is None:
-                continue
+            read = False
+            with self._retrying(f"job {j.key[0]} of ticket {t.digest}"):
+                self._read_job(t, j, found, reports)
+                read = True
+            every = every and read
+        return every
+
+    def _read_job(
+        self, t: _Ticket, j: _Job, found: dict[str, dict], reports: list
+    ) -> None:
+        newest = self.pool.newest(*j.key)
+        if newest is None:
+            raise LookupError("no generation of the job can be read")
+        _, record = newest
+        if record.get("ticket") != t.digest:
+            q = self.pool._by_label(record.get("queue", ""))
+            if q is None:
+                raise LookupError("the queue the job moved to cannot be read")
             with self._lock:
-                if j.ticket is not t:
-                    continue  # cancelled or moved meanwhile
-                if verdict[0] == "climb":
-                    self._release(j)
-                    if self._climb(j, verdict[1], reports):
-                        self._enqueue(j)
-                    continue
-                if verdict[0] == "held":
-                    # the job's residency (or, named by ``hold``, its warm environment) is held on
-                    # its queue for this epoch: its other jobs too
-                    label = outcome.get("hold") or _label(j.residency)
-                    self._held.setdefault((t.queue, label), verdict[1].reason)
-                self._forget(j)
-                reports.append((j.job, j, verdict[1]))
-                if outcome.get("outcome") == "done" and _sampled(
-                    j.key[0], self.settings.recheck_fraction
-                ):
-                    self._queue_recheck((j, verdict[1], outcome))
+                if j.ticket is t:
+                    self._hold(j, q.name, record["ticket"])
+            return
+        outcome = found.get(_outcome_name(j.key, record["attempt"]))
+        if outcome is None:
+            return
+        verdict = self._verdict(t, outcome, record["attempt"], j)
+        if verdict is None:
+            return
+        with self._lock:
+            if j.ticket is not t:
+                return  # cancelled or moved meanwhile
+            if verdict[0] == "climb":
+                self._release(j)
+                if self._climb(j, verdict[1], reports):
+                    self._enqueue(j)
+                return
+            if verdict[0] == "held":
+                # the job's residency (or, named by ``hold``, its warm environment) is held on
+                # its queue for this epoch: its other jobs too
+                label = outcome.get("hold") or _label(j.residency)
+                self._held.setdefault((t.queue, label), verdict[1].reason)
+            self._forget(j)
+            reports.append((j.job, j, verdict[1]))
+            if outcome.get("outcome") == "done" and _sampled(
+                j.key[0], self.settings.recheck_fraction
+            ):
+                self._queue_recheck((j, verdict[1], outcome))
 
     # -- the sampled cold re-check -------------------------------------------------------------
 
@@ -1881,13 +1909,12 @@ class WarmPool:
         if kind == "withdrawn":
             reason = outcome.get("reason")
             if reason == "refused":
-                try:
-                    ticket = self.pool.ticket(t.queue, t.digest)
-                except Exception:
-                    ticket = None
-                return None if ticket is None else ("climb", ticket)
-            if reason != "cancel":
-                return None
+                ticket = self.pool.ticket(t.queue, t.digest)
+                if ticket is None:
+                    raise LookupError("the ticket that refused the job is absent")
+                return ("climb", ticket)
+            if reason != "cancel":  # the job's generation in its new ticket came first
+                raise LookupError("the generation that moved the job cannot be read")
             return ("report", NotRun("cancelled", held=False))
         if kind == "held":
             why = outcome.get("reason") or (outcome.get("fault") or {}).get("message")
@@ -2053,25 +2080,26 @@ class WarmPool:
         live_ids = {id(h) for h in live}
         failed_now: set[str] = set()  # classes with a failed start in this pass
         for token, h in list(self._started.items()):
-            if id(h) in live_ids:
-                if self._first_ready(token):
-                    self._failures[h.worker_class] = 0
-                    self._failing_since.pop(h.worker_class, None)
-                continue
-            del self._started[token]
-            if token in self._stopped:  # stopped by this pool: not a failed start
-                self._stopped.discard(token)
-                continue
-            if token in self._ready or self.pool.worker_record(token, "ready.json"):
+            with self._retrying(f"the ready mark of worker {token}"):
+                if id(h) in live_ids:
+                    if self._first_ready(token):
+                        self._failures[h.worker_class] = 0
+                        self._failing_since.pop(h.worker_class, None)
+                    continue
+                ready = token in self._stopped or token in self._ready
+                ready = ready or self.pool.worker_record(token, "ready.json")
+                del self._started[token]
+                self._stopped.discard(token)  # stopped by this pool: not a failed start
                 self._ready.discard(token)
-                continue
-            self._start_failed(
-                h.worker_class,
-                h.cause or "no ready mark",
-                now,
-                f"worker {token} left without a ready mark",
-            )
-            failed_now.add(h.worker_class)
+                if ready:
+                    continue
+                self._start_failed(
+                    h.worker_class,
+                    h.cause or "no ready mark",
+                    now,
+                    f"worker {token} left without a ready mark",
+                )
+                failed_now.add(h.worker_class)
         wanted = self._demand()
         # ``idle_polls`` polls, the first at once, as a worker counts them
         idle_bound = (self.settings.idle_polls - 1) * self.settings.poll_s
@@ -2165,10 +2193,11 @@ class WarmPool:
             self._listed_at = now
         ready = set()
         for token, h in self._started.items():
-            if token not in self._ready and not self._first_ready(token):
-                continue
-            if self._lease_moved(token, now) < stale:
-                ready.add(h.worker_class)
+            with self._retrying(f"the ready mark of worker {token}"):
+                if token not in self._ready and not self._first_ready(token):
+                    continue
+                if self._lease_moved(token, now) < stale:
+                    ready.add(h.worker_class)
         for token in set(self._lease_seen) - set(self._started):
             del self._lease_seen[token]
         started = {h.worker_class for h in self._started.values()}
@@ -2297,12 +2326,13 @@ class WarmPool:
             return
         with self._lock:
             queues = {queue for queue, _ in self._held}
-        marked = {
-            (q, label) for q in queues for label in self.pool.holds(q, self.epoch)
-        }
-        with self._lock:
-            for key in [k for k in self._held if k not in marked]:
-                del self._held[key]
+        for queue in queues:
+            with self._retrying(f"the holds of queue {queue!r}"):
+                marked = self.pool.holds(queue, self.epoch)
+                with self._lock:
+                    for key in [k for k in self._held if k[0] == queue]:
+                        if key[1] not in marked:
+                            del self._held[key]
 
     def _held_reason(
         self, queue: str, job: "Job", residency: ty.Sequence[dict]
