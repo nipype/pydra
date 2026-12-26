@@ -672,6 +672,41 @@ def test_absence_identity_includes_the_reader_task(submitter):
     assert identities() == first
 
 
+@workflow.define(outputs=["first", "last", "firsts", "lasts"])
+def TwoReads(x: int, xs: list[int]):
+    """``Add`` reading an ``Absent`` before and after another node's output, once and per element"""
+    one = workflow.add(Maybe(x=x), name="A")
+    many = workflow.add(Maybe().split(x=xs), name="M")
+    b = workflow.add(Inc(a=10), name="B")
+    first = workflow.add(Add(a=one.out, b=b.out), name="First")
+    last = workflow.add(Add(a=b.out, b=one.out), name="Last")
+    firsts = workflow.add(Add(a=many.out, b=b.out), name="Firsts")
+    lasts = workflow.add(Add(a=b.out, b=many.out), name="Lasts")
+    return first.out, last.out, firsts.out, lasts.out
+
+
+def test_an_element_is_skipped_whichever_input_is_absent(submitter):
+    outputs = submitter(TwoReads(x=-1, xs=[1, -1, 3])).outputs
+    absent = Absent("negative", "Maybe")
+    assert outputs.first == outputs.last == absent
+    assert outputs.firsts == outputs.lasts == [12, absent, 14]
+
+
+def test_a_skipped_element_holds_no_value_it_read(submitter):
+    """The inputs of a skipped element, read or not when its ``Absent`` was found, are ``Absent``"""
+    runner = GraphRunner(
+        TwoReads(x=-1, xs=[-1]),
+        submitter.store,
+        submitter=submitter,
+        on_error="raise_at_end",
+    )
+    drive(runner)
+    absent = Absent("negative", "Maybe")
+    for name, index in (("First", None), ("Last", None), ("Firsts", 0), ("Lasts", 0)):
+        task = handed_job(runner, name, index).task
+        assert (task.a, task.b) == (absent, absent)
+
+
 def test_plan_counts_propagated_elements_without_store_reads(tmp_path):
     SEEN.clear()
     store = CountingStore(tmp_path / "cache")

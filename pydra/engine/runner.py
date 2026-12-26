@@ -906,22 +906,7 @@ class NodeExecution(ty.Generic[TaskType]):
                 )
             else:
                 continue
-            # the task keeps its static inputs and its static split values; its data
-            # inputs and the split values taken from an upstream output, which are never
-            # read, hold the Absent it completes with
-            fields = [n for n in data if n not in self.node.entries]
-            values = dict.fromkeys([*fields, *self.node.nested_reads], absent)
-            if index is not None:
-                if self.is_partial:
-                    vals = self._partial.vals[index]
-                else:
-                    vals = self.state.states_val[index]
-                for field in self.node.input_names:
-                    if (state_key := f"{self.name}.{field}") in vals:
-                        upstream = isinstance(self.node._task[field], LazyOutField)
-                        values[field] = absent if upstream else vals[state_key]
-            with resolving():
-                task = attrs.evolve(self.node._task, **values)
+            task = self._skipped_task(index, data, absent)
             identity = absence_identity(
                 task_definition(task),
                 self._producer(reads.get(name), WHOLE),
@@ -930,14 +915,7 @@ class NodeExecution(ty.Generic[TaskType]):
             return task, (absent, identity, how), []
         resolved, got, combined = {}, {}, set()
         with resolving():
-            if index is not None:
-                if self.is_partial:
-                    vals = self._partial.vals[index]
-                else:
-                    vals = self.state.states_val[index]
-                for name in self.node.input_names:
-                    if (state_key := f"{self.name}.{name}") in vals:
-                        resolved[name] = vals[state_key]
+            resolved.update(self._split_values(index))
             for name in data:
                 value, state_index = reads[name]
                 got[name] = value._get_value(
@@ -984,10 +962,7 @@ class NodeExecution(ty.Generic[TaskType]):
                 resolved[name] = value
         if propagated is not None:
             name, key, element, read_element, absent = propagated
-            values = {**resolved, **{n: v for n, v in got.items() if n in modes}}
-            values.update(dict.fromkeys(self.node.nested_reads, absent))
-            with resolving():
-                task = attrs.evolve(self.node._task, **{**values, name: absent})
+            task = self._skipped_task(index, data, absent)
             producer = self._producer(reads.get(key), read_element)
             identity = absence_identity(
                 task_definition(task), producer, (name, element, absent.cause)
@@ -1002,6 +977,31 @@ class NodeExecution(ty.Generic[TaskType]):
                     "'fill') on the field, or read the value element by element"
                 )
         return task, None, accepted
+
+    def _split_values(self, index: ty.Any) -> dict[str, ty.Any]:
+        """The value of each split input for one element"""
+        if index is None:
+            return {}
+        if self.is_partial:
+            vals = self._partial.vals[index]
+        else:
+            vals = self.state.states_val[index]
+        keys = {name: f"{self.name}.{name}" for name in self.node.input_names}
+        return {name: vals[key] for name, key in keys.items() if key in vals}
+
+    def _skipped_task(
+        self, index: ty.Any, data: list[str], absent: Absent
+    ) -> "Task[OutputType]":
+        """The task of an element that completes with ``absent`` instead of running: it
+        keeps its static inputs and static split values; each input read from upstream
+        (``data``, a split value taken from an upstream output) holds ``absent``"""
+        fields = [n for n in data if n not in self.node.entries]
+        values = dict.fromkeys([*fields, *self.node.nested_reads], absent)
+        for name, value in self._split_values(index).items():
+            upstream = isinstance(self.node._task[name], LazyOutField)
+            values[name] = absent if upstream else value
+        with resolving():
+            return attrs.evolve(self.node._task, **values)
 
     def _producer(
         self, read: tuple[LazyField, int | None] | None, element: int
