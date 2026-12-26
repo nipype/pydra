@@ -224,6 +224,11 @@ Settings that matter on a cluster
     whole process), and an idle worker looks for a claim. After a ticket is written, claimed or
     settled they poll sooner, from ``PoolSettings.first_poll_s`` doubling back up to ``poll_s``, so a
     short call is not held for a whole ``poll_s``.
+``PoolSettings.poll_cost_factor``
+    The least wait between two polls, as a multiple of the seconds the last one spent listing marks
+    and reading outcomes, up to ``poll_s``: on a long run, whose listings grow, the polls space
+    themselves out. The default, 20, is a chosen share of about 5 % of a process's time spent
+    polling, not a measured optimum; the measurement on a cluster's shared storage is pending.
 ``WorkerClass.quantum_jobs`` and ``quantum_s``
     How long a worker serving several models stays on one before yielding to the queue whose work
     has waited longest.

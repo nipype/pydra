@@ -2311,26 +2311,46 @@ def test_a_class_requiring_mem_refuses_to_start_without_it(pool):
 
 
 class _FakeStop(threading.Event):
-    """The worker's stop event on a fake clock: a wait takes its seconds at once, and calls
-    ``due[n]`` during the n-th."""
+    """The worker's stop event, and the ``time`` module its loop reads, on a fake clock: a wait
+    takes its seconds at once, and calls ``due[n]`` during the n-th."""
 
     def __init__(self, due=None):
         super().__init__()
+        self.now = 0.0
         self.waits: list[float] = []
         self.due = due or {}
 
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def monotonic(self):
+        return self.now
+
     def wait(self, timeout=None):
         self.waits.append(timeout)
+        self.now += timeout
         self.due.get(len(self.waits), lambda: None)()
         return self.is_set()
 
 
-def _waits(pool, due=None, **kwargs):
-    from pydra.workers.pool.worker import Worker
+def _waits(pool, monkeypatch, due=None, listing=0.0, **kwargs):
+    """Run a worker to its idle exit on a fake clock, each listing of the queues taking
+    ``listing`` seconds; return it and its waits"""
+    from pydra.workers.pool import worker as worker_module
 
     settings = _settings(poll_s=30.0, **kwargs)
-    worker = Worker(pool.path, _class(), settings=settings, device_memory=lambda: None)
+    worker = worker_module.Worker(
+        pool.path, _class(), settings=settings, device_memory=lambda: None
+    )
     worker.stop = _FakeStop(due)
+    monkeypatch.setattr(worker_module, "time", worker.stop)
+    queues = worker._queues
+
+    def listed():
+        worker.stop.now += listing
+        return queues()
+
+    worker._queues = listed
     assert worker.run() == 0
     return worker, worker.stop.waits
 
@@ -2338,22 +2358,22 @@ def _waits(pool, due=None, **kwargs):
 FIRST_INTERVAL = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 14.25]  # sums to poll_s
 
 
-def test_idle_exit_takes_idle_polls_of_poll_s(pool):
+def test_idle_exit_takes_idle_polls_of_poll_s(pool, monkeypatch):
     """The short first waits subdivide one ``poll_s``: a worker is idle for the same seconds
     before it exits, and polls once per ``poll_s`` after the first."""
-    worker, waits = _waits(pool, idle_polls=4)
+    worker, waits = _waits(pool, monkeypatch, idle_polls=4)
     assert waits == [*FIRST_INTERVAL, 30.0, 30.0]
     assert sum(waits) == 3 * 30.0
 
 
-def test_a_claim_restarts_the_short_waits_and_the_idle_count(pool, tasks):
+def test_a_claim_restarts_the_short_waits_and_the_idle_count(pool, tasks, monkeypatch):
     """The next job of a chain, put 0.75 s after the one before it ended, waits for no full
     interval; the worker then stays idle its whole bound again."""
     pool.put([pool.job(tasks.Echo(x=1), "one")])
     second = pool.job(tasks.Echo(x=2), "two")
     late = pool.job(tasks.Echo(x=3), "three")
     due = {2: lambda: pool.put([second]), 10: lambda: pool.put([late])}
-    worker, waits = _waits(pool, due, idle_polls=3)
+    worker, waits = _waits(pool, monkeypatch, due, idle_polls=3)
     assert waits == [
         0.25,
         0.5,  # the second job is put during this wait
@@ -2363,3 +2383,17 @@ def test_a_claim_restarts_the_short_waits_and_the_idle_count(pool, tasks):
         30.0,
     ]
     assert pool.kinds() == ["done"] * 3
+
+
+@pytest.mark.parametrize(
+    "listing, first", [(0.125, [2.5, 2.5, 2.5, 2.5, 4.0, 8.0, 8.0]), (4.0, [30.0])]
+)
+def test_a_claim_polls_wait_is_at_least_a_multiple_of_its_cost(
+    pool, monkeypatch, listing, first
+):
+    """A worker waits ``poll_cost_factor`` times what its last look for a claim took, up to
+    ``poll_s``, and is idle for the same seconds before it exits."""
+    _, waits = _waits(
+        pool, monkeypatch, listing=listing, idle_polls=3, poll_cost_factor=20.0
+    )
+    assert waits == [*first, 30.0]

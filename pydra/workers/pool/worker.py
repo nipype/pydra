@@ -956,9 +956,10 @@ class Worker:
         current: str | None = None
         spent, began, idle = 0, time.monotonic(), 0
         # the short waits after a claim subdivide a ``poll_s``: ``left`` of it is still to wait
-        waits, left = self.settings.polling().tries(), 0.0
+        waits, left = self.settings.polling(), 0.0
         self._orphan_since = None
         while not self.stop.is_set() and self.recycle is None:
+            polled = time.monotonic()
             if not self._refresh():
                 return EXIT_FAULTS
             if self.substrate and self._orphaned():
@@ -988,7 +989,8 @@ class Worker:
                     if idle >= self.settings.idle_polls:
                         break
                     left = self.settings.poll_s
-                wait = min(waits.next_wait(), left)
+                cost = time.monotonic() - polled
+                wait = min(self.settings.poll_wait(waits, cost), left)
                 left -= wait
                 self.stop.wait(wait)
                 continue
@@ -1009,7 +1011,7 @@ class Worker:
                     self._release(claim)
                 self.stop.wait(self.settings.poll_s)
                 continue
-            idle, waits, left = 0, self.settings.polling().tries(), 0.0
+            idle, waits, left = 0, self.settings.polling(), 0.0
             queue = held[0].queue
             if queue != current or prefer is None:
                 current, spent, began = queue, 0, time.monotonic()

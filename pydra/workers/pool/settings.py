@@ -5,7 +5,7 @@ from __future__ import annotations
 import attrs
 
 from pydra.engine.lease import LeaseSettings
-from pydra.utils.retry import Backoff
+from pydra.utils.retry import Backoff, Tries
 
 __all__ = ["PoolSettings"]
 
@@ -18,6 +18,13 @@ def _fraction(_inst, attribute, value) -> None:
 def _positive(_inst, attribute, value) -> None:
     if value is not None and value <= 0:
         raise ValueError(f"{attribute.name} must be positive, not {value!r}")
+
+
+def _within_poll_s(inst, attribute, value) -> None:
+    if value > inst.poll_s:
+        raise ValueError(
+            f"{attribute.name} is at most poll_s ({inst.poll_s!r}), not {value!r}"
+        )
 
 
 @attrs.frozen
@@ -34,7 +41,11 @@ class PoolSettings:
         coordinator lists the workers and the stop mark is looked for this often.
     first_poll_s : float
         Seconds to the first poll after progress (a claim, a ticket written, an outcome read),
-        doubled at each poll up to ``poll_s``.
+        doubled at each poll up to ``poll_s``; default 0.25, or ``poll_s`` when that is less.
+    poll_cost_factor : float
+        A wait is at least this many times the seconds the last poll spent listing marks and
+        reading outcomes, up to ``poll_s``: a process polls for about ``1 / poll_cost_factor`` of
+        its time.
     idle_polls : int
         Polls of ``poll_s`` with nothing to claim after which a worker exits.
     orphan_after_s : float
@@ -85,7 +96,8 @@ class PoolSettings:
 
     lease: LeaseSettings = attrs.field(factory=LeaseSettings)
     poll_s: float = attrs.field(default=5.0, validator=_positive)
-    first_poll_s: float = attrs.field(default=0.25, validator=_positive)
+    first_poll_s: float = attrs.field(validator=[_positive, _within_poll_s])
+    poll_cost_factor: float = attrs.field(default=20.0, validator=_positive)
     idle_polls: int = attrs.field(default=12, validator=_positive)
     orphan_after_s: float = attrs.field(default=600.0, validator=_positive)
     call_timeout: float | None = attrs.field(default=None, validator=_positive)
@@ -106,9 +118,18 @@ class PoolSettings:
     by_reference: bool = False
     store: dict | None = None
 
-    def polling(self) -> Backoff:
+    @first_poll_s.default
+    def _first_poll_s(self) -> float:
+        return min(0.25, self.poll_s)
+
+    def polling(self) -> Tries:
         """The waits between polls after progress: ``first_poll_s``, doubling up to ``poll_s``."""
-        return Backoff(first=min(self.first_poll_s, self.poll_s), cap=self.poll_s)
+        return Backoff(first=self.first_poll_s, cap=self.poll_s).tries()
+
+    def poll_wait(self, waits: Tries, cost: float) -> float:
+        """The seconds to the next poll: the next of ``waits`` (`polling`), or
+        ``poll_cost_factor`` times the last poll's ``cost`` in seconds when longer."""
+        return min(max(waits.next_wait(), self.poll_cost_factor * cost), self.poll_s)
 
     def to_json(self) -> dict:
         record = attrs.asdict(self, recurse=False)

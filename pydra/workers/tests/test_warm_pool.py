@@ -2703,6 +2703,56 @@ def test_a_finished_call_is_read_without_a_full_poll_interval(
     assert reported == [1.75]
 
 
+def _costing(wake, seconds, call):
+    """``call``, taking ``seconds`` of the fake clock"""
+
+    def costing(*args, **kwargs):
+        wake.now += seconds
+        return call(*args, **kwargs)
+
+    return costing
+
+
+@pytest.mark.parametrize(
+    "cost, waits",
+    [
+        (0.125, [2.5, 2.5, 2.5, 2.5, 4.0, 8.0]),  # the backoff, once past the bound
+        (4.0, [30.0, 30.0]),  # never past poll_s
+    ],
+)
+def test_a_wait_is_at_least_a_multiple_of_what_the_last_poll_listed(
+    tmp_path, tasks, pools, monkeypatch, cost, waits
+):
+    """The waits after a ticket start at ``poll_cost_factor`` times the seconds the last poll spent
+    listing; the seconds it spent writing the ticket do not count."""
+    sub = _submitter(tmp_path)
+    settings = _settings(poll_s=30.0, poll_cost_factor=20.0)
+    pool = _polling_pool(tmp_path, pools, sub, settings=settings)
+    pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    wake = _FakeWake(pool, monkeypatch, 60.0)
+    pool.pool.put = _costing(wake, 9.0, pool.pool.put)
+    pool.pool.settled = _costing(wake, cost, pool.pool.settled)
+    pool._follow_loop()
+    assert wake.waits[: len(waits)] == waits
+
+
+def test_a_restarted_wait_is_at_least_a_multiple_of_the_outcome_reads(
+    tmp_path, tasks, pools, monkeypatch
+):
+    sub = _submitter(tmp_path)
+    settings = _settings(poll_s=30.0, poll_cost_factor=20.0)
+    pool = _polling_pool(
+        tmp_path, pools, sub, settings=settings, classes=[_class(quantum_jobs=1)]
+    )
+    pool.bind(lambda job, outcome: None)
+    pool._queue_jobs(_round(sub, tasks, [1, 2]), handle=None)
+    wake = _FakeWake(pool, monkeypatch, 7.0, [(1.0, lambda: _settle_one(pool))])
+    pool.pool.outcomes = _costing(wake, 0.125, pool.pool.outcomes)
+    pool._follow_loop()
+    # the third poll reads the outcome, the next reads none
+    assert wake.waits == [0.25, 0.5, 1.0, 2.5, 0.5, 1.0, 2.0]
+
+
 def test_dependent_calls_each_restart_the_short_waits(
     tmp_path, tasks, pools, monkeypatch
 ):
@@ -2893,6 +2943,13 @@ def test_a_failed_ticket_write_waits_for_the_poll_interval(
     wake = _FakeWake(pool, monkeypatch, 90.0)
     pool._follow_loop()
     assert tried == [0.0, 30.0, 60.0]
+
+
+def test_first_poll_s_is_refused_above_poll_s():
+    with pytest.raises(ValueError, match="first_poll_s"):
+        _settings(poll_s=5.0, first_poll_s=6.0)
+    assert _settings(poll_s=5.0).first_poll_s == 0.25
+    assert _settings(poll_s=0.05).first_poll_s == 0.05  # the default never exceeds it
 
 
 def test_wakes_do_not_shorten_the_bounds_counted_in_polls(tmp_path, tasks, pools):

@@ -597,7 +597,8 @@ class WarmPool:
         # class -> when a poll first wanted no worker of it, since one last did
         self._idle_since: dict[str, float] = {}
         # the follower's waits since its last progress
-        self._waits = settings.polling().tries()
+        self._waits = settings.polling()
+        self._poll_cost = 0.0  # seconds the last poll listed marks and read outcomes
         self._fenced: str | None = None
         self._closed = False
         self.epoch: int | None = None
@@ -1464,11 +1465,20 @@ class WarmPool:
 
     def _restart_waits(self) -> None:
         """Take the follower's next waits from ``first_poll_s`` again, after progress."""
-        self._waits = self.settings.polling().tries()
+        self._waits = self.settings.polling()
+
+    @contextlib.contextmanager
+    def _costing(self) -> ty.Iterator[None]:
+        """Add the seconds of the block, storage reads repeated at every poll, to the poll's cost."""
+        began = time.monotonic()
+        try:
+            yield
+        finally:
+            self._poll_cost += time.monotonic() - began
 
     def _follow_loop(self) -> None:
         """Poll, scaling the workers when woken and every ``poll_s``; while jobs are open, poll
-        for outcomes and room between those too, after waits doubling since the last progress.
+        for outcomes and room between those too, after the waits of `PoolSettings.poll_wait`.
         """
         scale, due = True, 0.0
         while not self._stop.is_set():
@@ -1488,7 +1498,9 @@ class WarmPool:
             else:
                 left = max(0.0, due - time.monotonic())
             busy = self._tickets or self._waiting
-            wait = min(self._waits.next_wait(), left) if busy else left
+            wait = left
+            if busy:
+                wait = min(self.settings.poll_wait(self._waits, self._poll_cost), left)
             self._wake.wait(wait)
             scale = wait >= left
             if self._wake.is_set():  # a set after this check ends the next wait
@@ -1501,9 +1513,12 @@ class WarmPool:
         judged, the workers scaled. Storage and results are read without the lock. Without ``scale``
         the workers and hold marks are not listed and failed ticket writes not tried again.
         """
+        self._poll_cost = 0.0
         if self._fenced is not None or self.epoch is None:
             return
-        if self.pool.fenced(self.epoch):
+        with self._costing():
+            fenced = self.pool.fenced(self.epoch)
+        if fenced:
             self._fence()
             return
         now = time.monotonic() if now is None else now
@@ -1515,7 +1530,8 @@ class WarmPool:
         with self._lock:
             queues = list(self._queues)
         for queue in queues:
-            settled = self.pool.settled(queue)
+            with self._costing():
+                settled = self.pool.settled(queue)
             with self._lock:
                 tickets = [self._tickets[t] for t in self._queues.get(queue, ())]
             for t in tickets:
@@ -1524,9 +1540,10 @@ class WarmPool:
                     self._progress[_queue_class(queue)] = now
                 if count > t.seen or (t.recheck and count > 0):
                     try:
-                        found = self.pool.outcomes(
-                            queue, t.digest, expect=count, within=0.0
-                        )
+                        with self._costing():
+                            found = self.pool.outcomes(
+                                queue, t.digest, expect=count, within=0.0
+                            )
                     except ListingBehind:
                         continue  # read at the next poll
                     if count > t.seen:
