@@ -9,7 +9,9 @@ import operator
 import subprocess as sp
 import pytest
 from fileformats.generic import File
-from pydra.utils.general import get_fields
+from pydra.utils.general import asdict, get_fields
+from pydra.engine.result import Result
+from pydra.engine.store import ResultStore
 from pydra.engine.submitter import Submitter
 from pydra.compose import workflow, python, shell
 
@@ -369,3 +371,66 @@ def ListMultSum(scalar: int, in_list: ty.List[int]) -> ty.Tuple[int, ty.List[int
 @python.define(outputs={"x": str, "y": int, "z": float})
 def Foo(a: str, b: int, c: float) -> ty.Tuple[str, int, float]:
     return a, b, c
+
+
+class HeldLease:
+    """A lease that is always held"""
+
+    lost = None
+
+    def __init__(self, checksum):
+        self.checksum = checksum
+
+    def try_take(self):
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        pass
+
+
+class MemoryStore(ResultStore):
+    """A `ResultStore` kept in a dict, as an external driver's adapter might be"""
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self.results = {}
+        self.lookups = []
+
+    def cache_dir(self, checksum, context):
+        return self.root / checksum
+
+    def lookup(self, checksum, context, task=None, stored=None):
+        self.lookups.append(checksum)
+        return self.results.get(checksum)
+
+    def stored_contexts(self, checksum):
+        return iter(())
+
+    def lockfile(self, checksum, context):
+        return self.root / f"{checksum}.lock"
+
+    def acquire(self, checksum, context):
+        return HeldLease(checksum)
+
+    def commit(self, lease, result, job=None):
+        if not result.errored:
+            self.results[lease.checksum] = result
+
+
+def compute(job) -> Result:
+    """The outcome of a job of a Python task whose one output is ``out``, computed by the
+    driver without the store"""
+    task = job.task
+    inputs = asdict(task)
+    del inputs["function"]
+    out = task.function(**inputs)
+    return Result(cache_dir=job.cache_dir, outputs=task.Outputs(out=out), task=task)

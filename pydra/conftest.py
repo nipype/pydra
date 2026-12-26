@@ -3,6 +3,7 @@ import os
 import sys
 import pytest
 import typing as ty
+import uuid
 from click.testing import CliRunner, Result as CliResult
 
 os.environ["NO_ET"] = "true"
@@ -19,11 +20,12 @@ def pytest_addoption(parser):
 @pytest.fixture(autouse=True)
 def isolated_user_cache(tmp_path_factory, monkeypatch):
     """Give each test its own user-level cache root (the default run cache and the
-    persistent hash cache), so no test reads or writes another's results"""
+    persistent hash cache), so no test reads or writes another's results; made on first use
+    """
     from pydra.utils.general import CACHE_ROOT_ENV_VAR
     from pydra.utils.hash import PersistentCache
 
-    root = tmp_path_factory.mktemp("user-cache")
+    root = tmp_path_factory.getbasetemp() / f"user-cache-{uuid.uuid4().hex}"
     monkeypatch.setenv(CACHE_ROOT_ENV_VAR, str(root))
     monkeypatch.delenv(PersistentCache.LOCATION_ENV_VAR, raising=False)
     return root

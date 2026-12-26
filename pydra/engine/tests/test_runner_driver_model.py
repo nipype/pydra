@@ -28,74 +28,10 @@ from pydra.engine.runner import (
 )
 from pydra.engine.store import SUCCESS_DIR, PickleStore, ResultStore
 from pydra.engine.submitter import RunIncomplete, Submitter, WorkflowError
-from pydra.engine.tests.utils import FunAddVar, ListSum
-from pydra.utils.general import asdict
+from pydra.engine.tests.utils import FunAddVar, ListSum, MemoryStore, compute
 from pydra.workers import base
 
-# -- an in-memory store and a driver that computes outputs itself ------------------------------------
-
-
-class HeldLease:
-    """A lease that is always held"""
-
-    lost = None
-
-    def __init__(self, checksum):
-        self.checksum = checksum
-
-    def try_take(self):
-        return None
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        pass
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        pass
-
-
-class MemoryStore(ResultStore):
-    """A `ResultStore` kept in a dict, as an external driver's adapter might be"""
-
-    def __init__(self, root):
-        self.root = Path(root)
-        self.results = {}
-        self.lookups = []
-
-    def cache_dir(self, checksum, context):
-        return self.root / checksum
-
-    def lookup(self, checksum, context, task=None, stored=None):
-        self.lookups.append(checksum)
-        return self.results.get(checksum)
-
-    def stored_contexts(self, checksum):
-        return iter(())
-
-    def lockfile(self, checksum, context):
-        return self.root / f"{checksum}.lock"
-
-    def acquire(self, checksum, context):
-        return HeldLease(checksum)
-
-    def commit(self, lease, result, job=None):
-        if not result.errored:
-            self.results[lease.checksum] = result
-
-
-def compute(job) -> Result:
-    """The outcome of a job of a Python task whose one output is ``out``, computed by the
-    driver without the store"""
-    task = job.task
-    inputs = asdict(task)
-    del inputs["function"]
-    out = task.function(**inputs)
-    return Result(cache_dir=job.cache_dir, outputs=task.Outputs(out=out), task=task)
+# -- a driver that computes outputs itself --------------------------------------------------------------
 
 
 def drive_by_hand(runner, outcome=compute, rounds=200):

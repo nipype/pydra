@@ -4,15 +4,17 @@ reason is on the allowlist. The runner is driven in memory, so no job touches th
 the shapes of one choice of upstreams are one test."""
 
 import itertools
+import json
 import re
+from pathlib import Path
 
 import pytest
 
 from pydra.engine.absent import Absent
-from pydra.engine.runner import GraphRunner
+from pydra.engine.runner import Failed, GraphRunner
 from pydra.engine.state import PydraStateError
 from pydra.engine.tests import state_oracle as oracle
-from pydra.engine.tests.test_runner_driver_model import MemoryStore, compute
+from pydra.engine.tests.utils import MemoryStore, compute
 
 # why a shape may be refused
 ALLOWED_REFUSALS = {
@@ -41,6 +43,15 @@ MODES = {
     for chosen, group in itertools.groupby(oracle.shapes(), key=lambda shape: shape[0])
 }
 
+# the refused shapes, exactly: the choices of upstreams by the "mode-data" they are refused in
+REFUSED = {
+    chosen: set(refused.split())
+    for refused, choices in json.loads(
+        Path(__file__).with_name("state_refusals.json").read_text()
+    ).items()
+    for chosen in choices.split()
+}
+
 
 def _flatten(value):
     if isinstance(value, str):
@@ -52,13 +63,21 @@ def _flatten(value):
 
 def _run(task, root):
     """The reader's values, sorted, or the `PydraStateError` that refused the shape"""
+    failure = None
     try:
         runner = GraphRunner(task, MemoryStore(root), on_error="raise_at_end")
         while jobs := runner.ready().dispatch:
             for job in jobs:
-                runner.complete(job, compute(job))
+                try:
+                    outcome = compute(job)
+                except Exception as error:
+                    outcome = Failed(error)
+                    failure = failure or error
+                runner.complete(job, outcome)
     except PydraStateError as error:
         return error
+    if failure is not None:
+        raise failure
     if runner.failed:
         errors = [e for node in runner.exec_graph.nodes for e in node.errored.values()]
         assert errors and all(isinstance(e, PydraStateError) for e in errors), errors
@@ -68,30 +87,34 @@ def _run(task, root):
     return sorted(_flatten(out))
 
 
-def _mismatch(chosen, mode, rs, root) -> str | None:
-    """Why the shape neither matches the oracle nor is refused as allowed, None if it does"""
+def _mismatch(chosen, mode, data, root) -> str | None:
+    """Why the shape neither matches the oracle nor is refused as pinned, None if it does"""
+    rs = oracle.DATA[data]
     want = oracle.expected(chosen, mode, rs)
     if want is None:  # not a valid request
         return None
     task = oracle.build(chosen, mode, "Sweep_" + "_".join(chosen) + "_" + mode)(r=rs)
     got = _run(task, root)
+    pinned = f"{mode}-{data}" in REFUSED.get("-".join(chosen), ())
     if isinstance(got, PydraStateError):
         allowed = any(p.search(str(got)) for p in ALLOWED_REFUSALS.values())
-        return None if allowed else f"refused: {got}"
+        return None if allowed and pinned else f"refused: {got}"
     if want == oracle.REFUSE:
         return "a request the oracle refuses ran"
-    return None if got == want else f"got {got}, want {want}"
+    if got != want:
+        return f"got {got}, want {want}"
+    return "ran, but is pinned in state_refusals.json as refused" if pinned else None
 
 
 @pytest.mark.parametrize("chosen", MODES, ids="-".join)
 def test_shapes_match_oracle_or_are_refused(chosen, tmp_path):
-    wrong = {}
-    for mode, (data, rs) in itertools.product(MODES[chosen], oracle.DATA.items()):
+    wrong, first = {}, None
+    for mode, data in itertools.product(MODES[chosen], oracle.DATA):
         try:
-            why = _mismatch(chosen, mode, rs, tmp_path)
+            why = _mismatch(chosen, mode, data, tmp_path)
         except Exception as error:
-            error.add_note(f"in shape {'-'.join((*chosen, mode, data))}")
-            raise
+            why, first = repr(error), first or error
         if why is not None:
             wrong[f"{mode}-{data}"] = why
-    assert not wrong
+    if wrong:
+        raise AssertionError(wrong) from first

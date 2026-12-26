@@ -18,13 +18,11 @@ from pydra.engine.submitter import Submitter
 from pydra.engine.tests.test_runner_driver_model import (
     Chain,
     Outer,
-    MemoryStore,
     Siblings,
-    compute,
     drive_by_hand,
     runner_for,
 )
-from pydra.engine.tests.utils import FunAddVar
+from pydra.engine.tests.utils import FunAddVar, MemoryStore, compute
 from pydra.utils.resources import ComputeResources
 
 GPU = ComputeResources(gpus=1, tags=("gpu",))
