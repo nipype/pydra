@@ -48,8 +48,11 @@ class PoolSettings:
         first seen ready.
     poll_cost_factor : float
         A wait is at least this many times the seconds the last poll spent on its listings, up to
-        ``poll_s``: a process lists for about ``1 / poll_cost_factor`` of its time. A submission
-        is written at once, and leaves the listings until then.
+        ``poll_s``. The listings are a worker's for a claim, and the coordinator's of the marks,
+        the claims and the outcomes of each ticket that settled more jobs: about
+        ``1 / poll_cost_factor`` of its time, more once the factor asks for a wait past
+        ``poll_s``. Reading what they show, each record once, comes on top. A submission is
+        written at once, and leaves the listings until then.
     idle_polls : int
         Polls of ``poll_s`` with nothing to claim after which a worker exits.
     orphan_after_s : float

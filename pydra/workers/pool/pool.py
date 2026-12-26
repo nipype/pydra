@@ -1483,7 +1483,7 @@ class WarmPool:
 
     @contextlib.contextmanager
     def _costing(self) -> ty.Iterator[None]:
-        """Add the seconds of the block, a listing every poll repeats, to the poll's cost."""
+        """Add the seconds of the block, a listing later polls repeat, to the poll's cost."""
         began = time.monotonic()
         try:
             yield
@@ -1615,6 +1615,7 @@ class WarmPool:
                 within=0.0,
                 known=t.outcomes,
                 malformed=t.malformed,
+                costing=self._costing,
             )
         except (
             ListingBehind

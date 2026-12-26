@@ -230,8 +230,10 @@ Settings that matter on a cluster
 ``PoolSettings.poll_cost_factor``
     The least wait between two polls, as a multiple of the seconds the last one spent on its
     listings, up to ``poll_s``: on a long run, whose listings grow, the polls space themselves out.
-    The default, 20, holds the listings to about 5 % of a process's time. A submission is written at
-    once, and leaves the listings until then.
+    The default, 20, holds the listings of the queues and of their tickets' outcomes to about 5 % of
+    a process's time, or more where twenty times one poll's listings exceed ``poll_s``. Reading each
+    job's outcome, once, comes on top. A submission is written at once, and leaves the listings until
+    then.
 ``WorkerClass.quantum_jobs`` and ``quantum_s``
     How long a worker serving several models stays on one before yielding to the queue whose work
     has waited longest.
