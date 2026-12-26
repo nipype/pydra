@@ -1471,6 +1471,7 @@ class PoolRoot:
         within: float | None = None,
         known: ty.Mapping[str, dict] = MappingProxyType({}),
         malformed: ty.Collection[str] = (),
+        costing: ty.Callable[[], ty.ContextManager] = contextlib.nullcontext,
     ) -> dict[str, dict]:
         """Every readable outcome record of ticket ``digest``, by file name.
 
@@ -1487,6 +1488,8 @@ class PoolRoot:
             `ListingBehind.malformed` of an earlier call. A file of it that is still not an outcome
             record is returned as a ``failed`` one whose fault is ``MalformedOutcome``, or
             ``UnknownOutcome`` when a newer version may have written it.
+        costing : callable, optional
+            Makes the context each listing of the ticket's outcomes runs in, its records' reads not.
 
         Raises
         ------
@@ -1499,7 +1502,7 @@ class PoolRoot:
                 1.0, self.settings.attribute_delay + self.settings.renew_interval
             )
         for _ in OUTCOME_LISTING.tries(within):
-            found, bad, error = self._outcomes(queue, digest, known, malformed)
+            found, bad, error = self._outcomes(queue, digest, known, malformed, costing)
             if expect is None and error is not None:
                 raise error
             if expect is None or len(found) >= expect:
@@ -1519,17 +1522,21 @@ class PoolRoot:
         digest: str,
         known: ty.Mapping[str, dict],
         malformed: ty.Collection[str],
+        costing: ty.Callable[[], ty.ContextManager],
     ) -> tuple[dict[str, dict], set[str], OSError | None]:
         """The ticket's records, the files that are not one, and the first error reading one."""
         q = self.queue(queue)
         found: dict[str, dict] = {}
         bad: set[str] = set()
         error = None
-        d = _child(q.outcome, digest)
+        with costing():
+            d = _child(q.outcome, digest)
         if d is None:
             return found, bad, error
         with d:
-            for name in _names(d):
+            with costing():
+                names = _names(d)
+            for name in names:
                 if not name.endswith(".json"):
                     continue
                 if name in known:

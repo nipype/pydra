@@ -2887,10 +2887,20 @@ def test_the_bound_never_puts_the_listings_off_past_poll_s(
     assert listed == [0.0, 34.0, 68.0]
 
 
-def test_reading_outcomes_does_not_lengthen_the_wait(
-    tmp_path, tasks, pools, monkeypatch
+@pytest.mark.parametrize(
+    "part, waits",
+    [
+        ("record", [0.25, 0.5, 1.0, 0.25, 0.5, 1.0, 2.0]),
+        ("listing", [0.25, 0.5, 1.0, 2.5, 0.5, 1.0]),
+    ],
+)
+def test_listing_a_tickets_outcomes_lengthens_the_wait_and_reading_one_does_not(
+    tmp_path, tasks, pools, monkeypatch, part, waits
 ):
-    """An outcome is read once, however far apart the polls are: only the listings bound a wait."""
+    """An outcome is read once, however far apart the polls are; its ticket's outcomes are listed
+    again each time one more is there."""
+    from pydra.workers.pool import storage
+
     sub = _submitter(tmp_path)
     settings = _settings(poll_s=30.0, poll_cost_factor=20.0)
     pool = _polling_pool(
@@ -2899,10 +2909,56 @@ def test_reading_outcomes_does_not_lengthen_the_wait(
     pool.bind(lambda job, outcome: None)
     pool._queue_jobs(_round(sub, tasks, [1, 2]), handle=None)
     wake = _FakeWake(pool, monkeypatch, 5.0, [(1.0, lambda: _settle_one(pool))])
-    pool.pool.outcomes = _costing(wake, 0.125, pool.pool.outcomes)
+    if part == "record":
+        monkeypatch.setattr(
+            storage,
+            "_outcome_or_fault",
+            _costing(wake, 0.125, storage._outcome_or_fault),
+        )
+    else:
+        child, outcome = storage._child, pool.pool.queue("cpu").outcome
+
+        def opened(d, name):
+            wake.now += 0.125 if d is outcome else 0
+            return child(d, name)
+
+        monkeypatch.setattr(storage, "_child", opened)
     pool._follow_loop()
     # the poll after the third wait reads the outcome, which restarts the waits
-    assert wake.waits == [0.25, 0.5, 1.0, 0.25, 0.5, 1.0, 2.0]
+    assert wake.waits[: len(waits)] == waits
+
+
+def test_many_tickets_settling_jobs_at_once_do_not_keep_the_follower_listing(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """100 tickets that each settle a job a second, at 5 ms a listing: each poll lists the marks,
+    the claims once and every ticket's outcomes, and the next waits 20 times as long."""
+    settings = _settings(poll_s=30.0, poll_cost_factor=20.0)
+    pool = _polling_pool(tmp_path, pools, _submitter(tmp_path), settings=settings)
+    pool.bind(lambda job, outcome: None)
+    digests = [f"{n:064x}" for n in range(100)]
+    for digest in digests:
+        pool._follow_key("cpu", digest, ("c", "f"), None)
+    wake = _FakeWake(pool, monkeypatch, 60.0)
+    listings = []
+
+    def listing():
+        listings.append(wake.now)
+        wake.now += 0.005
+
+    def settled(queue):
+        listing()
+        return {digest: int(wake.now) for digest in digests}
+
+    def outcomes(queue, digest, *, expect, costing, **kwargs):
+        with costing():
+            listing()
+        return {f"{n}.json": {} for n in range(expect)}
+
+    pool.pool.settled, pool.pool.outcomes = settled, outcomes
+    pool._follow_loop()
+    assert len(listings) <= 7 * 101  # 5,990 with only the marks and claims costed
+    assert 0.005 * len(listings) < wake.now / 15
 
 
 @pytest.mark.parametrize("fails", ["settled", "claimed", "worker_record", "newest"])
