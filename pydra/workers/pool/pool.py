@@ -1993,7 +1993,10 @@ class WarmPool:
             live = list(self.substrate.live())
         except Exception as err:
             # not read as every worker gone: the next poll lists again, within a budget
-            self._listing_failed(err, now)
+            wanted = self._demand()
+            for name in wanted:  # a class with work is not idle, seen or not
+                self._idle_since.pop(name, None)
+            self._listing_failed(err, now, wanted)
             return
         self._listing_failures.clear()
         self._listing_counted = None
@@ -2002,11 +2005,7 @@ class WarmPool:
         failed_now: set[str] = set()  # classes with a failed start in this pass
         for token, h in list(self._started.items()):
             if id(h) in live_ids:
-                if token not in self._ready and self.pool.worker_record(
-                    token, "ready.json"
-                ):
-                    self._ready.add(token)
-                    self._restart_waits()
+                if self._first_ready(token):
                     self._failures[h.worker_class] = 0
                     self._failing_since.pop(h.worker_class, None)
                 continue
@@ -2084,7 +2083,18 @@ class WarmPool:
                     self._stopped.update(h.token for h in surplus)
                     self._stop_workers(surplus)
 
-    def _listing_failed(self, err: Exception, now: float) -> None:
+    def _first_ready(self, token: str) -> bool:
+        """Whether the ready mark of a worker not known ready is seen now, which restarts the waits:
+        its first job may run at once."""
+        if token in self._ready or not self.pool.worker_record(token, "ready.json"):
+            return False
+        self._ready.add(token)
+        self._restart_waits()
+        return True
+
+    def _listing_failed(
+        self, err: Exception, now: float, wanted: dict[str, int]
+    ) -> None:
         """Count a failed listing against each class with work that shows no progress: no live
         ready worker (one whose worker lease moved within ``stale_after``) and no ticket settled
         within ``stale_after``; at most one count per ``poll_s``. Once ``listing_failures`` in a row
@@ -2106,15 +2116,12 @@ class WarmPool:
             self._listed_at = now
         ready = set()
         for token, h in self._started.items():
-            if token not in self._ready:
-                if not self.pool.worker_record(token, "ready.json"):
-                    continue
-                self._ready.add(token)
+            if token not in self._ready and not self._first_ready(token):
+                continue
             if self._lease_moved(token, now) < stale:
                 ready.add(h.worker_class)
         for token in set(self._lease_seen) - set(self._started):
             del self._lease_seen[token]
-        wanted = self._demand()
         started = {h.worker_class for h in self._started.values()}
         for cls in self.classes:
             name = cls.name

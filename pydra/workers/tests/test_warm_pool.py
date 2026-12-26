@@ -2884,6 +2884,72 @@ def test_a_worker_seen_ready_restarts_the_short_waits(
     assert reported == [61.75]
 
 
+def test_a_class_with_work_is_not_idle(tmp_path, tasks, pools):
+    """The wait before an idle class's workers are stopped starts again after it had work, also
+    work queued and settled while the workers could not be listed."""
+    from types import SimpleNamespace
+
+    sub = _submitter(tmp_path)
+    idle = [SimpleNamespace(token="a" * 32, worker_class="cpu", ended=None)]
+    substrate = Recording(idle)
+    settings = _settings(poll_s=30.0, idle_polls=3)
+    pool = _polling_pool(tmp_path, pools, sub, substrate, settings=settings)
+    pool.bind(lambda job, outcome: None)
+    pool._ready.add("a" * 32)
+    good = substrate.live
+
+    def failing():
+        raise OSError("squeue: error: Socket timed out")
+
+    def work(now):
+        """A job queued before the scaling at ``now`` and read as settled after it"""
+        pool._queue_jobs(_round(sub, tasks, [now]), handle=None)
+        pool._write()
+        pool._scale(float(now))
+        _settle_open(pool)
+        pool._poll(now + 1.0, scale=False)
+
+    pool._scale(0.0)
+    work(50)
+    pool._scale(80.0)  # idle again from here
+    assert substrate.stopped == []
+    substrate.live = failing
+    work(110)
+    substrate.live = good
+    pool._scale(145.0)  # and from here
+    pool._scale(204.0)
+    assert substrate.stopped == []
+    pool._scale(205.0)
+    assert substrate.stopped == idle
+
+
+def test_a_worker_seen_ready_while_the_listing_fails_restarts_the_short_waits(
+    tmp_path, tasks, pools, monkeypatch
+):
+    sub = _submitter(tmp_path)
+    substrate = Pending()
+    pool = _polling_pool(tmp_path, pools, sub, substrate)
+    reported = []
+    pool.bind(lambda job, outcome: reported.append(wake.now))
+    pool.submit(_round(sub, tasks, [1]))
+
+    def fail():
+        raise OSError("squeue: error: Socket timed out")
+
+    def ready():
+        [token] = pool._started
+        pool.pool.write_worker_record(token, "ready.json", {"token": token})
+
+    events = [
+        (10.0, lambda: setattr(substrate, "live", fail)),
+        (50.0, ready),
+        (61.0, lambda: _settle_open(pool)),
+    ]
+    wake = _FakeWake(pool, monkeypatch, 90.0, events)
+    pool._follow_loop()
+    assert reported == [61.75]
+
+
 def test_the_workers_are_listed_once_per_poll_interval(
     tmp_path, tasks, pools, monkeypatch
 ):
@@ -3024,10 +3090,9 @@ def test_first_poll_s_is_refused_above_poll_s():
 
 
 def test_wakes_do_not_shorten_the_bounds_counted_in_polls(tmp_path, tasks, pools):
-    """An idle class's workers are stopped after ``idle_polls`` polls of ``poll_s``, a class is
-    broken by ``listing_failures`` listings failing ``poll_s`` apart, and a write streak counts
-    one failure per ``poll_s``, however often submissions wake the follower meanwhile.
-    """
+    """An idle class's workers are stopped after ``idle_polls`` polls of ``poll_s``, and a class is
+    broken by ``listing_failures`` listings failing ``poll_s`` apart, however often submissions
+    wake the follower meanwhile."""
     from types import SimpleNamespace
 
     sub = _submitter(tmp_path)
