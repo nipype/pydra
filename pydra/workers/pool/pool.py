@@ -80,7 +80,9 @@ from pydra.workers.pool.storage import (
     PoolRoot,
     Ticket,
     TicketJob,
+    _outcome_job,
     _outcome_name,
+    job_name,
 )
 from pydra.workers.pool.substrate import (
     Attachment,
@@ -600,6 +602,7 @@ class WarmPool:
         self._idle_since: dict[str, float] = {}
         # the follower's waits since its last progress
         self._waits = settings.polling()
+        self._poll_errors: dict[str, str] = {}  # what the last poll could not read
         self._poll_cost = 0.0  # seconds the last poll spent on its listings
         self._fenced: str | None = None
         self._closed = False
@@ -1492,16 +1495,8 @@ class WarmPool:
         """
         scale, due, listing, list_after = True, 0.0, True, 0.0
         while not self._stop.is_set():
-            try:
+            with self._retrying("a poll"):
                 self._poll(scale=scale, listing=listing)
-            except Exception as err:  # a storage error: the next poll tries again
-                logger.exception(
-                    "the pool's follower failed a poll; retrying",
-                    extra={
-                        "event": "poll_failed",
-                        "cause": f"{type(err).__name__}: {err}",
-                    },
-                )
             now = time.monotonic()
             if scale:
                 due = now + self.settings.poll_s
@@ -1515,6 +1510,24 @@ class WarmPool:
             if self._wake.is_set():  # a set after this check ends the next wait
                 self._wake.clear()
                 scale, listing = True, time.monotonic() >= list_after
+
+    @contextlib.contextmanager
+    def _retrying(self, what: str) -> ty.Iterator[None]:
+        """Log an error of the block, which reads ``what``, and go on: a later poll reads it again.
+        The same error of ``what`` in a row is logged once."""
+        try:
+            yield
+        except Exception as err:
+            cause = f"{type(err).__name__}: {err}"
+            if self._poll_errors.get(what) != cause:
+                self._poll_errors[what] = cause
+                logger.exception(
+                    "the pool's follower failed to read %s; retrying",
+                    what,
+                    extra={"event": "poll_failed", "cause": cause},
+                )
+        else:
+            self._poll_errors.pop(what, None)
 
     def _poll(
         self, now: float | None = None, scale: bool = True, listing: bool = True
@@ -1554,38 +1567,44 @@ class WarmPool:
         with self._lock:
             queues = list(self._queues)
         for queue in queues:
-            with self._costing():
-                settled = self.pool.settled(queue)
+            with self._retrying(f"queue {queue!r}"):
+                self._read_queue(queue, now, scale, reports)
+
+    def _read_queue(self, queue: str, now: float, scale: bool, reports: list) -> None:
+        with self._costing():
+            settled = self.pool.settled(queue)
+        with self._lock:
+            tickets = [self._tickets[t] for t in self._queues.get(queue, ())]
+        for t in tickets:
+            with self._retrying(f"ticket {t.digest} of queue {queue!r}"):
+                self._read_ticket(t, settled.get(t.digest, 0), now, reports)
+        self._see_claims(queue, [t for t in tickets if t.jobs], released=scale)
+
+    def _read_ticket(self, t: _Ticket, count: int, now: float, reports: list) -> None:
+        """Read the outcomes of ``t`` when its settled ``count`` moved or its last read did not end;
+        else judge its claim if it is followed in a class this coordinator does not start.
+        """
+        if count > t.seen:
+            self._progress[_queue_class(t.queue)] = now
+            t.claimed = True
+        if count > t.seen or (t.recheck and count > 0):
+            try:
+                found = self.pool.outcomes(
+                    t.queue, t.digest, expect=count, within=0.0, known=t.outcomes
+                )
+            except ListingBehind as behind:  # read at the next poll
+                t.outcomes = behind.found
+                return
+            if count > t.seen:
+                self._restart_waits()
             with self._lock:
-                tickets = [self._tickets[t] for t in self._queues.get(queue, ())]
-            for t in tickets:
-                count = settled.get(t.digest, 0)
-                if count > t.seen:
-                    self._progress[_queue_class(queue)] = now
-                    t.claimed = True
-                if count > t.seen or (t.recheck and count > 0):
-                    try:
-                        found = self.pool.outcomes(
-                            queue,
-                            t.digest,
-                            expect=count,
-                            within=0.0,
-                            known=t.outcomes,
-                        )
-                    except ListingBehind as behind:  # read at the next poll
-                        t.outcomes = behind.found
-                        continue
-                    if count > t.seen:
-                        self._restart_waits()
-                    with self._lock:
-                        # read again at the next poll, unless `_read` reaches its last job
-                        t.seen, t.recheck, t.moved = count, True, now
-                        t.outcomes = found
-                    self._read(t, found, reports)
-                    t.recheck = False
-                elif t.foreign:
-                    self._judge(t, now)
-            self._see_claims(queue, [t for t in tickets if t.jobs], released=scale)
+                # read again at the next poll, unless `_read` reaches its last job
+                t.seen, t.recheck, t.moved = count, True, now
+                t.outcomes = found
+            self._read(t, found, reports)
+            t.recheck = False
+        elif t.foreign:
+            self._judge(t, now)
 
     def _see_claims(self, queue: str, tickets: list[_Ticket], released: bool) -> None:
         """Restart the waits when one of ``tickets`` is seen claimed that was not; a worker may claim
@@ -1606,9 +1625,9 @@ class WarmPool:
         moved has its withdrawal here); the others have nothing new, so their generations are not
         read. Generations and results are read without the lock; what they say is applied under it,
         to jobs still followed in ``t``."""
-        recorded = {(r.get("checksum"), r.get("fingerprint")) for r in found.values()}
+        recorded = {_outcome_job(name) for name in found}
         with self._lock:
-            jobs = [j for j in t.jobs.values() if j.key in recorded]
+            jobs = [j for j in t.jobs.values() if job_name(*j.key) in recorded]
         for j in jobs:
             newest = self.pool.newest(*j.key)
             if newest is None:
@@ -1884,7 +1903,10 @@ class WarmPool:
                 if found is None or isinstance(found, Failed) or not found.errored:
                     found = None
                 else:
-                    found.fault = _faults.FaultRecord.from_json(fault)
+                    try:
+                        found.fault = _faults.FaultRecord.from_json(fault)
+                    except TypeError:  # not a fault record
+                        found = None
             return (
                 "report",
                 found

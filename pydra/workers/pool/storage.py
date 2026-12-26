@@ -232,6 +232,11 @@ def _outcome_name(job: JobKey, attempt: str) -> str:
     return f"{job_name(*job)}-{attempt}.json"
 
 
+def _outcome_job(name: str) -> str:
+    """The `job_name` of the job the outcome record ``name`` is of."""
+    return name.rpartition("-")[0]
+
+
 # -- tickets ---------------------------------------------------------------------------------
 
 
@@ -530,6 +535,27 @@ def _read_record(d: StorageDir, name: str) -> dict | None:
     if record is None:
         record = _record(_read(d, name))
     return record
+
+
+def _listed_outcome(d: StorageDir, name: str) -> dict | None:
+    """The outcome record ``name``, None when absent; for a file that is not one, even when read
+    again, a ``failed`` record whose fault says so."""
+    for _ in range(2):
+        data = _read(d, name)
+        if data is None:
+            return None
+        record = _record(data) or {}
+        if record.get("outcome") in OUTCOMES and isinstance(
+            record.get("fault") or {}, dict
+        ):
+            return record
+    fault = {
+        "kind": "infrastructure",
+        "type": "MalformedOutcome",
+        "message": f"{name} is not an outcome record",
+        "phase": "pool",
+    }
+    return {"outcome": "failed", "fault": fault}
 
 
 def _count_outcomes(d: StorageDir | None) -> int:
@@ -1419,7 +1445,8 @@ class PoolRoot:
         within: float | None = None,
         known: ty.Mapping[str, dict] = MappingProxyType({}),
     ) -> dict[str, dict]:
-        """Every readable outcome record of ticket ``digest``, by file name.
+        """Every outcome record of ticket ``digest``, by file name; for a file that is not one, a
+        ``failed`` record whose fault is ``MalformedOutcome``.
 
         Parameters
         ----------
@@ -1462,7 +1489,7 @@ class PoolRoot:
             found = {}
             for name in _names(d):
                 if name.endswith(".json"):
-                    record = known.get(name) or _read_record(d, name)
+                    record = known.get(name) or _listed_outcome(d, name)
                     if record is not None:
                         found[name] = record
             return found

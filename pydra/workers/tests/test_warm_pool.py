@@ -1320,16 +1320,16 @@ def test_an_outcome_record_is_read_once(tmp_path, tasks, pools, monkeypatch):
     pool.bind(lambda job, outcome: reported.append(job))
     pool._queue_jobs(_round(sub, tasks, list(range(5))), handle=None)
     pool._poll()
-    read_record = storage._read_record
+    read_file = storage._read
 
     def recording(d, name):
         read.append(name)
-        return read_record(d, name)
+        return read_file(d, name)
 
     for n in range(1, 6):
         _settle_one(pool)
         with monkeypatch.context() as patched:
-            patched.setattr(storage, "_read_record", recording)
+            patched.setattr(storage, "_read", recording)
             pool._poll()
         assert len(reported) == n
     outcomes = [name for name in read if name.endswith(".json")]
@@ -2711,6 +2711,10 @@ def _settle_open(pool):
         _settle_ticket(pool.root, t.queue, t.digest, fault=NOT_CONTENT)
 
 
+def _jobs(ticket):
+    return [j.job for j in ticket.jobs.values()]
+
+
 def _settle_one(pool):
     """Settle the first open job of the oldest ticket still followed, as its worker would"""
     t = next(iter(pool._tickets.values()))
@@ -2867,6 +2871,184 @@ def test_an_outcome_read_is_reported_whatever_fails_after_it(
     pool._follow_loop()
     assert failed
     assert sorted(map(id, reported)) == sorted(map(id, jobs))
+
+
+def _named(events, event):
+    """The messages logged as ``event``"""
+    return [r.getMessage() for r in events.named(event)]
+
+
+@pytest.mark.parametrize("fails", ["outcomes", "newest", "settled"])
+def test_a_ticket_or_queue_that_stays_unreadable_stops_no_other(
+    tmp_path, tasks, pools, monkeypatch, fails
+):
+    """While one ticket's outcomes, one job's generations or one queue's marks cannot be read, the
+    other jobs are reported on time and the workers scaled every ``poll_s``. The error is logged
+    once, and again when it changes; once it is gone the ticket's job is reported."""
+    sub = _submitter(tmp_path)
+    scaled, reported = [], {}
+
+    class Listed(Recording):
+        def live(self):
+            scaled.append(wake.now)
+            return []
+
+    classes = [_class("cpu", quantum_jobs=1), _class("other", quantum_jobs=1)]
+    pool = _polling_pool(tmp_path, pools, sub, Listed(), classes=classes)
+    pool.bind(lambda job, outcome: reported.setdefault(job, []).append(wake.now))
+    jobs = _round(sub, tasks, [1, 2, 3])
+    if fails == "settled":
+        pool._follow_key("other", "0" * 64, ("c", "f"), None)  # listed before cpu
+    pool._queue_jobs(jobs, handle=None)
+    pool._write()
+    bad = jobs[0]
+    [(queue, digest)] = [k for k, t in pool._tickets.items() if (bad in _jobs(t))]
+    names = {"outcomes": digest, "newest": bad.checksum, "settled": "other"}
+    call = getattr(pool.pool, fails)
+
+    def failing(*args, **kwargs):
+        if names[fails] in args and wake.now < 100.0:
+            raise OSError(errno.EIO if wake.now < 50.0 else errno.EACCES, "no")
+        return call(*args, **kwargs)
+
+    setattr(pool.pool, fails, failing)
+
+    def settle():
+        for queue, digest in [k for k in pool._tickets if k[0] != "other"]:
+            _settle_ticket(pool.root, queue, digest, fault=NOT_CONTENT)
+
+    wake = _FakeWake(pool, monkeypatch, 130.0, [(1.0, settle)])
+    with _Events() as events:
+        pool._follow_loop()
+    late = [] if fails == "settled" else [bad]
+    assert {j: at for j, at in reported.items() if j not in late} == {
+        j: [1.75] for j in jobs if j not in late
+    }
+    assert all(reported[j] == [120.0] for j in late)
+    assert scaled == [0.0, 30.0, 60.0, 90.0, 120.0]
+    assert len(_named(events, "poll_failed")) == 2
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"",
+        b"{",
+        b"[]",
+        b"{}",
+        b'{"outcome": "unheard-of"}',
+        b'{"outcome": "failed", "fault": "text"}',
+    ],
+)
+def test_a_malformed_outcome_record_fails_its_job(tmp_path, tasks, pools, content):
+    """An outcome record that is there but is not one will never be readable: its job is reported
+    ``Failed`` naming it, once, and the ticket's other job as usual."""
+    from pydra.workers.pool.storage import _outcome_name
+
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    reported = []
+    pool.bind(lambda job, outcome: reported.append((job, outcome)))
+    jobs = _round(sub, tasks, [1, 2])
+    pool._queue_jobs(jobs, handle=None)
+    pool._poll()
+    [t] = pool._tickets.values()
+    _settle_ticket(pool.root, t.queue, t.digest, fault=NOT_CONTENT)
+    [key] = [k for k, j in t.jobs.items() if j.job is jobs[0]]
+    name = _outcome_name(key, pool.pool.newest(*key)[1]["attempt"])
+    [record] = pool.root.glob(f"queues/*/outcome/{t.digest}/{name}")
+    record.chmod(0o600)
+    record.write_bytes(content)
+    pool._poll()
+    pool._poll()
+    assert sorted(id(j) for j, _ in reported) == sorted(map(id, jobs))
+    outcome = dict(reported)[jobs[0]]
+    assert isinstance(outcome, Failed) and name in str(outcome.error)
+
+
+def test_a_fault_that_is_not_a_fault_record_fails_its_job(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """A content failure whose fault has a field unknown here is reported as the pool's failure."""
+    from types import SimpleNamespace
+
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    reported = []
+    pool.bind(lambda job, outcome: reported.append(outcome))
+    errored = SimpleNamespace(errored=True, fault=None)
+    monkeypatch.setattr(pool, "_result", lambda *a, **k: errored)
+    pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    pool._poll()
+    [t] = pool._tickets.values()
+    fault = {"kind": "content", "type": "Probe", "more": 1}
+    _settle_ticket(pool.root, t.queue, t.digest, fault=fault)
+    pool._poll()
+    [outcome] = reported
+    assert isinstance(outcome, Failed) and outcome.error.fault["type"] == "Probe"
+
+
+def test_an_outcome_record_that_parses_when_read_again_is_the_outcome(
+    tmp_path, tasks, pools, monkeypatch
+):
+    from pydra.workers.pool import storage
+
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    reported, read = [], []
+    pool.bind(lambda job, outcome: reported.append(outcome))
+    pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    pool._poll()
+    _settle_open(pool)
+    read_file = storage._read
+
+    def torn_once(d, name):
+        read.append(name)
+        torn = name.endswith(".json") and read.count(name) == 1
+        return b"{" if torn else read_file(d, name)
+
+    monkeypatch.setattr(storage, "_read", torn_once)
+    pool._poll()
+    [outcome] = reported
+    assert outcome.error.fault["type"] == "Probe"
+
+
+def test_an_error_that_comes_back_after_a_good_read_is_logged_again(
+    tmp_path, tasks, pools
+):
+    pool = _polling_pool(tmp_path, pools, _submitter(tmp_path))
+    with _Events() as events:
+        for error in (OSError("no"), OSError("no"), None, OSError("no")):
+            with pool._retrying("a queue"):
+                if error is not None:
+                    raise error
+    assert len(_named(events, "poll_failed")) == 2
+
+
+def test_a_malformed_record_of_an_attempt_run_again_is_passed_over(
+    tmp_path, tasks, pools
+):
+    """A worker runs again a job whose outcome record it cannot read: the outcome of the newest
+    attempt is the job's."""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    reported = []
+    pool.bind(lambda job, outcome: reported.append(outcome))
+    pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    pool._poll()
+    [t] = pool._tickets.values()
+    _settle_ticket(pool.root, t.queue, t.digest, fault=NOT_CONTENT)
+    [record] = pool.root.glob(f"queues/*/outcome/{t.digest}/*.json")
+    record.chmod(0o600)
+    record.write_bytes(b"{")
+    with _raw(pool.root) as raw:
+        claim = raw.take(t.queue, t.digest)
+        [entry] = claim.open_jobs()
+        claim.outcome(entry, claim.restart(entry), "failed", fault=NOT_CONTENT)
+        claim.release()
+    pool._poll()
+    [outcome] = reported
+    assert outcome.error.fault["type"] == "Probe"
 
 
 def test_a_ticket_whose_move_fails_is_moved_at_a_later_poll(
