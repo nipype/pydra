@@ -784,8 +784,10 @@ outcomes per job and attempt (§4.3 step 5), probe marks left to clients, and th
   stays near `1 / poll_cost_factor` as `settled/` grows; the poll due every `poll_s` is not delayed. A
   submission before then writes its tickets and scales the workers at once, and leaves the listings.
   Outcome reads do not count: each record is read once, so a longer wait would save none of that time.
-  A queue or ticket that cannot be read is read again at the next poll and does not hold up the others; a
-  job whose newest outcome is a file that is not an outcome record is `Failed`, naming the file.
+  What a poll cannot read (a queue's marks, claims or holds, a ticket, an outcome, a job's generations, a
+  worker's ready mark) is read again at the next poll and holds up nothing else; the error is logged, and
+  again each `stale_after` while it lasts. A job whose newest outcome is a file that is still not an outcome
+  record at a second poll is `Failed`, naming the file; submitted again, it gets a new ticket.
   Every `poll_s`, and at each poll while a ticket followed is not claimed, `claims/` is listed too; it
   holds live claims only. A worker's claim poll keeps the same waits, restarted after the tickets it
   claimed have run; a worker idle for longer than `poll_s` may take up to `poll_s` to notice a new
