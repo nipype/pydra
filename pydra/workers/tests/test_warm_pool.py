@@ -7,6 +7,7 @@ a worker in another process imports them as this one does.
 """
 
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ import textwrap
 import threading
 from pathlib import Path
 
+import attrs
 import pytest
 
 from pydra.engine.drivers import drive
@@ -708,8 +710,9 @@ def test_job_outlives_stale_after(tmp_path, tasks, pools, processes):
 
 
 def test_follower_cost_10k_jobs(tmp_path, tasks, pools, monkeypatch):
-    """Following 10 000 jobs in 200 tickets on two queues lists one directory per queue per poll (the
-    settled marks), plus the epoch fence; a ticket's outcomes (and its jobs' newest generations) are
+    """Following 10 000 jobs in 200 tickets on two queues lists two directories per queue per poll (the
+    settled marks, and the live claims while a ticket has not been seen claimed), plus the epoch
+    fence; a ticket's outcomes (and its jobs' newest generations) are
     listed only when its settled count moved."""
     import hashlib
 
@@ -757,8 +760,8 @@ def test_follower_cost_10k_jobs(tmp_path, tasks, pools, monkeypatch):
         listed.clear()
         entries.clear()
         pool._poll()
-        # settled/ of each queue, and coordinator/ for the fence; nothing is settled yet
-        assert len(listed) == 2 + 1 and sum(entries) == 1
+        # settled/ and claims/ of each queue, and coordinator/ for the fence; nothing is settled yet
+        assert len(listed) == 4 + 1 and sum(entries) == 1
     claim = pool.pool.take("cpu", digest)
     entry = [e for e in claim.ticket.jobs if e.checksum == jobs[0].checksum][0]
     claim.outcome(
@@ -769,11 +772,16 @@ def test_follower_cost_10k_jobs(tmp_path, tasks, pools, monkeypatch):
     pool._poll()
     # and, once, that ticket's outcome directory and the settled job's follow directory (not
     # its two open neighbours')
-    assert len(listed) == 2 + 1 + 2
+    assert len(listed) == 4 + 1 + 2
     assert [j for j, _ in reported] == [jobs[0]]
     listed.clear()
     pool._poll()
-    assert len(listed) == 2 + 1
+    assert len(listed) == 4 + 1
+    for t in pool._tickets.values():
+        t.claimed = True
+    listed.clear()
+    pool._poll(scale=False)
+    assert len(listed) == 2 + 1  # every ticket was seen claimed
 
 
 # -- substrates, scaling and failed starts -------------------------------------------------------
@@ -1299,6 +1307,33 @@ def test_submit_and_cancel_stay_responsive_while_a_result_read_blocks(
         release.set()
     _wait(lambda: len(reported) == 2, "the blocked read's report")
     assert reported[1][0] is first
+
+
+def test_an_outcome_record_is_read_once(tmp_path, tasks, pools, monkeypatch):
+    """A ticket's jobs settling one poll apart have their outcome records read once each, not all
+    of them again at every settle."""
+    from pydra.workers.pool import storage
+
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    reported, read = [], []
+    pool.bind(lambda job, outcome: reported.append(job))
+    pool._queue_jobs(_round(sub, tasks, list(range(5))), handle=None)
+    pool._poll()
+    read_file = storage._read
+
+    def recording(d, name):
+        read.append(name)
+        return read_file(d, name)
+
+    for n in range(1, 6):
+        _settle_one(pool)
+        with monkeypatch.context() as patched:
+            patched.setattr(storage, "_read", recording)
+            pool._poll()
+        assert len(reported) == n
+    outcomes = [name for name in read if name.endswith(".json")]
+    assert len(outcomes) == len(set(outcomes)) == 5
 
 
 def test_max_queued_jobs_caps_the_tickets_written(tmp_path, tasks, pools):
@@ -2623,3 +2658,1292 @@ def test_a_content_faults_errored_result_carries_its_fault(
     assert outcome.errored and isinstance(outcome.fault, FaultRecord)
     assert (outcome.fault.kind, outcome.fault.type) == ("content", "RuntimeError")
     assert "always fails" in outcome.fault.message
+
+
+# -- the follower's waits ----------------------------------------------------------------------
+
+
+class _FakeWake(threading.Event):
+    """The follower's wake event on a fake clock: a wait takes its seconds at once, running each
+    event due meanwhile, and ends early when one sets it. `stop` is set once ``until`` is past.
+    """
+
+    def __init__(self, pool, monkeypatch, until, events=()):
+        from types import SimpleNamespace
+
+        from pydra.workers.pool import pool as pool_module
+
+        super().__init__()
+        self.now, self.until, self.stop = 0.0, until, pool._stop
+        self.events = sorted(events, key=lambda e: e[0])
+        self.waits: list[float] = []
+        clock = SimpleNamespace(monotonic=lambda: self.now, time=lambda: self.now)
+        monkeypatch.setattr(pool_module, "time", clock)
+        pool._wake = self
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        end = self.now + timeout
+        while self.events and self.events[0][0] <= end and not self.is_set():
+            self.now, event = self.events.pop(0)
+            event()
+        if not self.is_set():
+            self.now = end
+        if self.now >= self.until:
+            self.stop.set()
+        return self.is_set()
+
+
+def _polling_pool(tmp_path, pools, sub, substrate=None, **kwargs):
+    from pydra.workers.pool.substrate import ExternalSubstrate
+
+    kwargs.setdefault("settings", _settings(poll_s=30.0))
+    pool = _warm(
+        tmp_path, pools, sub, substrate=substrate or ExternalSubstrate(), **kwargs
+    )
+    pool._ensure_thread = lambda: None  # the test runs the follower itself
+    return pool
+
+
+def _settle_open(pool):
+    """Settle every ticket still followed, as workers would"""
+    for t in list(pool._tickets.values()):
+        _settle_ticket(pool.root, t.queue, t.digest, fault=NOT_CONTENT)
+
+
+def _jobs(ticket):
+    return [j.job for j in ticket.jobs.values()]
+
+
+def _settle_one(pool):
+    """Settle the first open job of the oldest ticket still followed, as its worker would"""
+    t = next(iter(pool._tickets.values()))
+    with _raw(pool.root) as raw:
+        claim = raw.take(t.queue, t.digest)
+        entry = claim.open_jobs()[0]
+        attempt = claim.current(entry)[1]["attempt"]
+        claim.outcome(entry, attempt, "failed", fault=NOT_CONTENT)
+        claim.release()
+
+
+def test_a_finished_call_is_read_without_a_full_poll_interval(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """One job done 1 s after its ticket is reported 1.75 s after it, at ``poll_s`` 30: the
+    waits after a ticket double from ``first_poll_s``."""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    reported = []
+    pool.bind(lambda job, outcome: reported.append(wake.now))
+    pool.submit(_round(sub, tasks, [1]))
+    wake = _FakeWake(pool, monkeypatch, 30.0, [(1.0, lambda: _settle_open(pool))])
+    pool._follow_loop()
+    assert wake.waits[:3] == [0.25, 0.5, 1.0]
+    assert reported == [1.75]
+
+
+def _costing(wake, seconds, call):
+    """``call``, taking ``seconds`` of the fake clock"""
+
+    def costing(*args, **kwargs):
+        wake.now += seconds
+        return call(*args, **kwargs)
+
+    return costing
+
+
+@pytest.mark.parametrize("listing", ["settled", "claimed", "fenced"])
+@pytest.mark.parametrize(
+    "cost, waits",
+    [
+        (0.125, [2.5, 2.5, 2.5, 2.5, 4.0, 8.0]),  # the backoff, once past the bound
+        (4.0, [30.0, 30.0]),  # never past poll_s
+    ],
+)
+def test_a_wait_is_at_least_a_multiple_of_what_the_last_poll_listed(
+    tmp_path, tasks, pools, monkeypatch, listing, cost, waits
+):
+    """The waits after a ticket start at ``poll_cost_factor`` times the seconds the last poll spent
+    listing marks, claims or epochs; the seconds it spent writing the ticket do not count.
+    """
+    sub = _submitter(tmp_path)
+    settings = _settings(poll_s=30.0, poll_cost_factor=20.0)
+    pool = _polling_pool(tmp_path, pools, sub, settings=settings)
+    pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    wake = _FakeWake(pool, monkeypatch, 60.0)
+    pool.pool.put = _costing(wake, 9.0, pool.pool.put)
+    setattr(pool.pool, listing, _costing(wake, cost, getattr(pool.pool, listing)))
+    pool._follow_loop()
+    assert wake.waits[: len(waits)] == waits
+
+
+def test_a_submission_does_not_bring_the_listings_forward(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """A job submitted before the last poll's cost allows another listing is written, and its worker
+    asked for, at once; the marks and claims are listed when the bound is reached."""
+    sub = _submitter(tmp_path)
+    starts, puts, listed = [], [], []
+
+    class Starts(Recording):
+        def start(self, cls, n):
+            starts.append(wake.now)
+            return []
+
+    settings = _settings(poll_s=30.0, poll_cost_factor=20.0)
+    pool = _polling_pool(tmp_path, pools, sub, Starts(), settings=settings)
+    pool.bind(lambda job, outcome: None)
+    pool._follow_key("cpu", "0" * 64, ("c", "f"), None)
+    first, second = _round(sub, tasks, [1, 2])
+    events = [
+        (3.0, lambda: pool.submit([first])),
+        (4.0, lambda: pool.submit([second])),
+    ]
+    wake = _FakeWake(pool, monkeypatch, 25.0, events)
+
+    def timed(record, call):
+        def timing(*args, **kwargs):
+            record.append(wake.now)
+            return call(*args, **kwargs)
+
+        return timing
+
+    pool.pool.put = timed(puts, pool.pool.put)
+    pool.pool.settled = timed(listed, _costing(wake, 0.5, pool.pool.settled))
+    pool._follow_loop()
+    assert puts == [3.0, 4.0]
+    assert starts == [0.5, 3.0, 4.0]
+    # each listing ends 0.5 s after it began, and the next waits 20 x 0.5 s
+    assert listed == [0.0, 10.5, 21.0]
+
+
+def test_submissions_a_full_queue_cannot_take_use_up_no_short_wait(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """Submissions that write nothing leave the next listing when it was due: a job settled soon
+    after them is read soon."""
+    sub = _submitter(tmp_path)
+    settings = _settings(poll_s=30.0, max_queued_jobs=1)
+    pool = _polling_pool(tmp_path, pools, sub, settings=settings)
+    reported = []
+    pool.bind(lambda job, outcome: reported.append(wake.now))
+    jobs = _round(sub, tasks, list(range(9)))
+    pool.submit([jobs.pop()])
+    events = [(n / 8, lambda: pool.submit([jobs.pop()])) for n in range(1, 9)]
+    events.append((3.0, lambda: _settle_open(pool)))
+    wake = _FakeWake(pool, monkeypatch, 4.0, events)
+    pool._follow_loop()
+    assert jobs == [] and reported == [3.75]
+
+
+def test_submissions_without_a_pause_do_not_put_off_the_listings(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """With a submission always waiting when a poll ends, the queues are still listed once the
+    first wait has passed."""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    pool.bind(lambda job, outcome: None)
+    listed = []
+    settled = pool.pool.settled
+
+    def recording(queue):
+        listed.append(wake.now)
+        return settled(queue)
+
+    jobs = _round(sub, tasks, list(range(17)))
+    pool.submit([jobs.pop()])
+    events = [(n / 8, lambda: pool.submit([jobs.pop()])) for n in range(1, 17)]
+    wake = _FakeWake(pool, monkeypatch, 2.0, events)
+    pool.pool.put = _costing(wake, 0.125, pool.pool.put)
+    pool.pool.settled = recording
+    pool._follow_loop()
+    assert jobs == []
+    assert max(b - a for a, b in zip(listed, listed[1:])) <= 0.375
+
+
+def test_the_bound_never_puts_the_listings_off_past_poll_s(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """Submissions scale the workers and so put off the poll due every ``poll_s``, but not the
+    listings, however long the last ones took."""
+    sub = _submitter(tmp_path)
+    settings = _settings(poll_s=30.0, poll_cost_factor=20.0)
+    pool = _polling_pool(tmp_path, pools, sub, settings=settings)
+    pool.bind(lambda job, outcome: None)
+    pool._follow_key("cpu", "0" * 64, ("c", "f"), None)
+    jobs = _round(sub, tasks, list(range(8)))
+    events = [(10.0 * n, lambda: pool.submit([jobs.pop()])) for n in range(1, 9)]
+    wake = _FakeWake(pool, monkeypatch, 90.0, events)
+    listed = []
+    settled = _costing(wake, 4.0, pool.pool.settled)
+
+    def recording(queue):
+        listed.append(wake.now)
+        return settled(queue)
+
+    pool.pool.settled = recording
+    pool._follow_loop()
+    assert listed == [0.0, 34.0, 68.0]
+
+
+def test_reading_outcomes_does_not_lengthen_the_wait(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """An outcome is read once, however far apart the polls are: only the listings bound a wait."""
+    sub = _submitter(tmp_path)
+    settings = _settings(poll_s=30.0, poll_cost_factor=20.0)
+    pool = _polling_pool(
+        tmp_path, pools, sub, settings=settings, classes=[_class(quantum_jobs=1)]
+    )
+    pool.bind(lambda job, outcome: None)
+    pool._queue_jobs(_round(sub, tasks, [1, 2]), handle=None)
+    wake = _FakeWake(pool, monkeypatch, 5.0, [(1.0, lambda: _settle_one(pool))])
+    pool.pool.outcomes = _costing(wake, 0.125, pool.pool.outcomes)
+    pool._follow_loop()
+    # the poll after the third wait reads the outcome, which restarts the waits
+    assert wake.waits == [0.25, 0.5, 1.0, 0.25, 0.5, 1.0, 2.0]
+
+
+@pytest.mark.parametrize("fails", ["settled", "claimed", "worker_record", "newest"])
+def test_an_outcome_read_is_reported_whatever_fails_after_it(
+    tmp_path, tasks, pools, monkeypatch, fails
+):
+    """A storage error after an outcome was read (listing the next queue's marks or claims, reading
+    a worker's ready mark, reading the ticket's next job) loses no outcome: each job is reported
+    once."""
+    sub = _submitter(tmp_path)
+    classes = [_class("cpu"), _class("other")]
+    pool = _polling_pool(tmp_path, pools, sub, Pending(), classes=classes)
+    reported, read, failed = [], [], []
+    pool.bind(lambda job, outcome: reported.append(job))
+    jobs = _round(sub, tasks, [1, 2])
+    pool._queue_jobs(jobs, handle=None)
+    pool._write()  # one ticket on cpu; the queue polled after it has a ticket too
+    pool._follow_key("other", "0" * 64, ("c", "f"), None)
+    verdict, call = pool._verdict, getattr(pool.pool, fails)
+
+    def judged(*args):
+        read.append(args)
+        return verdict(*args)
+
+    def failing(*args):
+        if read and not failed:
+            failed.append(args)
+            raise OSError(errno.EIO, "Input/output error")
+        return call(*args)
+
+    pool._verdict = judged
+    setattr(pool.pool, fails, failing)
+    settle = (29.0, lambda: _settle_ticket(pool.root, "cpu", digest, fault=NOT_CONTENT))
+    [digest] = [d for q, d in pool._tickets if q == "cpu"]
+    wake = _FakeWake(pool, monkeypatch, 90.0, [settle])
+    pool._follow_loop()
+    assert failed
+    assert sorted(map(id, reported)) == sorted(map(id, jobs))
+
+
+def _named(events, event):
+    """The messages logged as ``event``"""
+    return [r.getMessage() for r in events.named(event)]
+
+
+class Leaving(Pending):
+    """Workers that are ready once live; `leave` ends those of one class."""
+
+    def __init__(self, now):
+        super().__init__()
+        self.now, self.started = now, []
+
+    def start(self, cls, n):
+        self.started.append((cls.name, self.now()))
+        handles = super().start(cls, n)
+        for h in handles:
+            self.pool.pool.write_worker_record(
+                h.token, "ready.json", {"class": cls.name}
+            )
+        return handles
+
+    def leave(self, name):
+        self.handles[:] = [h for h in self.handles if h.worker_class != name]
+
+
+READERS = [
+    "settled",
+    "claimed",
+    "holds",
+    "outcomes",
+    "outcome file",
+    "outcome file absent",
+    "newest",
+    "newest unknown",
+    "moved queue",
+    "refused ticket",
+    "ready worker",
+    "left worker",
+]
+
+
+@pytest.mark.parametrize("until", [None, 400.0], ids=["once", "lasting"])
+@pytest.mark.parametrize("reader", READERS)
+def test_a_read_that_fails_holds_up_nothing_else(
+    tmp_path, tasks, pools, monkeypatch, reader, until
+):
+    """One item that a poll's reader cannot read, once or for 400 s, leaves the others on time: the
+    jobs reported, a later job written, its worker started. The item's own job is reported once it
+    can be read, and an error that lasts is logged again, at most every ``stale_after``.
+    """
+    from pydra.workers.pool import storage
+
+    sub = _submitter(tmp_path)
+    workers = Leaving(lambda: wake.now)
+    classes = [_class("cpu", quantum_jobs=5), _class("other", quantum_jobs=1)]
+    pool = _polling_pool(tmp_path, pools, sub, workers, classes=classes)
+    workers.pool = pool
+    reported, failures, logged = {}, [], []
+    pool.bind(lambda job, outcome: reported.setdefault(job, []).append(wake.now))
+    *jobs, elsewhere, later = _round(sub, tasks, list(range(7)))
+    pool._queue_jobs([elsewhere], handle=None)
+    [j] = pool._unchecked
+    j.queue = "other"
+    pool._queue_jobs(jobs, handle=None)
+    pool._write()
+    [apart] = [t for t in pool._tickets.values() if t.queue == "other"]
+    [ticket] = [t for t in pool._tickets.values() if t.queue == "cpu"]
+    held = "0" * 64
+    pool.pool.hold("other", pool.epoch, held)
+    pool._held[("other", held)] = "held"
+    one = jobs[1]
+    key = next(k for k, j in ticket.jobs.items() if j.job is one)
+    name = storage._outcome_name(key, pool.pool.newest(*key)[1]["attempt"])
+
+    # claims are looked for before the jobs settle, at 1.0
+    since = -1.0 if reader == "claimed" else 1.0
+
+    def failing(owner, attr, matches, absent=False):
+        call = getattr(owner, attr)
+
+        def read(*args, **kwargs):
+            due = wake.now < until if until else not failures
+            if wake.now > since and due and matches(*args):
+                failures.append(wake.now)
+                if absent:
+                    return None
+                raise OSError(errno.EIO, "no")
+            return call(*args, **kwargs)
+
+        monkeypatch.setattr(owner, attr, read)
+
+    def of_other(token, record):
+        return token in {
+            h.token for h in pool._started.values() if h.worker_class == "other"
+        }
+
+    late = one
+    if reader in ("settled", "claimed", "holds"):
+        failing(pool.pool, reader, lambda queue, *a: queue == "other")
+        if reader == "settled" or (reader == "claimed" and until):
+            late = elsewhere
+        else:
+            late = None
+    elif reader == "outcomes":
+        failing(pool.pool, reader, lambda queue, digest: digest == apart.digest)
+        late = elsewhere
+    elif reader.startswith("outcome file"):
+        failing(storage, "_read", lambda d, n: n == name, "absent" in reader)
+    elif reader.startswith("newest"):
+        failing(pool.pool, "newest", lambda *k: k == key, "unknown" in reader)
+    elif reader == "moved queue":
+        label = "f" * 64
+        failing(pool.pool, "_by_label", lambda q: q == label, absent=True)
+    elif reader == "refused ticket":
+        failing(pool.pool, "ticket", lambda queue, digest: digest == ticket.digest)
+    else:
+        failing(pool.pool, "worker_record", of_other)
+        late = None
+
+    def settle():
+        with _raw(pool.root) as raw:
+            # claims are listed for a ticket with an open job: its job settles once they can be
+            for t in [ticket] if reader == "claimed" and until else [ticket, apart]:
+                claim = raw.take(t.queue, t.digest)
+                for entry in claim.open_jobs():
+                    if reader == "refused ticket" and entry.key == key:
+                        claim.withdraw(entry, "refused")
+                        continue
+                    attempt = claim.current(entry)[1]["attempt"]
+                    claim.outcome(entry, attempt, "failed", fault=NOT_CONTENT)
+                claim.release()
+        if reader == "moved queue":
+            moved_newest()
+
+    def moved_newest():
+        """``one``'s newest generation names an unreadable queue until its label can be read"""
+        newest = pool.pool.newest
+
+        def read(*k, **kwargs):
+            found = newest(*k, **kwargs)
+            if k == key and (wake.now < until if until else not failures):
+                return found[0], {**found[1], "queue": label, "ticket": held}
+            return found
+
+        monkeypatch.setattr(pool.pool, "newest", read)
+
+    class Logged(_Events):
+        def emit(self, record):
+            if getattr(record, "event", None) == "poll_failed":
+                logged.append(wake.now)
+
+    events = [
+        (1.0, settle),
+        (2.0, lambda: workers.leave("other" if reader == "left worker" else "cpu")),
+        (3.0, lambda: pool.pool.release_holds("other")),
+        (32.0, lambda: workers.leave("cpu")),
+        (70.0, lambda: pool.submit([later])),
+        (71.0, lambda: _settle_open_of(pool, later)),
+        # a refused job moves up to ``other`` once its ticket is read
+        ((until or 0.0) + 2.75, lambda: _settle_open_of(pool, late, "other")),
+        ((until or 0.0) + 31.0, lambda: _settle_open_of(pool, late, "other")),
+    ]
+    wake = _FakeWake(pool, monkeypatch, 450.0, events)
+    with Logged():
+        pool._follow_loop()
+    assert failures
+    on_time = [job for job in (*jobs, elsewhere) if job is not late]
+    assert {job: reported.get(job) for job in on_time} == {
+        job: [1.75] for job in on_time
+    }
+    assert reported[later] == [71.75]
+    assert [at for name, at in workers.started if name == "cpu" and 32.0 < at <= 70.0]
+    if late is not None:
+        [at] = reported[late]
+        assert at <= (until + 35.0 if until else 4.0)
+    assert pool._tickets == {} and pool._held == {}
+    if until:
+        gaps = [b - a for a, b in zip(logged, logged[1:])]
+        assert len(logged) > 5 and min(gaps) >= LEASE.stale_after
+    else:
+        assert len(logged) <= 1
+
+
+def _settle_open_of(pool, job, queue="cpu"):
+    """Settle the ticket of ``queue`` that ``job`` is in, if any, as a worker would"""
+    for t in list(pool._tickets.values()):
+        if t.queue == queue and job in _jobs(t):
+            _settle_ticket(pool.root, t.queue, t.digest, fault=NOT_CONTENT)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"",
+        b"{",
+        b"[]",
+        b"{}",
+        b'{"outcome": "unheard-of", "format": "pool-outcome@2"}',
+        b'{"outcome": "failed", "fault": "text"}',
+    ],
+)
+def test_a_malformed_outcome_record_fails_its_job(tmp_path, tasks, pools, content):
+    """A file that is still not an outcome record at a second poll fails its job, once, naming the
+    file; the ticket's other job is reported at the first. The job submitted again gets a new
+    ticket."""
+    from pydra.workers.pool.storage import _outcome_name
+
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    reported = []
+    pool.bind(lambda job, outcome: reported.append((job, outcome)))
+    jobs = _round(sub, tasks, [1, 2])
+    pool._queue_jobs(jobs, handle=None)
+    pool._poll()
+    [t] = pool._tickets.values()
+    _settle_ticket(pool.root, t.queue, t.digest, fault=NOT_CONTENT)
+    [key] = [k for k, j in t.jobs.items() if j.job is jobs[0]]
+    name = _outcome_name(key, pool.pool.newest(*key)[1]["attempt"])
+    [record] = pool.root.glob(f"queues/*/outcome/{t.digest}/{name}")
+    record.chmod(0o600)
+    record.write_bytes(content)
+    pool._poll()
+    assert [job for job, _ in reported] == jobs[1:]
+    pool._poll()
+    pool._poll()
+    assert [job for job, _ in reported] == [jobs[1], jobs[0]]
+    _, outcome = reported[1]
+    assert isinstance(outcome, Failed) and f"{record} " in str(outcome.error)
+    assert "resubmit the job" in str(outcome.error)
+    unknown = "'unheard-of' in format 'pool-outcome@2'" in str(outcome.error)
+    assert unknown == (b"unheard-of" in content)
+
+    pool._queue_jobs([jobs[0]], handle=None)
+    pool._poll()
+    [again] = pool._tickets.values()
+    assert again.digest != t.digest
+    _settle_open(pool)
+    pool._poll()
+    assert reported[2][1].error.fault["type"] == "Probe"
+
+
+def test_a_fault_that_is_not_a_fault_record_fails_its_job(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """A content failure whose fault has a field unknown here is reported as the pool's failure."""
+    from types import SimpleNamespace
+
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    reported = []
+    pool.bind(lambda job, outcome: reported.append(outcome))
+    errored = SimpleNamespace(errored=True, fault=None)
+    monkeypatch.setattr(pool, "_result", lambda *a, **k: errored)
+    pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    pool._poll()
+    [t] = pool._tickets.values()
+    fault = {"kind": "content", "type": "Probe", "more": 1}
+    _settle_ticket(pool.root, t.queue, t.digest, fault=fault)
+    pool._poll()
+    [outcome] = reported
+    assert isinstance(outcome, Failed) and outcome.error.fault["type"] == "Probe"
+
+
+def test_an_outcome_record_that_parses_when_read_again_is_the_outcome(
+    tmp_path, tasks, pools, monkeypatch
+):
+    from pydra.workers.pool import storage
+
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    reported, read = [], []
+    pool.bind(lambda job, outcome: reported.append(outcome))
+    pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    pool._poll()
+    _settle_open(pool)
+    read_file = storage._read
+
+    def torn_once(d, name):
+        read.append(name)
+        torn = name.endswith(".json") and read.count(name) == 1
+        return b"{" if torn else read_file(d, name)
+
+    monkeypatch.setattr(storage, "_read", torn_once)
+    pool._poll()
+    assert reported == []
+    pool._poll()
+    [outcome] = reported
+    assert outcome.error.fault["type"] == "Probe"
+
+
+def test_an_error_that_comes_back_after_a_good_read_is_logged_again(
+    tmp_path, tasks, pools
+):
+    pool = _polling_pool(tmp_path, pools, _submitter(tmp_path))
+    with _Events() as events:
+        for error in (OSError("no"), OSError("no"), None, OSError("no")):
+            with pool._retrying("a queue"):
+                if error is not None:
+                    raise error
+    assert len(_named(events, "poll_failed")) == 2
+
+
+MALFORMED = [b"{", b'{"outcome": "unheard-of", "format": "pool-outcome@2"}']
+
+
+@pytest.mark.parametrize("content", MALFORMED, ids=["torn", "unknown"])
+def test_a_malformed_record_is_final_for_the_worker_too(
+    tmp_path, tasks, pools, content
+):
+    """The worker that takes a ticket does not run again a job whose outcome file is malformed, as
+    the coordinator fails that job: the ticket is resolved."""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    pool._write()
+    _malform(pool, content)
+    [t] = pool._tickets.values()
+    with _raw(pool.root) as raw:
+        assert raw.take(t.queue, t.digest) is None
+
+
+def _malform(pool, content):
+    """Settle the one job of the one open ticket with ``content`` as its outcome record, before the
+    ticket is resolved"""
+    [t] = pool._tickets.values()
+    with _raw(pool.root) as raw:
+        claim = raw.take(t.queue, t.digest)
+        [entry] = claim.open_jobs()
+        attempt = claim.current(entry)[1]["attempt"]
+        claim.outcome(entry, attempt, "failed", fault=NOT_CONTENT)
+        [record] = pool.root.glob(f"queues/*/outcome/{t.digest}/*.json")
+        record.chmod(0o600)
+        record.write_bytes(content)
+        claim.release()
+
+
+def test_an_outcome_a_worker_reads_torn_is_read_again(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """An ``expired`` record is not taken for a final one when its first read is torn."""
+    from pydra.workers.pool import storage
+
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    pool._write()
+    [t] = pool._tickets.values()
+    _settle_ticket(pool.root, t.queue, t.digest, kind="expired")
+    read_file, read = storage._read, []
+
+    def torn_once(d, name):
+        read.append(name)
+        torn = name.endswith(".json") and "-" in name and read.count(name) == 1
+        return b"{" if torn else read_file(d, name)
+
+    monkeypatch.setattr(storage, "_read", torn_once)
+    [key] = t.jobs
+    assert pool.pool.follow(*key) == t.digest
+
+
+@pytest.mark.parametrize("content", MALFORMED, ids=["torn", "unknown"])
+def test_a_worker_runs_a_job_submitted_again_after_a_malformed_outcome(
+    tmp_path, tasks, pools, processes, content
+):
+    """The old ticket, its outcome malformed before a worker resolved it, keeps no worker from the
+    ticket of the job submitted again, nor from another job's."""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub, classes=[_class(quantum_jobs=1)])
+    reported = []
+    pool.bind(lambda job, outcome: reported.append((job, outcome)))
+    again, other = _round(sub, tasks, [1, 2])
+    pool._queue_jobs([again], handle=None)
+    pool._write()
+    _malform(pool, content)
+    pool._poll()
+    pool._poll()
+    assert [job for job, _ in reported] == [again]
+    reported.clear()
+    pool._queue_jobs([again, other], handle=None)
+    pool._write()
+    _hand_worker(pool.root, _class(quantum_jobs=1), processes, tmp_path)
+
+    def both():
+        pool._poll()
+        return len(reported) == 2
+
+    _wait(both, "both jobs", bound=40.0)
+    assert {job for job, _ in reported} == {again, other}
+    assert not any(isinstance(outcome, Failed) for _, outcome in reported)
+
+
+def test_a_fault_in_reading_a_job_fails_it(tmp_path, tasks, pools, monkeypatch):
+    """An error that is not of the storage would come back at every poll: the job is reported
+    ``Failed`` with it, once, and the ticket's other job as usual."""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    reported = []
+    pool.bind(lambda job, outcome: reported.append((job, outcome)))
+    jobs = _round(sub, tasks, [1, 2])
+    pool._queue_jobs(jobs, handle=None)
+    pool._write()
+    _settle_open(pool)
+    verdict = pool._verdict
+
+    def faulty(t, outcome, attempt, j):
+        if j.job is jobs[0]:
+            raise TypeError("a fault")
+        return verdict(t, outcome, attempt, j)
+
+    monkeypatch.setattr(pool, "_verdict", faulty)
+    pool._poll()
+    pool._poll()
+    assert [job for job, _ in reported] == jobs
+    assert isinstance(reported[0][1].error, TypeError)
+    assert pool._tickets == {} and pool._open == {}
+
+
+def test_no_worker_is_started_while_a_departed_ones_record_is_unreadable(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """Workers that leave at once, their records unreadable for an hour: the class starts no other
+    until the first's can be read, then goes on as after any failed start."""
+    sub = _submitter(tmp_path)
+    substrate = NeverStarts()
+    started = []
+    start = substrate.start
+
+    def recording(cls, n):
+        started.append(wake.now)
+        return start(cls, n)
+
+    substrate.start = recording
+    pool = _polling_pool(tmp_path, pools, sub, substrate)
+    pool.bind(lambda job, outcome: None)
+    pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    wake = _FakeWake(pool, monkeypatch, 3700.0)
+    worker_record = pool.pool.worker_record
+
+    def failing(*args):
+        if wake.now < 3600.0:
+            raise OSError(errno.EIO, "no")
+        return worker_record(*args)
+
+    pool.pool.worker_record = failing
+    with _Events() as events:
+        pool._follow_loop()
+    assert started == [0.0, 3630.0]
+    assert len(_named(events, "poll_failed")) > 1
+
+
+def test_an_unreadable_ticket_does_not_hide_a_broken_class(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """A settled ticket whose outcomes cannot be read is no progress: with the workers' listing
+    failing too, the class breaks and its jobs are held."""
+    sub = _submitter(tmp_path)
+    substrate = Recording()
+    pool = _polling_pool(tmp_path, pools, sub, substrate)
+    reported = []
+    pool.bind(lambda job, outcome: reported.append((wake.now, outcome)))
+    pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    pool._write()
+    _settle_open(pool)
+
+    def failing(*args, **kwargs):
+        raise OSError(errno.EIO, "no")
+
+    substrate.live = pool.pool.outcomes = failing
+    wake = _FakeWake(pool, monkeypatch, 400.0)
+    pool._follow_loop()
+    [(at, outcome)] = reported
+    assert at == 180.0 and outcome.held and "is broken" in outcome.reason
+
+
+def test_a_ticket_with_an_outcome_missing_is_logged_once_it_lasts(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """An outcome file removed by hand never comes back: the wait is logged, but not at once."""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    pool.bind(lambda job, outcome: None)
+    pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    pool._write()
+    _settle_open(pool)
+    [record] = pool.root.glob("queues/*/outcome/*/*.json")
+    record.unlink()
+    wake = _FakeWake(pool, monkeypatch, 3.0)
+    with _Events() as events:
+        pool._follow_loop()
+        assert _named(events, "poll_failed") == []
+        pool._stop.clear()
+        wake.until = 60.0
+        pool._follow_loop()
+    assert _named(events, "poll_failed")
+
+
+def test_a_ticket_whose_move_fails_is_moved_at_a_later_poll(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """A resumed job whose ticket cannot be taken for a storage error is checked again, not lost"""
+    sub = _submitter(tmp_path)
+    first = _polling_pool(tmp_path, pools, sub, classes=[_class("cpu-a")])
+    first.bind(lambda job, outcome: None)
+    first._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    first._write()
+    first.close()
+    second = _polling_pool(tmp_path, pools, sub, Recording(), classes=[_class("cpu-b")])
+    reported, failed = [], []
+    second.bind(lambda job, outcome: reported.append(job))
+    jobs = _round(sub, tasks, [1])
+    take = second.pool.take
+
+    def failing(*args, **kwargs):
+        if not failed:
+            failed.append(args)
+            raise OSError(errno.EIO, "Input/output error")
+        return take(*args, **kwargs)
+
+    second.pool.take = failing
+    second._queue_jobs(jobs, handle=None)
+    wake = _FakeWake(second, monkeypatch, 90.0, [(40.0, lambda: _settle_open(second))])
+    second._follow_loop()
+    assert failed and wake.events == []
+    assert reported == jobs
+
+
+def test_dependent_calls_each_restart_the_short_waits(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """A chain of 1 s calls, each submitted when the one before it is reported, waits no full
+    interval at any step."""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    chain = _round(sub, tasks, [1, 2, 3, 4])
+    reported = []
+
+    def report(job, outcome):
+        reported.append(wake.now)
+        if chain:
+            pool.submit([chain.pop(0)])
+            wake.events.append((wake.now + 1.0, lambda: _settle_open(pool)))
+
+    pool.bind(report)
+    pool.submit([chain.pop(0)])
+    wake = _FakeWake(pool, monkeypatch, 60.0, [(1.0, lambda: _settle_open(pool))])
+    pool._follow_loop()
+    assert reported == [1.75, 3.5, 5.25, 7.0]
+
+
+def test_a_settled_ticket_restarts_the_short_waits(tmp_path, tasks, pools, monkeypatch):
+    """While other tickets run, an outcome read restarts the waits at ``first_poll_s``"""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub, classes=[_class(quantum_jobs=1)])
+    pool.bind(lambda job, outcome: None)
+    pool.submit(_round(sub, tasks, [1, 2]))
+
+    def settle_one():
+        t = next(iter(pool._tickets.values()))
+        _settle_ticket(pool.root, t.queue, t.digest, fault=NOT_CONTENT)
+
+    wake = _FakeWake(pool, monkeypatch, 14.0, [(5.0, settle_one)])
+    pool._follow_loop()
+    assert wake.waits == [0.25, 0.5, 1.0, 2.0, 4.0, 0.25, 0.5, 1.0, 2.0, 4.0]
+
+
+def test_a_ticket_seen_claimed_restarts_the_short_waits(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """An idle worker claims a ticket 28 s after it was written and runs it for 3 s: the poll that
+    first sees the claim, at 30 s, restarts the waits, and the outcome is read at 31.75 s. The
+    claims are listed only until every ticket followed has been seen claimed."""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    reported, listed = [], []
+    pool.bind(lambda job, outcome: reported.append(wake.now))
+    pool.submit(_round(sub, tasks, [1]))
+    claims = []
+
+    def claim():
+        [t] = pool._tickets.values()
+        claims.append(raw.take(t.queue, t.digest))
+
+    def settle():
+        [taken] = claims
+        [entry] = taken.open_jobs()
+        attempt = taken.current(entry)[1]["attempt"]
+        taken.outcome(entry, attempt, "failed", fault=NOT_CONTENT)
+        taken.release()
+
+    claimed = pool.pool.claimed
+
+    def recording(queue):
+        listed.append(wake.now)
+        return claimed(queue)
+
+    pool.pool.claimed = recording
+    with _raw(pool.root) as raw:
+        wake = _FakeWake(pool, monkeypatch, 60.0, [(28.0, claim), (31.0, settle)])
+        pool._follow_loop()
+    assert reported == [31.75]
+    assert listed == [0.0, 0.25, 0.75, 1.75, 3.75, 7.75, 15.75, 30.0]
+
+
+def test_a_ticket_claimed_again_restarts_the_short_waits(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """A ticket whose claim was released (a drained worker) and which another worker claims a while
+    later is seen claimed again: its 3 s call, ended at 91 s, is read at 91.75 s."""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    reported, claims = [], []
+    pool.bind(lambda job, outcome: reported.append(wake.now))
+    pool.submit(_round(sub, tasks, [1]))
+
+    def claim():
+        [t] = pool._tickets.values()
+        claims.append(raw.take(t.queue, t.digest))
+
+    events = [
+        (1.0, claim),
+        (2.0, lambda: claims.pop().release()),
+        (88.0, claim),
+        (91.0, lambda: (claims.pop().release(), _settle_open(pool))),
+    ]
+    with _raw(pool.root) as raw:
+        wake = _FakeWake(pool, monkeypatch, 120.0, events)
+        pool._follow_loop()
+    assert reported == [91.75]
+
+
+def test_a_worker_seen_ready_restarts_the_short_waits(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """A worker that starts slowly runs its first job with the waits already at ``poll_s``: the
+    poll that finds its ready mark takes them from ``first_poll_s`` again."""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub, Pending())
+    reported = []
+    pool.bind(lambda job, outcome: reported.append(wake.now))
+    pool.submit(_round(sub, tasks, [1]))
+
+    def ready():
+        [token] = pool._started
+        pool.pool.write_worker_record(token, "ready.json", {"token": token})
+
+    events = [(50.0, ready), (61.0, lambda: _settle_open(pool))]
+    wake = _FakeWake(pool, monkeypatch, 90.0, events)
+    pool._follow_loop()
+    assert reported == [61.75]
+
+
+def test_a_submission_scales_the_workers_at_once(tmp_path, tasks, pools, monkeypatch):
+    """A job submitted between two scalings, while the follower takes its short waits for another
+    ticket, has its worker asked for at once, not at the next ``poll_s``."""
+    sub = _submitter(tmp_path)
+    started = []
+
+    class Starts(Recording):
+        def start(self, cls, n):
+            started.append((wake.now, cls.name))
+            return []
+
+    pool = _polling_pool(
+        tmp_path, pools, sub, Starts(), classes=[_class("cpu"), _class("other")]
+    )
+    pool.bind(lambda job, outcome: None)
+    pool._follow_key("other", "0" * 64, ("c", "f"), None)
+    wake = _FakeWake(
+        pool,
+        monkeypatch,
+        29.0,
+        [(5.0, lambda: pool.submit(_round(sub, tasks, [1])))],
+    )
+    pool._follow_loop()
+    assert started == [(0.0, "other"), (5.0, "cpu"), (5.0, "other")]
+
+
+def test_a_short_call_beside_a_long_one_is_read_soon(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """A ticket written while the waits are at ``poll_s`` for a long call restarts them."""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    reported = []
+    pool.bind(lambda job, outcome: reported.append(wake.now))
+    pool._follow_key("cpu", "0" * 64, ("c", "f"), None)
+
+    def settle():
+        [t] = [t for t in pool._tickets.values() if t.digest != "0" * 64]
+        _settle_ticket(pool.root, t.queue, t.digest, fault=NOT_CONTENT)
+
+    events = [(100.0, lambda: pool.submit(_round(sub, tasks, [1]))), (101.0, settle)]
+    wake = _FakeWake(pool, monkeypatch, 130.0, events)
+    pool._follow_loop()
+    assert reported == [101.75]
+
+
+def test_the_hold_marks_are_listed_once_per_poll_interval(tmp_path, pools, monkeypatch):
+    pool = _polling_pool(tmp_path, pools, _submitter(tmp_path))
+    pool._follow_key("cpu", "0" * 64, ("c", "f"), None)
+    pool._held[("cpu", "label")] = "held"
+    listed = []
+
+    def holds(queue, epoch):
+        listed.append(wake.now)
+        return {"label": 1}
+
+    pool.pool.holds = holds
+    wake = _FakeWake(pool, monkeypatch, 90.0)
+    pool._follow_loop()
+    assert listed == [0.0, 30.0, 60.0]
+
+
+def test_a_good_listing_ends_the_interval_of_the_last_failure(tmp_path, tasks, pools):
+    """A listing that fails soon after a good one is counted at once, however recently an earlier
+    failure was."""
+    sub = _submitter(tmp_path)
+    substrate = Recording()
+    pool = _polling_pool(
+        tmp_path, pools, sub, substrate, faults=FaultBudgets(listing_failures=2)
+    )
+    pool.bind(lambda job, outcome: None)
+    pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    pool._write()
+    good = substrate.live
+
+    def failing():
+        raise OSError("squeue: error: Socket timed out")
+
+    for now, live in ((0.0, failing), (10.0, good), (20.0, failing), (50.0, failing)):
+        assert "cpu" not in pool._broken
+        substrate.live = live
+        pool._scale(now)
+    assert "cpu" in pool._broken
+
+
+def test_a_class_with_work_is_not_idle(tmp_path, tasks, pools):
+    """The wait before an idle class's workers are stopped starts again after it had work, also
+    work queued and settled while the workers could not be listed."""
+    from types import SimpleNamespace
+
+    sub = _submitter(tmp_path)
+    idle = [SimpleNamespace(token="a" * 32, worker_class="cpu", ended=None)]
+    substrate = Recording(idle)
+    settings = _settings(poll_s=30.0, idle_polls=3)
+    pool = _polling_pool(tmp_path, pools, sub, substrate, settings=settings)
+    pool.bind(lambda job, outcome: None)
+    pool._ready.add("a" * 32)
+    good = substrate.live
+
+    def failing():
+        raise OSError("squeue: error: Socket timed out")
+
+    def work(now):
+        """A job queued before the scaling at ``now`` and read as settled after it"""
+        pool._queue_jobs(_round(sub, tasks, [now]), handle=None)
+        pool._write()
+        pool._scale(float(now))
+        _settle_open(pool)
+        pool._poll(now + 1.0, scale=False)
+
+    pool._scale(0.0)
+    work(50)
+    pool._scale(80.0)  # idle again from here
+    assert substrate.stopped == []
+    substrate.live = failing
+    work(110)
+    substrate.live = good
+    pool._scale(145.0)  # and from here
+    pool._scale(204.0)
+    assert substrate.stopped == []
+    pool._scale(205.0)
+    assert substrate.stopped == idle
+
+
+def test_a_worker_seen_ready_while_the_listing_fails_restarts_the_short_waits(
+    tmp_path, tasks, pools, monkeypatch
+):
+    sub = _submitter(tmp_path)
+    substrate = Pending()
+    pool = _polling_pool(tmp_path, pools, sub, substrate)
+    reported = []
+    pool.bind(lambda job, outcome: reported.append(wake.now))
+    pool.submit(_round(sub, tasks, [1]))
+
+    def fail():
+        raise OSError("squeue: error: Socket timed out")
+
+    def ready():
+        [token] = pool._started
+        pool.pool.write_worker_record(token, "ready.json", {"token": token})
+
+    events = [
+        (10.0, lambda: setattr(substrate, "live", fail)),
+        (50.0, ready),
+        (61.0, lambda: _settle_open(pool)),
+    ]
+    wake = _FakeWake(pool, monkeypatch, 90.0, events)
+    pool._follow_loop()
+    assert reported == [61.75]
+
+
+def test_the_workers_are_listed_once_per_poll_interval(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """The short waits only read outcomes: the workers are listed every ``poll_s``, also while
+    tickets settle, and with no progress the follower settles at one poll per ``poll_s``.
+    """
+    sub = _submitter(tmp_path)
+    listed = []
+
+    class Listed(Recording):
+        def live(self):
+            listed.append(wake.now)
+            return []
+
+    pool = _polling_pool(
+        tmp_path, pools, sub, Listed(), classes=[_class(quantum_jobs=1)]
+    )
+    pool.bind(lambda job, outcome: None)
+    pool._queue_jobs(_round(sub, tasks, list(range(12))), handle=None)
+
+    def settle_one():
+        t = next(iter(pool._tickets.values()))
+        _settle_ticket(pool.root, t.queue, t.digest, fault=NOT_CONTENT)
+
+    events = [(4.0 * n, settle_one) for n in range(1, 12)]  # the last job never ends
+    wake = _FakeWake(pool, monkeypatch, 210.0, events)
+    listings = []
+    settled = pool.pool.settled
+
+    def recording(queue):
+        listings.append(wake.now)
+        return settled(queue)
+
+    pool.pool.settled = recording
+    pool._follow_loop()
+    assert listed == [0.0, 30.0, 60.0, 90.0, 120.0, 150.0, 180.0]
+    assert [t for t in listings if t > 90.0] == [120.0, 150.0, 180.0]
+    # 7 = ceil(log2(poll_s / first_poll_s)) short waits after the put and after each settle
+    assert len(listings) <= 7 * 12 + len(listed)
+
+
+def test_a_follower_with_no_ticket_takes_no_short_waits(tmp_path, pools, monkeypatch):
+    pool = _polling_pool(tmp_path, pools, _submitter(tmp_path))
+    wake = _FakeWake(pool, monkeypatch, 90.0)
+    pool._follow_loop()
+    assert wake.waits == [30.0, 30.0, 30.0]
+
+
+def test_a_full_queues_next_ticket_is_written_after_a_settle(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """Under ``max_queued_jobs`` a settled ticket's room is filled one short wait later"""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(
+        tmp_path,
+        pools,
+        sub,
+        settings=_settings(poll_s=30.0, max_queued_jobs=1),
+    )
+    pool.bind(lambda job, outcome: None)
+    pool.submit(_round(sub, tasks, [1, 2]))
+    puts = []
+    put = pool.pool.put
+
+    def recording(queue, ticket):
+        puts.append(wake.now)
+        return put(queue, ticket)
+
+    pool.pool.put = recording
+    wake = _FakeWake(pool, monkeypatch, 5.0, [(1.0, lambda: _settle_open(pool))])
+    pool._follow_loop()
+    assert puts == [0.0, 2.0]
+
+
+@pytest.mark.parametrize(
+    "jobs, max_queued, sizes",
+    [
+        (40, 16, [8] * 5),
+        (40, 20, [8] * 5),  # never the part of a quantum that is left
+        (19, 16, [8, 8, 3]),
+        (10, 4, [4, 4, 2]),  # a queue that never holds a quantum is still written
+        (3, None, [3]),
+    ],
+)
+def test_a_full_queue_is_refilled_in_whole_tickets(
+    tmp_path, tasks, pools, monkeypatch, jobs, max_queued, sizes
+):
+    """Jobs settling one at a time, each read before the next, leave the waiting jobs of a full
+    queue in tickets of ``quantum_jobs``, not one job each; every job is written and reported.
+    """
+    sub = _submitter(tmp_path)
+    settings = _settings(poll_s=30.0, max_queued_jobs=max_queued)
+    pool = _polling_pool(tmp_path, pools, sub, settings=settings)
+    reported, written = [], []
+    pool.bind(lambda job, outcome: reported.append(job))
+    put = pool.pool.put
+
+    def recording(queue, ticket):
+        written.append(len(ticket.jobs))
+        return put(queue, ticket)
+
+    pool.pool.put = recording
+    pool.submit(_round(sub, tasks, list(range(jobs))))
+    events = [(2.0 * n, lambda: _settle_one(pool)) for n in range(1, jobs + 1)]
+    wake = _FakeWake(pool, monkeypatch, 2.0 * jobs + 30.0, events)
+    pool._follow_loop()
+    assert written == sizes
+    assert len(reported) == jobs and wake.events == []
+
+
+def test_a_failed_ticket_write_waits_for_the_poll_interval(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """A queue whose ticket write failed is written again a ``poll_s`` later, not on the short
+    waits another queue's ticket brings."""
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    pool.bind(lambda job, outcome: None)
+    pool._follow_key("cpu#b", "0" * 64, ("c", "f"), None)
+    pool.submit(_round(sub, tasks, [1]))
+    tried = []
+
+    def failing(queue, ticket):
+        tried.append(wake.now)
+        raise OSError("No space left on device")
+
+    pool.pool.put = failing
+    wake = _FakeWake(pool, monkeypatch, 90.0)
+    pool._follow_loop()
+    assert tried == [0.0, 30.0, 60.0]
+
+
+def test_first_poll_s_is_refused_above_poll_s():
+    both = r"first_poll_s \(6.0\) .* poll_s \(5.0\)"
+    with pytest.raises(ValueError, match=both):
+        _settings(poll_s=5.0, first_poll_s=6.0)
+    with pytest.raises(ValueError, match=both):
+        attrs.evolve(_settings(poll_s=10.0, first_poll_s=6.0), poll_s=5.0)
+    assert _settings(poll_s=5.0).first_poll_s == 0.25
+    assert _settings(poll_s=0.05).first_poll_s == 0.05  # the default never exceeds it
+
+
+def test_wakes_do_not_shorten_the_bounds_counted_in_polls(tmp_path, tasks, pools):
+    """An idle class's workers are stopped after ``idle_polls`` polls of ``poll_s``, and a class is
+    broken by ``listing_failures`` listings failing ``poll_s`` apart, however often submissions
+    wake the follower meanwhile."""
+    from types import SimpleNamespace
+
+    sub = _submitter(tmp_path)
+    idle = [SimpleNamespace(token="a" * 32, worker_class="cpu", ended=None)]
+    substrate = Recording(idle)
+    pool = _polling_pool(
+        tmp_path,
+        pools,
+        sub,
+        substrate,
+        settings=_settings(poll_s=30.0, idle_polls=3),
+        faults=FaultBudgets(listing_failures=3),
+    )
+    pool.bind(lambda job, outcome: None)
+    pool._ready.add("a" * 32)
+    for now in range(60):
+        pool._scale(float(now))
+    assert substrate.stopped == []
+    pool._scale(60.0)
+    assert substrate.stopped == idle
+
+    pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
+
+    pool._write()
+
+    def failing():
+        raise OSError("squeue: error: Socket timed out")
+
+    substrate.live = failing
+    for now in range(100, 160):
+        pool._scale(float(now))
+    assert "cpu" not in pool._broken
+    pool._scale(160.0)
+    assert "cpu" in pool._broken
+
+
+def test_a_write_streak_counts_one_failure_per_poll_interval(
+    tmp_path, tasks, pools, monkeypatch
+):
+    sub = _submitter(tmp_path)
+    settings = _settings(poll_s=30.0, start_deadline_s=1.0, start_deadline_failures=3)
+    pool = _polling_pool(tmp_path, pools, sub, settings=settings)
+    pool.bind(lambda job, outcome: None)
+    wake = _FakeWake(pool, monkeypatch, 0.0)
+
+    def failing(queue, ticket):
+        raise OSError("Read-only file system")
+
+    pool.pool.put = failing
+    pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
+    for wake.now in range(60):
+        pool._write()
+    assert "cpu" not in pool._broken
+    wake.now = 60.0
+    pool._write()
+    assert "cpu" in pool._broken

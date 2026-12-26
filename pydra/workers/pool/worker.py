@@ -5,9 +5,10 @@ one worker of a class. It refuses to start when the pool's lease settings differ
 staleness field (`EXIT_SETTINGS`) or the hardware does not match the class (`EXIT_HARDWARE`), then
 writes ``ready.json``, claims tickets of the class's queues, loads each ticket's residency once,
 runs its jobs through ``Job.run`` (in calls of at most ``batch`` jobs for Python tasks declared
-``batched``), and settles each job's sample and outcome. It exits after ``idle_polls`` empty polls,
-on SIGTERM once finished jobs are settled and the rest released, after ``orphan_after_s`` without a
-live coordinator, and recycles (`EXIT_RECYCLE`) after an expired call or a dead beater.
+``batched``), and settles each job's sample and outcome. It exits after ``idle_polls`` empty polls
+of ``poll_s``, on SIGTERM once finished jobs are settled and the rest released, after
+``orphan_after_s`` without a live coordinator, and recycles (`EXIT_RECYCLE`) after an expired call
+or a dead beater.
 """
 
 from __future__ import annotations
@@ -954,8 +955,11 @@ class Worker:
         quantum_jobs, quantum_s = self.cls.quantum_jobs, self.cls.quantum_s
         current: str | None = None
         spent, began, idle = 0, time.monotonic(), 0
+        # the short waits after a claim subdivide a ``poll_s``: ``left`` of it is still to wait
+        waits, left = self.settings.polling(), 0.0
         self._orphan_since = None
         while not self.stop.is_set() and self.recycle is None:
+            polled = time.monotonic()
             if not self._refresh():
                 return EXIT_FAULTS
             if self.substrate and self._orphaned():
@@ -980,10 +984,15 @@ class Worker:
             if not held:
                 current = None
                 self.polls += 1
-                idle += 1
-                if idle >= self.settings.idle_polls:
-                    break
-                self.stop.wait(self.settings.poll_s)
+                if left <= 0:
+                    idle += 1
+                    if idle >= self.settings.idle_polls:
+                        break
+                    left = self.settings.poll_s
+                cost = time.monotonic() - polled
+                wait = min(max(waits.next_wait(), self.settings.cost_wait(cost)), left)
+                left -= wait
+                self.stop.wait(wait)
                 continue
             if (
                 not self._refresh()
@@ -1002,7 +1011,7 @@ class Worker:
                     self._release(claim)
                 self.stop.wait(self.settings.poll_s)
                 continue
-            idle = 0
+            idle, waits, left = 0, self.settings.polling(), 0.0
             queue = held[0].queue
             if queue != current or prefer is None:
                 current, spent, began = queue, 0, time.monotonic()

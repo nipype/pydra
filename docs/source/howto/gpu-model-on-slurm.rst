@@ -151,7 +151,7 @@ a node that can call ``sbatch`` (a compute node of an allocation, not a login no
 Each job is placed on a class at submission, written into a queue of the pool as part of a ticket,
 claimed by a worker and run there; its result is published to the store and read back by the
 submitting process. ``pool.close()`` cancels the workers' Slurm jobs. A worker also exits by itself
-after ``idle_polls`` polls with nothing to claim, and after ``orphan_after_s`` with no live
+after ``idle_polls`` polls of ``poll_s`` with nothing to claim, and after ``orphan_after_s`` with no live
 coordinator.
 
 
@@ -220,8 +220,18 @@ Settings that matter on a cluster
     refuses a root whose measured delay is larger. ``stale_after`` must exceed two renewals plus
     this delay; a worker that dies is taken over ``stale_after`` after its last heartbeat.
 ``PoolSettings.poll_s``
-    How often the coordinator lists the queues and the Slurm queue (one ``squeue`` per poll for the
-    whole process).
+    The longest wait between two polls: the coordinator's of the queues and the Slurm queue (one
+    ``squeue`` per ``poll_s`` for the whole process), and an idle worker's for a claim. The
+    coordinator polls the queues sooner after it writes a ticket, first sees one claimed or reads an
+    outcome, from ``PoolSettings.first_poll_s`` doubling back up to ``poll_s``; so does a worker
+    after the tickets it claimed have run. A worker idle for longer than ``poll_s`` may
+    still take up to ``poll_s`` to notice a new ticket, so the first call after a pause can wait that
+    long before it starts.
+``PoolSettings.poll_cost_factor``
+    The least wait between two polls, as a multiple of the seconds the last one spent on its
+    listings, up to ``poll_s``: on a long run, whose listings grow, the polls space themselves out.
+    The default, 20, holds the listings to about 5 % of a process's time. A submission is written at
+    once, and leaves the listings until then.
 ``WorkerClass.quantum_jobs`` and ``quantum_s``
     How long a worker serving several models stays on one before yielding to the queue whose work
     has waited longest.

@@ -156,24 +156,32 @@ The coordinator
    pool's ``Fit``); a job that fits no class is failed at once with its reasons.
 3. **Follow or put.** A job already held by a live ticket (a predecessor's, on resume) is followed,
    not put again. Otherwise its payload is written, then its ticket, then its slot in the queue's
-   index, at most ``max_queued_jobs`` unsettled jobs per queue; the rest wait in the process and
-   are written as tickets settle.
-4. **Scale.** Each poll the coordinator lists its substrate's workers and starts the ones each
-   class's waiting jobs want, while the substrate allows. A worker that leaves without a ready mark
-   is a failed start; the class backs off. It is broken, and its jobs are held with the latest
-   start error, after ``start_failures`` failed starts in a row, or at a failed start once the
-   streak has ``start_deadline_failures`` failures and ``start_deadline_s`` has passed since its
-   first, with no worker of the class live. A streak ends when the class has no waiting jobs. A
-   ticket write that fails puts its jobs back to wait for the next write, and a queue's writes
-   failing by the same rule break its class too; a job its codec cannot encode is ``Failed`` on its
-   own. ``WarmPool.release_hold``, or a ``retry`` of a held job, lifts the break with a fresh
-   streak. Each failed start, listing, write or encoding, and each broken or released class, is a
-   pool event: a ``pydra.pool`` log record whose ``event`` attribute names it.
+   index, at most ``max_queued_jobs`` unsettled jobs per queue; the rest wait in the process, and a
+   ticket of them is written once settled jobs leave room for ``quantum_jobs`` (or for all that
+   wait, or the whole queue, when that is fewer).
+4. **Scale.** Every ``poll_s``, and when jobs are submitted, the coordinator lists its substrate's
+   workers and starts the ones each class's waiting jobs want, while the substrate allows. A worker
+   that leaves without a ready mark is a failed start; the class backs off. While the ready mark of
+   a worker that left cannot be read, its class starts no other. A class is broken, and its
+   jobs are held with the latest start error, after ``start_failures`` failed starts in a row, or
+   at a failed start once the streak has ``start_deadline_failures`` failures and
+   ``start_deadline_s`` has passed since its first, with no worker of the class live. A streak ends
+   when the class has no waiting jobs. A ticket write that fails puts its jobs back to wait for the
+   next write, and a queue's writes failing by the same rule break its class too; a job its codec
+   cannot encode is ``Failed`` on its own. ``WarmPool.release_hold``, or a ``retry`` of a held job,
+   lifts the break with a fresh streak. Each failed start, listing, write or encoding, and each
+   broken or released class, is a pool event: a ``pydra.pool`` log record whose ``event`` attribute
+   names it.
 5. **Settle.** Each poll it lists ``settled/`` of each queue and reads a ticket's outcomes only
    when its count moved, reporting each job's newest outcome: a ``done`` job's result is read back
    from the store, or, for a pool made with ``by_reference=True``, the job's commit record
    (``_committed.json``) is read and the ``Committed`` naming its entry reported, without reading
-   the entry.
+   the entry. A job whose newest outcome is a file that is still not an outcome record at a second
+   poll is ``Failed`` with a ``MalformedOutcome`` fault naming the file (``UnknownOutcome`` when its
+   kind is one this version does not know); submitted again, it gets a new ticket. What a poll cannot
+   read (a queue's marks, claims or holds, a ticket, an outcome, a job's generations, a worker's
+   ready mark) is read again at the next poll and holds up nothing else. The error is logged
+   (``poll_failed``), and again each ``stale_after`` while it lasts.
 6. **Close.** ``close`` writes the epoch's ``ended`` mark and, when the coordinator still holds the
    newest epoch, stops the workers its substrate lists.
 
@@ -200,7 +208,7 @@ The worker
 4. **Run** each job under the attempt of its newest generation, with the claim as its
    de-duplication lease, proved before the result is published to the store.
 5. **Settle** each job as it finishes: its sample, its outcome, the ticket's settled mark.
-6. **Exit** after ``idle_polls`` empty polls; on SIGTERM after settling the finished jobs and
+6. **Exit** after ``idle_polls`` empty polls of ``poll_s``; on SIGTERM after settling the finished jobs and
    releasing the rest; when started by a substrate, after ``orphan_after_s`` with no live
    coordinator; and recycling (exit 5) after a call's deadline passed or the beater died. Resident
    state is closed on exit, process groups included.

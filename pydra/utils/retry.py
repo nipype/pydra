@@ -71,6 +71,7 @@ class Tries:
         self._backoff, self._end = backoff, end
         self._clock, self._sleep, self._rng = clock, sleep, rng
         self._n = -1
+        self._wait = backoff.first
 
     def __iter__(self) -> "Tries":
         return self
@@ -91,7 +92,8 @@ class Tries:
         self._n = max(self._n, 0)
         if self.last:
             return None
-        wait = min(self._backoff.first * 2**self._n, self._backoff.cap)
+        wait = min(self._wait, self._backoff.cap)
+        self._wait = 2 * wait
         if self._backoff.jitter:
             wait *= self._rng()
         if self._end is not None:

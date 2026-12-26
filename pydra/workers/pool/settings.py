@@ -5,6 +5,7 @@ from __future__ import annotations
 import attrs
 
 from pydra.engine.lease import LeaseSettings
+from pydra.utils.retry import Backoff, Tries
 
 __all__ = ["PoolSettings"]
 
@@ -19,6 +20,14 @@ def _positive(_inst, attribute, value) -> None:
         raise ValueError(f"{attribute.name} must be positive, not {value!r}")
 
 
+def _within_poll_s(inst, attribute, value) -> None:
+    if value > inst.poll_s:
+        raise ValueError(
+            f"{attribute.name} ({value!r}) must not exceed poll_s ({inst.poll_s!r}): "
+            "lower it with poll_s"
+        )
+
+
 @attrs.frozen
 class PoolSettings:
     """How a pool's processes poll, wait and bound calls. Each default and its derivation is
@@ -29,9 +38,20 @@ class PoolSettings:
     lease : LeaseSettings
         The pool's lease settings; a worker whose staleness fields differ refuses to start.
     poll_s : float
-        Seconds between claim attempts while nothing is claimable.
+        Most seconds between two polls: a worker's for a claim, the coordinator's for outcomes. The
+        coordinator lists the workers and the stop mark is looked for this often. A worker with
+        nothing to claim for longer than this may take up to ``poll_s`` to notice a new ticket.
+    first_poll_s : float
+        Seconds to the first poll after progress, doubled at each poll up to ``poll_s``; default
+        0.25, or ``poll_s`` when that is less. Progress is, for a worker, a ticket claimed and run;
+        for the coordinator, a ticket written, first seen claimed or settling a job, or a worker
+        first seen ready.
+    poll_cost_factor : float
+        A wait is at least this many times the seconds the last poll spent on its listings, up to
+        ``poll_s``: a process lists for about ``1 / poll_cost_factor`` of its time. A submission
+        is written at once, and leaves the listings until then.
     idle_polls : int
-        Empty polls after which a worker exits.
+        Polls of ``poll_s`` with nothing to claim after which a worker exits.
     orphan_after_s : float
         Seconds without a live coordinator after which a substrate's worker exits.
     call_timeout : float, optional
@@ -44,6 +64,7 @@ class PoolSettings:
         Seconds a coordinator waits for another live one before ``PoolBusy``; None: no bound.
     max_queued_jobs : int, optional
         Tickets' jobs per queue not yet settled; None: 4 x ``quantum_jobs`` x ``max_workers``.
+        Under ``quantum_jobs`` x ``max_workers``, a worker may wait for a ticket while others run.
     target_wall_s : float
         Seconds a queue's waiting jobs should take with the workers scaling starts.
     unmeasured_workers : int
@@ -79,6 +100,8 @@ class PoolSettings:
 
     lease: LeaseSettings = attrs.field(factory=LeaseSettings)
     poll_s: float = attrs.field(default=5.0, validator=_positive)
+    first_poll_s: float = attrs.field(validator=[_positive, _within_poll_s])
+    poll_cost_factor: float = attrs.field(default=20.0, validator=_positive)
     idle_polls: int = attrs.field(default=12, validator=_positive)
     orphan_after_s: float = attrs.field(default=600.0, validator=_positive)
     call_timeout: float | None = attrs.field(default=None, validator=_positive)
@@ -98,6 +121,18 @@ class PoolSettings:
     probe_gain: float = attrs.field(default=0.05, validator=_fraction)
     by_reference: bool = False
     store: dict | None = None
+
+    @first_poll_s.default
+    def _first_poll_s(self) -> float:
+        return min(0.25, self.poll_s)
+
+    def polling(self) -> Tries:
+        """The waits between polls after progress: ``first_poll_s``, doubling up to ``poll_s``."""
+        return Backoff(first=self.first_poll_s, cap=self.poll_s).tries()
+
+    def cost_wait(self, cost: float) -> float:
+        """The least seconds between a poll whose listings took ``cost`` seconds and the next."""
+        return min(self.poll_cost_factor * cost, self.poll_s)
 
     def to_json(self) -> dict:
         record = attrs.asdict(self, recurse=False)
