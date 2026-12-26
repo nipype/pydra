@@ -1,7 +1,9 @@
 """Generated reader shapes against an independent oracle (`state_oracle`): every shape
 gives the oracle's elements and values, or is refused with a `PydraStateError` whose
-reason is on the allowlist"""
+reason is on the allowlist. The shapes of one choice of upstreams are one test and share a
+cache, so each upstream job runs once."""
 
+import itertools
 import re
 
 import pytest
@@ -34,12 +36,10 @@ ALLOWED_REFUSALS = {
     ),
 }
 
-SHAPES = [
-    (chosen, mode, data)
-    for chosen, mode in oracle.shapes()
-    for data in oracle.DATA
-    if oracle.expected(chosen, mode, oracle.DATA[data]) is not None
-]
+MODES = {
+    chosen: [mode for _, mode in group]
+    for chosen, group in itertools.groupby(oracle.shapes(), key=lambda shape: shape[0])
+}
 
 
 def _flatten(value):
@@ -80,16 +80,30 @@ def _run(task, cache):
         return sorted(_flatten(out))
 
 
-@pytest.mark.parametrize(
-    "chosen, mode, data", SHAPES, ids=["-".join((*c, m, d)) for c, m, d in SHAPES]
-)
-def test_shape_matches_oracle_or_is_refused(chosen, mode, data, tmp_path):
-    rs = oracle.DATA[data]
-    task = oracle.build(chosen, mode, "Sweep_" + "_".join(chosen) + "_" + mode)(r=rs)
-    got = _run(task, tmp_path / "cache")
+def _mismatch(chosen, mode, rs, cache) -> str | None:
+    """Why the shape neither matches the oracle nor is refused as allowed, None if it does"""
     want = oracle.expected(chosen, mode, rs)
+    if want is None:  # not a valid request
+        return None
+    task = oracle.build(chosen, mode, "Sweep_" + "_".join(chosen) + "_" + mode)(r=rs)
+    got = _run(task, cache)
     if isinstance(got, PydraStateError):
-        assert any(p.search(str(got)) for p in ALLOWED_REFUSALS.values()), str(got)
-    else:
-        assert want != oracle.REFUSE, "a request the oracle refuses ran"
-        assert got == want
+        allowed = any(p.search(str(got)) for p in ALLOWED_REFUSALS.values())
+        return None if allowed else f"refused: {got}"
+    if want == oracle.REFUSE:
+        return "a request the oracle refuses ran"
+    return None if got == want else f"got {got}, want {want}"
+
+
+@pytest.mark.parametrize("chosen", MODES, ids="-".join)
+def test_shapes_match_oracle_or_are_refused(chosen, tmp_path):
+    wrong = {}
+    for mode, (data, rs) in itertools.product(MODES[chosen], oracle.DATA.items()):
+        try:
+            why = _mismatch(chosen, mode, rs, tmp_path / "cache")
+        except Exception as error:
+            error.add_note(f"in shape {'-'.join((*chosen, mode, data))}")
+            raise
+        if why is not None:
+            wrong[f"{mode}-{data}"] = why
+    assert not wrong
