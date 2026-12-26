@@ -47,7 +47,8 @@ class PoolSettings:
         first seen ready.
     poll_cost_factor : float
         A wait is at least this many times the seconds the last poll spent on its listings, up to
-        ``poll_s``: a process lists for about ``1 / poll_cost_factor`` of its time.
+        ``poll_s``: a process lists for about ``1 / poll_cost_factor`` of its time. A submission
+        is written at once, and leaves the listings until then.
     idle_polls : int
         Polls of ``poll_s`` with nothing to claim after which a worker exits.
     orphan_after_s : float
@@ -128,10 +129,9 @@ class PoolSettings:
         """The waits between polls after progress: ``first_poll_s``, doubling up to ``poll_s``."""
         return Backoff(first=self.first_poll_s, cap=self.poll_s).tries()
 
-    def poll_wait(self, waits: Tries, cost: float) -> float:
-        """The seconds to the next poll: the next of ``waits`` (`polling`), or
-        ``poll_cost_factor`` times the last poll's ``cost`` in seconds when longer."""
-        return min(max(waits.next_wait(), self.poll_cost_factor * cost), self.poll_s)
+    def cost_wait(self, cost: float) -> float:
+        """The least seconds between a poll whose listings took ``cost`` seconds and the next."""
+        return min(self.poll_cost_factor * cost, self.poll_s)
 
     def to_json(self) -> dict:
         record = attrs.asdict(self, recurse=False)

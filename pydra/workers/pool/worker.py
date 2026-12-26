@@ -990,7 +990,7 @@ class Worker:
                         break
                     left = self.settings.poll_s
                 cost = time.monotonic() - polled
-                wait = min(self.settings.poll_wait(waits, cost), left)
+                wait = min(max(waits.next_wait(), self.settings.cost_wait(cost)), left)
                 left -= wait
                 self.stop.wait(wait)
                 continue

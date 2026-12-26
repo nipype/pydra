@@ -2747,6 +2747,7 @@ def _costing(wake, seconds, call):
     return costing
 
 
+@pytest.mark.parametrize("listing", ["settled", "claimed", "fenced"])
 @pytest.mark.parametrize(
     "cost, waits",
     [
@@ -2755,19 +2756,60 @@ def _costing(wake, seconds, call):
     ],
 )
 def test_a_wait_is_at_least_a_multiple_of_what_the_last_poll_listed(
-    tmp_path, tasks, pools, monkeypatch, cost, waits
+    tmp_path, tasks, pools, monkeypatch, listing, cost, waits
 ):
     """The waits after a ticket start at ``poll_cost_factor`` times the seconds the last poll spent
-    listing; the seconds it spent writing the ticket do not count."""
+    listing marks, claims or epochs; the seconds it spent writing the ticket do not count.
+    """
     sub = _submitter(tmp_path)
     settings = _settings(poll_s=30.0, poll_cost_factor=20.0)
     pool = _polling_pool(tmp_path, pools, sub, settings=settings)
     pool._queue_jobs(_round(sub, tasks, [1]), handle=None)
     wake = _FakeWake(pool, monkeypatch, 60.0)
     pool.pool.put = _costing(wake, 9.0, pool.pool.put)
-    pool.pool.settled = _costing(wake, cost, pool.pool.settled)
+    setattr(pool.pool, listing, _costing(wake, cost, getattr(pool.pool, listing)))
     pool._follow_loop()
     assert wake.waits[: len(waits)] == waits
+
+
+def test_a_submission_does_not_bring_the_listings_forward(
+    tmp_path, tasks, pools, monkeypatch
+):
+    """A job submitted before the last poll's cost allows another listing is written, and its worker
+    asked for, at once; the marks and claims are listed when the bound is reached."""
+    sub = _submitter(tmp_path)
+    starts, puts, listed = [], [], []
+
+    class Starts(Recording):
+        def start(self, cls, n):
+            starts.append(wake.now)
+            return []
+
+    settings = _settings(poll_s=30.0, poll_cost_factor=20.0)
+    pool = _polling_pool(tmp_path, pools, sub, Starts(), settings=settings)
+    pool.bind(lambda job, outcome: None)
+    pool._follow_key("cpu", "0" * 64, ("c", "f"), None)
+    first, second = _round(sub, tasks, [1, 2])
+    events = [
+        (3.0, lambda: pool.submit([first])),
+        (4.0, lambda: pool.submit([second])),
+    ]
+    wake = _FakeWake(pool, monkeypatch, 25.0, events)
+
+    def timed(record, call):
+        def timing(*args, **kwargs):
+            record.append(wake.now)
+            return call(*args, **kwargs)
+
+        return timing
+
+    pool.pool.put = timed(puts, pool.pool.put)
+    pool.pool.settled = timed(listed, _costing(wake, 0.5, pool.pool.settled))
+    pool._follow_loop()
+    assert puts == [3.0, 4.0]
+    assert starts == [0.5, 3.0, 4.0]
+    # each listing ends 0.5 s after it began, and the next waits 20 x 0.5 s
+    assert listed == [0.0, 10.5, 21.0]
 
 
 def test_reading_outcomes_does_not_lengthen_the_wait(

@@ -1487,12 +1487,13 @@ class WarmPool:
 
     def _follow_loop(self) -> None:
         """Poll, scaling the workers when woken and every ``poll_s``; while jobs are open, poll
-        for outcomes and room between those too, after the waits of `PoolSettings.poll_wait`.
+        for outcomes and room between those too, after waits doubling since the last progress and no
+        shorter than `PoolSettings.cost_wait`, before which a wake does not list the queues either.
         """
-        scale, due = True, 0.0
+        scale, due, listing, list_after = True, 0.0, True, 0.0
         while not self._stop.is_set():
             try:
-                self._poll(scale=scale)
+                self._poll(scale=scale, listing=listing)
             except Exception as err:  # a storage error: the next poll tries again
                 logger.exception(
                     "the pool's follower failed a poll; retrying",
@@ -1501,27 +1502,28 @@ class WarmPool:
                         "cause": f"{type(err).__name__}: {err}",
                     },
                 )
-            left = self.settings.poll_s
+            now = time.monotonic()
             if scale:
-                due = time.monotonic() + left
-            else:
-                left = max(0.0, due - time.monotonic())
-            busy = self._tickets or self._waiting
-            wait = left
-            if busy:
-                wait = min(self.settings.poll_wait(self._waits, self._poll_cost), left)
+                due = now + self.settings.poll_s
+            if listing:
+                list_after = now + self.settings.cost_wait(self._poll_cost)
+            wait = left = max(0.0, due - now)
+            if self._tickets or self._waiting:
+                wait = min(max(self._waits.next_wait(), list_after - now), left)
             self._wake.wait(wait)
-            scale = wait >= left
+            scale, listing = wait >= left, True
             if self._wake.is_set():  # a set after this check ends the next wait
                 self._wake.clear()
-                scale = True
+                scale, listing = True, time.monotonic() >= list_after
 
-    def _poll(self, now: float | None = None, scale: bool = True) -> None:
+    def _poll(
+        self, now: float | None = None, scale: bool = True, listing: bool = True
+    ) -> None:
         """One pass: the fence, broken classes' jobs held, the waiting jobs written, each queue's
         settled marks listed once and the outcomes of tickets whose count moved read, followed claims
         judged, new ones looked for, the workers scaled. Storage and results are read without the lock.
         Without ``scale`` the workers and hold marks are not listed and failed ticket writes not
-        tried again.
+        tried again; without ``listing`` no queue's marks or claims are listed.
         """
         self._poll_cost = 0.0
         if self._fenced is not None or self.epoch is None:
@@ -1538,7 +1540,8 @@ class WarmPool:
         self._write(retry=scale)
         reports: list[tuple["Job", _Job | None, "Outcome"]] = []
         try:
-            self._read_queues(now, reports)
+            if listing:
+                self._read_queues(now, reports)
             if scale:
                 self._scale(now)
             self._hold_broken()
