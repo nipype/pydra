@@ -19,6 +19,7 @@ import contextvars
 import contextlib
 import hashlib
 import importlib
+import itertools
 import json
 import logging
 import math
@@ -1225,13 +1226,19 @@ class WarmPool:
     def _queued(self, queue: str) -> int:
         return sum(len(self._tickets[tid].jobs) for tid in self._queues.get(queue, ()))
 
+    def _quantum(self, queue: str) -> int:
+        """The most jobs of a ticket of ``queue``: its class's ``quantum_jobs``, or the default of
+        one for a class this coordinator does not have."""
+        cls = self._class.get(_queue_class(queue))
+        if cls is None:
+            return attrs.fields(WorkerClass).quantum_jobs.default
+        return cls.quantum_jobs
+
     def _max_queued(self, queue: str) -> int:
         if self.settings.max_queued_jobs is not None:
             return self.settings.max_queued_jobs
         cls = self._class.get(_queue_class(queue))
-        if cls is None:
-            return 4 * 64
-        return 4 * cls.quantum_jobs * cls.max_workers
+        return 4 * self._quantum(queue) * (1 if cls is None else cls.max_workers)
 
     # -- moving foreign tickets ----------------------------------------------------------------
 
@@ -1284,8 +1291,9 @@ class WarmPool:
     # -- writing tickets -----------------------------------------------------------------------
 
     def _write(self, retry: bool = True) -> None:
-        """Write waiting jobs as tickets, up to ``max_queued_jobs`` unsettled jobs per queue; without
-        ``retry``, not those of a queue whose latest write failed."""
+        """Write waiting jobs as tickets, up to ``max_queued_jobs`` unsettled jobs per queue, a
+        ticket once there is room for ``quantum_jobs`` (or all that wait, or the whole queue, when
+        fewer); without ``retry``, not those of a queue whose latest write failed."""
         self._resume()
         with self._lock:
             batches = []
@@ -1296,13 +1304,14 @@ class WarmPool:
                 if not retry and queue in self._write_failing:
                     writing.add(queue)
                     continue
-                room = self._max_queued(queue) - self._queued(queue)
-                taken = []
-                while waiting and room > 0:
-                    first = next(iter(waiting))
-                    del waiting[first]
-                    taken.append(first)
-                    room -= 1
+                limit, quantum = self._max_queued(queue), self._quantum(queue)
+                room = limit - self._queued(queue)
+                taken: list[_Job] = []
+                while waiting and room >= (size := min(quantum, len(waiting), limit)):
+                    for j in list(itertools.islice(waiting, size)):
+                        del waiting[j]
+                        taken.append(j)
+                    room -= size
                 if taken:
                     batches.append((queue, taken))
                     writing.add(queue)
@@ -1311,7 +1320,7 @@ class WarmPool:
                 if queue not in writing:  # nothing waits to be written: the streak ends
                     self._write_failing.pop(queue, None)
         for queue, taken in batches:
-            quantum = self._class[_queue_class(queue)].quantum_jobs
+            quantum = self._quantum(queue)
             groups: list[list[_Job]] = []
             for j in taken:
                 if (

@@ -2676,6 +2676,17 @@ def _settle_open(pool):
         _settle_ticket(pool.root, t.queue, t.digest, fault=NOT_CONTENT)
 
 
+def _settle_one(pool):
+    """Settle the first open job of the oldest ticket still followed, as its worker would"""
+    t = next(iter(pool._tickets.values()))
+    with _raw(pool.root) as raw:
+        claim = raw.take(t.queue, t.digest)
+        entry = claim.open_jobs()[0]
+        attempt = claim.current(entry)[1]["attempt"]
+        claim.outcome(entry, attempt, "failed", fault=NOT_CONTENT)
+        claim.release()
+
+
 def test_a_finished_call_is_read_without_a_full_poll_interval(
     tmp_path, tasks, pools, monkeypatch
 ):
@@ -2824,6 +2835,42 @@ def test_a_full_queues_next_ticket_is_written_after_a_settle(
     wake = _FakeWake(pool, monkeypatch, 5.0, [(1.0, lambda: _settle_open(pool))])
     pool._follow_loop()
     assert puts == [0.0, 2.0]
+
+
+@pytest.mark.parametrize(
+    "jobs, max_queued, sizes",
+    [
+        (40, 16, [8] * 5),
+        (40, 20, [8] * 5),  # never the part of a quantum that is left
+        (19, 16, [8, 8, 3]),
+        (10, 4, [4, 4, 2]),  # a queue that never holds a quantum is still written
+        (3, None, [3]),
+    ],
+)
+def test_a_full_queue_is_refilled_in_whole_tickets(
+    tmp_path, tasks, pools, monkeypatch, jobs, max_queued, sizes
+):
+    """Jobs settling one at a time, each read before the next, leave the waiting jobs of a full
+    queue in tickets of ``quantum_jobs``, not one job each; every job is written and reported.
+    """
+    sub = _submitter(tmp_path)
+    settings = _settings(poll_s=30.0, max_queued_jobs=max_queued)
+    pool = _polling_pool(tmp_path, pools, sub, settings=settings)
+    reported, written = [], []
+    pool.bind(lambda job, outcome: reported.append(job))
+    put = pool.pool.put
+
+    def recording(queue, ticket):
+        written.append(len(ticket.jobs))
+        return put(queue, ticket)
+
+    pool.pool.put = recording
+    pool.submit(_round(sub, tasks, list(range(jobs))))
+    events = [(2.0 * n, lambda: _settle_one(pool)) for n in range(1, jobs + 1)]
+    wake = _FakeWake(pool, monkeypatch, 2.0 * jobs + 30.0, events)
+    pool._follow_loop()
+    assert written == sizes
+    assert len(reported) == jobs and wake.events == []
 
 
 def test_a_failed_ticket_write_waits_for_the_poll_interval(

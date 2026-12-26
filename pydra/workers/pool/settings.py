@@ -49,6 +49,7 @@ class PoolSettings:
         Seconds a coordinator waits for another live one before ``PoolBusy``; None: no bound.
     max_queued_jobs : int, optional
         Tickets' jobs per queue not yet settled; None: 4 x ``quantum_jobs`` x ``max_workers``.
+        Under ``quantum_jobs`` x ``max_workers``, a worker may wait for a ticket while others run.
     target_wall_s : float
         Seconds a queue's waiting jobs should take with the workers scaling starts.
     unmeasured_workers : int
