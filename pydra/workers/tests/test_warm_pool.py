@@ -1301,6 +1301,33 @@ def test_submit_and_cancel_stay_responsive_while_a_result_read_blocks(
     assert reported[1][0] is first
 
 
+def test_an_outcome_record_is_read_once(tmp_path, tasks, pools, monkeypatch):
+    """A ticket's jobs settling one poll apart have their outcome records read once each, not all
+    of them again at every settle."""
+    from pydra.workers.pool import storage
+
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub)
+    reported, read = [], []
+    pool.bind(lambda job, outcome: reported.append(job))
+    pool._queue_jobs(_round(sub, tasks, list(range(5))), handle=None)
+    pool._poll()
+    read_record = storage._read_record
+
+    def recording(d, name):
+        read.append(name)
+        return read_record(d, name)
+
+    for n in range(1, 6):
+        _settle_one(pool)
+        with monkeypatch.context() as patched:
+            patched.setattr(storage, "_read_record", recording)
+            pool._poll()
+        assert len(reported) == n
+    outcomes = [name for name in read if name.endswith(".json")]
+    assert len(outcomes) == len(set(outcomes)) == 5
+
+
 def test_max_queued_jobs_caps_the_tickets_written(tmp_path, tasks, pools):
     """With ``max_queued_jobs=2`` five one-job tickets are written two at a time, as tickets
     settle."""

@@ -1147,7 +1147,7 @@ def test_a_class_that_settled_once_then_stalled_breaks(
     [digest] = [t.digest for t in pool._tickets.values()]
     settled = pool.pool.settled
     pool.pool.settled = lambda queue: {**settled(queue), digest: 1}  # one job, at 101
-    pool.pool.outcomes = lambda queue, digest, expect, within: {}
+    pool.pool.outcomes = lambda queue, digest, **kwargs: {}
     for now in (101.0, 102.0, 103.0, 104.0):
         pool._poll(now)
     assert "cpu" not in pool._broken  # within stale_after of the settle at 101
@@ -1299,7 +1299,7 @@ def test_a_class_that_settles_tickets_is_not_broken_by_a_listing_outage(
         return {**found, digest: moved["n"]}  # a worker settles one more job each poll
 
     pool.pool.settled = settling
-    pool.pool.outcomes = lambda queue, digest, expect, within: {}
+    pool.pool.outcomes = lambda queue, digest, **kwargs: {}
     for step in range(10):
         pool._poll(101.0 + step)
     assert "cpu" not in pool._broken

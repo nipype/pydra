@@ -46,6 +46,7 @@ import time
 import typing as ty
 import uuid
 from pathlib import Path
+from types import MappingProxyType
 
 import attrs
 
@@ -1416,6 +1417,7 @@ class PoolRoot:
         *,
         expect: int | None = None,
         within: float | None = None,
+        known: ty.Mapping[str, dict] = MappingProxyType({}),
     ) -> dict[str, dict]:
         """Every readable outcome record of ticket ``digest``, by file name.
 
@@ -1426,6 +1428,8 @@ class PoolRoot:
             many records are read, so a listing cached behind the mark is not taken for the outcomes.
         within : float, optional
             Seconds to keep listing; default ``attribute_delay + renew_interval``, at least 1 s.
+        known : mapping, optional
+            Records an earlier call returned, which are not read again: a record never changes.
 
         Raises
         ------
@@ -1437,7 +1441,7 @@ class PoolRoot:
                 1.0, self.settings.attribute_delay + self.settings.renew_interval
             )
         for _ in OUTCOME_LISTING.tries(within):
-            found = self._outcomes(queue, digest)
+            found = self._outcomes(queue, digest, known)
             if expect is None or len(found) >= expect:
                 return found
         raise ListingBehind(
@@ -1447,7 +1451,9 @@ class PoolRoot:
             expect,
         )
 
-    def _outcomes(self, queue: str, digest: str) -> dict[str, dict]:
+    def _outcomes(
+        self, queue: str, digest: str, known: ty.Mapping[str, dict]
+    ) -> dict[str, dict]:
         q = self.queue(queue)
         d = _child(q.outcome, digest)
         if d is None:
@@ -1456,7 +1462,7 @@ class PoolRoot:
             found = {}
             for name in _names(d):
                 if name.endswith(".json"):
-                    record = _read_record(d, name)
+                    record = known.get(name) or _read_record(d, name)
                     if record is not None:
                         found[name] = record
             return found

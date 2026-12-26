@@ -237,6 +237,7 @@ class _Ticket:
     digest: str
     jobs: dict[JobKey, _Job] = attrs.field(factory=dict)
     seen: int = 0
+    outcomes: dict[str, dict] = attrs.field(factory=dict)  # its records read so far
     moved: float = attrs.field(factory=time.monotonic)
     judged: float = 0.0
     recheck: bool = False
@@ -1542,14 +1543,20 @@ class WarmPool:
                     try:
                         with self._costing():
                             found = self.pool.outcomes(
-                                queue, t.digest, expect=count, within=0.0
+                                queue,
+                                t.digest,
+                                expect=count,
+                                within=0.0,
+                                known=t.outcomes,
                             )
-                    except ListingBehind:
-                        continue  # read at the next poll
+                    except ListingBehind as behind:  # read at the next poll
+                        t.outcomes = behind.found
+                        continue
                     if count > t.seen:
                         self._restart_waits()
                     with self._lock:
                         t.seen, t.recheck, t.moved = count, False, now
+                        t.outcomes = found
                     self._read(t, found, reports)
                 elif t.foreign:
                     self._judge(t, now)
