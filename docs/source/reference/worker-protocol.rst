@@ -169,7 +169,7 @@ On a network file system:
 
 A worker of a version without these steps can use the same pool. It clears ``gone-`` entries as
 remains, so it may take a lease without a loss record, as before, and the taker it overtook finds
-its directory gone.
+its directory or its record gone and gives up.
 
 A ticket's claim names its worker, and is taken over before it is stale in one case: the worker's
 directory holds ``ended.json``. A coordinator writes it for a worker process it started itself on

@@ -1110,7 +1110,7 @@ class DirectoryLease:
         token = uuid.uuid4().hex
         token_dir = self.lockfile / token
         try:
-            self._files.mkdir(token_dir, self.mode)
+            self._mkdir_own(token_dir)
         except OSError as err:
             # the lease was removed as empty by a process taking it over or
             # releasing; APFS answers EINVAL instead of ENOENT when the rmdir races
@@ -1137,6 +1137,12 @@ class DirectoryLease:
         self._write_holder(token_dir, token)
         self._start(token)
         return True
+
+    def _mkdir_own(self, path: Path) -> None:
+        """Make ``path``, whose name is this process's alone: if it exists, the reply to an earlier
+        send of this request was lost."""
+        with contextlib.suppress(FileExistsError):
+            self._files.mkdir(path, self.mode)
 
     def _write_holder(self, token_dir: Path, token: str) -> None:
         record = {
@@ -1333,7 +1339,7 @@ class DirectoryLease:
         token = uuid.uuid4().hex
         making = _aside("making", token)
         try:
-            self._files.mkdir(self.lockfile / making, self.mode)
+            self._mkdir_own(self.lockfile / making)
         except OSError as err:
             if err.errno in _GONE:
                 return False  # another process took it over and released it
@@ -1413,7 +1419,8 @@ class DirectoryLease:
                 )
         if self.took is not None and self.broke:
             self.took(self.broke)
-        if not self.prove():
+        # a worker of an earlier version may have removed the record during the rename
+        if not self.prove() or self._read_record(token)[0] is None:
             return False
         self._counted = frozenset(left)
         # what stays goes at the release, or is reported to the next taker too
@@ -1460,19 +1467,18 @@ class DirectoryLease:
         return True
 
     def _sweep(self, entries: list[str]) -> None:
-        """Remove ``gone-`` entries. A taker's own directory goes under another name first, so that
-        taker cannot hold the lease with what is left of it."""
-        making = {e: t for e, t, _ in self._gone(entries) if e == _aside("making", t)}
+        """Remove ``gone-`` entries. Each goes under a name no taker uses first, so that a taker
+        still making its directory cannot hold the lease with what is left of it."""
+        tokens = {entry: token for entry, token, _ in self._gone(entries)}
         for entry in entries:
-            path = self.lockfile / entry
-            if entry in making:
-                aside = self.lockfile / f"gone-{making[entry]}"
+            # `_gone` sees no taken entry in a ``gone-swept-`` one, if this process dies here
+            aside = f"gone-{tokens.get(entry) or f'swept-{uuid.uuid4().hex}'}"
+            if entry != aside:
                 try:
-                    self._files.rename(path, aside)
+                    self._files.rename(self.lockfile / entry, self.lockfile / aside)
                 except OSError:
                     continue
-                path = aside
-            self._files.rmtree(path)
+            self._files.rmtree(self.lockfile / aside)
 
     def _clear_entry(self, entry: str, gone: Path) -> bool:
         """Remove ``entry``, which is not a directory (a symlink or a file where a holder's

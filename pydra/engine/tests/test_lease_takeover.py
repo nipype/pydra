@@ -413,10 +413,25 @@ def test_a_counted_entry_a_rival_moved_goes_with_the_release(claim):
     assert not claim.path.exists() and claim.losses() == [claim.x]
 
 
-def test_a_directory_being_removed_cannot_become_the_holders(claim, monkeypatch):
-    """``T`` gives its directory its name while another removes what is in it"""
+@pytest.mark.parametrize("recorded", [True, False])
+def test_a_directory_being_removed_cannot_become_the_holders(
+    claim, monkeypatch, recorded
+):
+    """``T`` gives its directory its name while another removes what is in it, having looked at
+    the record before or after ``T`` wrote it"""
     token = killed_after_moving_the_holder(claim, monkeypatch)
     making, real, renamed = _aside("making", token), os.unlink, []
+    if not recorded:
+        record = claim.path / making / HOLDER_FILE
+        data, look = record.read_text(), DirectoryLease._gone
+        record.unlink()
+
+        def looked(self, entries):
+            seen = look(self, entries)
+            record.write_text(data)
+            return seen
+
+        monkeypatch.setattr(DirectoryLease, "_gone", looked)
 
     def unlink(path, *args, **kwargs):
         if not renamed:
@@ -435,6 +450,42 @@ def test_a_loser_leaves_the_directory_of_a_taker_about_to_hold(claim, monkeypatc
     left = claim.contents()
     claim.lease()._remove(claim.path / f"gone-{'0' * 32}")
     assert claim.contents() == left
+
+
+def test_a_taker_whose_record_was_removed_does_not_hold(claim):
+    """A worker of an earlier version can remove it while ``T`` renames its directory"""
+    taker = claim.lease()
+    record = taker.took
+
+    def took(broke):
+        record(broke)
+        [holder] = [e for e in claim.entries() if not e.startswith("gone-")]
+        (claim.path / holder / HOLDER_FILE).unlink()
+
+    taker.took = took
+    assert taker.try_take() is not None and not taker.held
+    after = claim.lease()
+    assert after.try_take() is None
+    assert claim.record(after.token_dir.name) and claim.losses() == [claim.x]
+
+
+@pytest.mark.parametrize("free", [True, False])
+def test_a_lost_reply_to_a_mkdir_is_no_error(claim, monkeypatch, free):
+    """NFS sends the request again and answers that the directory exists"""
+    if free:
+        claim.dead.__exit__(None, None, None)
+    real, lost = os.mkdir, []
+
+    def mkdir(path, *args, **kwargs):
+        real(path, *args, **kwargs)
+        if Path(path).parent == claim.path and not lost:
+            lost.append(path)
+            raise FileExistsError(17, "File exists", str(path))
+
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    taker = claim.lease()
+    assert taker.try_take() is None and taker.prove() and lost
+    assert claim.losses() == ([] if free else [claim.x])
 
 
 def test_a_directory_removed_while_its_record_is_written_is_a_lost_takeover(
