@@ -22,6 +22,7 @@ import cloudpickle
 import pytest
 
 from pydra.engine.lease import LeaseSettings
+from pydra.engine.tests.test_lease_takeover import before_operation, each_step
 from pydra.utils.digest import jcs
 from pydra.utils.storage import PROBE_PREFIX
 from pydra.utils.storagedir import StorageDir, StorePolicy
@@ -200,6 +201,42 @@ def test_expired_claim_reclaimed(tmp_path):
     assert other.digest == second
     other.release()
     taker.release()
+
+
+def test_a_slow_worker_writes_its_outcome_at_any_step_of_a_takeover(tmp_path):
+    """Written before its claim's directory is moved it stands, and the ticket is not run again;
+    after that nothing is written, and the taker runs it."""
+
+    def run(step):
+        pool = _pool(tmp_path / str(step))
+        digest = pool.put("cpu", _ticket("t"))
+        slow = pool.claim("cpu", beat="external")
+        [job] = slow.ticket.jobs
+        attempt = slow.start(job, "w")
+        claims, token = _claim_dir(pool, "cpu", digest), slow.lease.token_dir.name
+        _age(claims)
+        written = []
+
+        def write(at):
+            if at == step:
+                held = (claims / token).exists()
+                written.append((held, slow.outcome(job, attempt, "done")))
+
+        with before_operation(step, write):
+            taken = _pool(tmp_path / str(step)).claim("cpu", beat="external")
+        if not written:
+            assert taken.took_over
+            return False
+        [(held, outcome)] = written
+        assert outcome is (True if held else None)
+        assert len(pool.outcomes("cpu", digest)) == held
+        if held:
+            assert taken is None
+        else:
+            assert taken.took_over and taken.loss == 0
+        return True
+
+    each_step(run)
 
 
 A, B, C = (c * 32 for c in "abc")  # worker tokens
