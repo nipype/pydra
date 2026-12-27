@@ -754,13 +754,18 @@ class Job(ty.Generic[TaskType]):
         if self.attempt is None and self._has_work_dir:
             self.attempt = uuid4().hex
 
+    @property
+    def under_claim(self) -> bool:
+        """Whether a worker pool's claim is the job's lease, in place of one of the store's"""
+        return self.claim is not None and self._has_work_dir and not self.can_resume
+
     def _acquire(self):
         """The lease guarding the job; a resumable job's work directory is stable across
         runs, so a store with work directories guards it whatever its de-duplication."""
+        if self.under_claim:
+            return _ClaimSlot(self.claim, self.checksum)
         if self.can_resume:
             return self.store.acquire(self.checksum, self.context, resumable=True)
-        if self.claim is not None and self._has_work_dir:
-            return _ClaimSlot(self.claim, self.checksum)
         return self.store.acquire(self.checksum, self.context)
 
     def _prove_claim(self, result: Result) -> None:

@@ -798,6 +798,11 @@ class DirectoryLease:
     mode : int, optional
         The mode the lease and token directories are made with, whatever the umask;
         None: the default mode under the umask.
+    name : str, optional
+        The holder's name, kept in its record for ``ended``.
+    ended : callable, optional
+        Whether the holder of a name is known to have ended, with every process it
+        started: its lease is then taken over whatever its age. None: age alone decides.
     """
 
     exclusive: ty.ClassVar[bool] = True
@@ -815,6 +820,10 @@ class DirectoryLease:
     refused_since: float | None = attrs.field(default=None, kw_only=True, repr=False)
     directory: StorageDir | None = attrs.field(default=None, kw_only=True, repr=False)
     mode: int | None = attrs.field(default=None, kw_only=True)
+    name: str | None = attrs.field(default=None, kw_only=True)
+    ended: ty.Callable[[str], bool] | None = attrs.field(
+        default=None, kw_only=True, repr=False
+    )
     broke: list[dict] = attrs.field(factory=list, init=False, repr=False)
     lost: str | None = attrs.field(default=None, init=False, repr=False)
     _token: str | None = attrs.field(default=None, init=False, repr=False)
@@ -877,6 +886,8 @@ class DirectoryLease:
         sleep: ty.Callable[[float], None] = time.sleep,
         refused_since: float | None = None,
         mode: int | None = None,
+        name: str | None = None,
+        ended: ty.Callable[[str], bool] | None = None,
     ) -> "DirectoryLease":
         """A named lease: the lease directory ``lockfile``, guarding no job.
 
@@ -892,7 +903,7 @@ class DirectoryLease:
             See `DirectoryLease`.
         refused_since : float, optional
             See `DirectoryLease`.
-        mode : int, optional
+        mode, name, ended : optional
             See `DirectoryLease`.
         """
         return cls(
@@ -906,6 +917,8 @@ class DirectoryLease:
             beat=beat,
             refused_since=refused_since,
             mode=mode,
+            name=name,
+            ended=ended,
         )
 
     @classmethod
@@ -1102,6 +1115,8 @@ class DirectoryLease:
                 "pid": os.getpid(),
                 **record,
             }
+        if self.name is not None:
+            record["name"] = self.name
         self._files.write_json(token_dir / HOLDER_FILE, record)
         with self._state:
             self._token = token
@@ -1144,7 +1159,8 @@ class DirectoryLease:
         return _newest_mtime(self.lockfile, entries, self._files)
 
     def _judge(self) -> bool:
-        """Take over the lease if it is stale; whether it was removed."""
+        """Take over the lease if it is stale or its holder has ended; whether it was
+        removed."""
         try:
             st = self._files.lstat(self.lockfile)
         except FileNotFoundError:
@@ -1181,7 +1197,8 @@ class DirectoryLease:
                 + stale_after
                 - self.settings.stale_after,
             )
-        if age <= stale_after:
+        ended = age <= stale_after and self._holder_ended(holder)
+        if age <= stale_after and not ended:
             return False
         tokens = [e for e in entries if _TOKEN.match(e)]
         if tokens:
@@ -1224,10 +1241,14 @@ class DirectoryLease:
             return False
         self._remove(gone, keep_last=marker)
         if tokens:
-            self._broke(holder, age)
+            self._broke(holder, age, ended)
         else:
             logger.debug("Removed the remains of a takeover in %s", self.lockfile)
         return True
+
+    def _holder_ended(self, holder: dict | None) -> bool:
+        name = (holder or {}).get("name")
+        return self.ended is not None and isinstance(name, str) and self.ended(name)
 
     def _judgeable(self, unreadable: OSError | None, now: float) -> bool:
         """Whether the lease's age can be judged by its readable marks.
@@ -1294,14 +1315,18 @@ class DirectoryLease:
         self._broke(holder, age)
         return True
 
-    def _broke(self, holder: dict | None, age: float) -> None:
+    def _broke(self, holder: dict | None, age: float, ended: bool = False) -> None:
         """Record that a holder's lease was taken over."""
         self.broke.append({"holder": holder, "age": age})
         logger.warning(
-            "Took over the lease %s from %s (stale after %.1fs)",
+            "Took over the lease %s from %s (%s)",
             self.lockfile,
             _describe(holder, age, self.settings.holder == "anonymous"),
-            self.settings.stale_after,
+            (
+                "its process has ended"
+                if ended
+                else f"stale after {self.settings.stale_after:.1f}s"
+            ),
         )
 
     def _claim(self, gone: Path, marker: str, had_contents: bool) -> bool:

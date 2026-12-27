@@ -47,6 +47,10 @@ KILL_TIMEOUT = 10.0
 stop (`shutdown_bound`) under Slurm's default KillWait of 30 s."""
 _CREATE_NEW_PROCESS_GROUP = 0x00000200
 _LOGGED_NO_ACCOUNTING = False
+WITNESS: int | None = None
+"""The write end of the pipe by which whoever started this process sees that it and its process
+groups have ended (`WorkerHandle.witness`); each group started holds it open until its tree is
+gone."""
 _SHIM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_procshim.py")
 
 
@@ -109,16 +113,18 @@ class ProcessGroup:
             cfg,
         )
         cfg.flush()
+        inherited = [read_fd, cfg.fileno()]
+        if WITNESS is not None:
+            inherited.append(WITNESS)
         try:
             proc = subprocess.Popen(
                 [
                     sys.executable,
                     "-I",
                     _SHIM,
-                    str(read_fd),
-                    str(cfg.fileno()),
+                    *map(str, inherited),
                 ],
-                pass_fds=(read_fd, cfg.fileno()),
+                pass_fds=inherited,
                 cwd=os.sep,
                 **popen_group_kwargs(),
                 **popen_kwargs,

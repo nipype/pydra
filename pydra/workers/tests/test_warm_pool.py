@@ -87,6 +87,23 @@ def Gate(where: str) -> str:
 
 
 @python.define
+def Crash(where: str) -> str:
+    # the first execution ends its worker's process
+    import signal
+
+    d = Path(where)
+    if not (d / "first").exists():
+        (d / "first").touch()
+        os.kill(os.getpid(), signal.SIGKILL)
+    return "later"
+
+
+@workflow.define
+def OneCrash(where: str) -> str:
+    return workflow.add(Crash(where=where), name="C").out
+
+
+@python.define
 def Fail(x: int) -> int:
     raise RuntimeError("this task always fails")
 
@@ -376,9 +393,13 @@ def _key(sub, job):
 
 def _raw(root: Path):
     """The pool at ``root``, opened afresh: `_drive` closes its executor, and with it the pool's."""
+    return _raw_as(root, LEASE)
+
+
+def _raw_as(root: Path, lease: LeaseSettings):
     from pydra.workers.pool.storage import PoolRoot
 
-    return PoolRoot.open(root, LEASE, create=False, probe=False)
+    return PoolRoot.open(root, lease, create=False, probe=False)
 
 
 def _generations(root: Path, sub, job) -> list[dict]:
@@ -1436,6 +1457,114 @@ class Pending(NeverStarts):
 
     def leave(self):
         self.handles.clear()
+
+
+IN_USE, REFUSED, UNUSED = None, PermissionError, ProcessLookupError
+
+
+@pytest.mark.skipif(not POSIX, reason="a process group is watched on POSIX only")
+@pytest.mark.parametrize(
+    "returncode, witness, group, gone",
+    [
+        (None, "closed", UNUSED, False),  # still running
+        (-9, "held", UNUSED, False),  # a provider's process group is left
+        (-9, "written", UNUSED, False),  # one was given up on
+        (-9, "closed", IN_USE, False),  # a child is left, or the id was given again
+        (-9, "closed", REFUSED, False),
+        (-9, "closed", UNUSED, True),
+        (0, "closed", UNUSED, True),
+        (-9, None, UNUSED, False),  # not a process of this coordinator
+    ],
+)
+def test_when_a_worker_is_known_to_have_ended(
+    monkeypatch, returncode, witness, group, gone
+):
+    from types import SimpleNamespace
+
+    from pydra.workers.pool import substrate
+
+    def killpg(pgid, sig):
+        assert (pgid, sig) == (7, 0)
+        if group is not None:
+            raise group
+
+    monkeypatch.setattr(substrate.os, "killpg", killpg)
+    read, write = os.pipe()
+    os.set_blocking(read, False)
+    if witness == "written":
+        os.write(write, b"x")
+    if witness != "held":
+        os.close(write)
+    handle = substrate.WorkerHandle(
+        token="a" * 32,
+        worker_class="cpu",
+        process=SimpleNamespace(pid=7, poll=lambda: returncode),
+        witness=open(read, "rb", buffering=0),
+    )
+    if witness is None:
+        handle.forget()
+    try:
+        assert [handle.gone(), handle.gone()] == [gone, gone]
+    finally:
+        handle.forget()
+        if witness == "held":
+            os.close(write)
+
+
+@pytest.mark.parametrize("under_claim", [True, False])
+def test_a_worker_is_marked_ended_once_it_is_known_to_be(
+    tmp_path, tasks, pools, monkeypatch, under_claim
+):
+    """A coordinator marks a worker of its own, at the first poll that knows; not one whose call
+    took a lease of the store's."""
+    from pydra.workers.pool.substrate import WorkerHandle
+
+    known = [False]
+    monkeypatch.setattr(WorkerHandle, "gone", lambda self: known[0])
+    substrate = Pending()
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub, substrate=substrate)
+    pool.bind(lambda job, outcome: None)
+    pool.submit(_round(sub, tasks, [1]))
+    pool._write()
+    pool._scale(0.0)
+    [handle] = substrate.handles
+    handle.witness = open(os.devnull, "rb")
+    other = "f" * 32
+    for token in (handle.token, other):
+        pool.pool.write_call(token, 1, {"under_claim": under_claim, "jobs": []})
+    pool._scale(1.0)
+    known[0] = True
+    pool._scale(2.0)
+    assert not pool.pool.worker_ended(handle.token)  # listed as live
+    substrate.leave()
+    known[0] = False
+    pool._scale(3.0)
+    assert not pool.pool.worker_ended(handle.token)
+    known[0] = True
+    pool._scale(4.0)
+    assert pool.pool.worker_ended(handle.token) is under_claim
+    assert not pool.pool.worker_ended(other)
+    assert handle.witness is None and handle.token not in pool._ending
+
+
+@pytest.mark.skipif(not POSIX, reason="a process group is watched on POSIX only")
+def test_the_job_of_a_killed_worker_does_not_wait_for_its_claim_to_age(
+    tmp_path, tasks, pools
+):
+    """The claim would be stale after an hour; the next worker runs the job, once more"""
+    where = tmp_path / "runs"
+    where.mkdir()
+    sub = _submitter(tmp_path)
+    lease = LeaseSettings(
+        stale_after=3600.0, renew_fraction=0.001, attribute_delay=0.0, timeout=7200.0
+    )
+    pool = _warm(tmp_path, pools, sub, settings=_settings(lease=lease))
+    runner = _drive(sub, tasks.OneCrash(where=str(where)), pool)
+    ((job, _),) = runner.reported
+    with _raw_as(pool.root, lease) as raw:
+        gens = [r["cause"] for _, r in raw.generations(*_key(sub, job))]
+    assert gens == ["put", "takeover"]
 
 
 class _Events(logging.Handler):

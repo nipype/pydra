@@ -84,6 +84,10 @@ STOP_MARK = "stop.json"
 EXIT_MARK = "exit.json"
 """The worker record a worker writes as it exits, read where its process is not visible."""
 
+ENDED_MARK = "ended.json"
+"""The worker record a coordinator writes once it knows that a worker's process and the processes it
+started have ended: the worker's claims are then taken over whatever their age."""
+
 POOL_FORMAT = "pool@1"
 TICKET_FORMAT = "pool-ticket@1"
 OUTCOME_FORMAT = "pool-outcome@1"
@@ -1657,6 +1661,13 @@ class PoolRoot:
             with d:
                 return _read_record(d, name)
 
+    def worker_ended(self, token: str) -> bool:
+        """Whether the worker carries `ENDED_MARK`; False when that cannot be read."""
+        try:
+            return self.worker_record(token, ENDED_MARK) is not None
+        except (OSError, ValueError):
+            return False
+
     def write_call(self, token: str, seq: int, record: dict) -> None:
         """Write the call record ``workers/<token>/calls/<seq>.json`` by exclusive create, before
         the call runs (RFC 0005 section 4.3 step 4)."""
@@ -1849,15 +1860,16 @@ class PoolRoot:
         epoch: int | None = None,
         max_jobs: int | None = None,
         max_time: float | None = None,
+        worker: str | None = None,
     ) -> "Claim | None":
         """Claim the oldest claimable ticket of ``queue``; None when there is none.
 
         Slots are walked oldest first from the oldest live segment. A ticket under a live claim is
         passed over (and not judged again for one renewal interval), as is a missing or corrupt
-        one, and one whose residency is held (`holds` for ``epoch``). A stale claim is taken over,
-        and the takeover recorded in ``losses/``. A ticket whose jobs all have a final outcome, or
-        moved, is marked resolved and passed over; a moved job's new ticket gets its slot if it has
-        none.
+        one, and one whose residency is held (`holds` for ``epoch``). A claim that is stale, or
+        whose worker has ended (`ENDED_MARK`), is taken over, and the takeover recorded in
+        ``losses/``. A ticket whose jobs all have a final outcome, or moved, is marked resolved and
+        passed over; a moved job's new ticket gets its slot if it has none.
 
         Parameters
         ----------
@@ -1871,6 +1883,8 @@ class PoolRoot:
         max_time : float, optional
             Pass over tickets declaring a longer time than this, in seconds (the time left in
             the claimant's allocation).
+        worker : str, optional
+            The token of the worker the claim is for, kept in the claim's record.
         """
         q = self.queue(queue)
         # judged ticket by ticket: a class's queue may carry several residencies (a
@@ -1899,7 +1913,7 @@ class PoolRoot:
                         continue
                     if max_time is not None and (ticket.time or 0) > max_time:
                         continue
-                    claim = self._take(q, digest, ticket, (seq, n), beat)
+                    claim = self._take(q, digest, ticket, (seq, n), beat, worker)
                     if claim is not None:
                         return claim
         return None
@@ -1939,6 +1953,7 @@ class PoolRoot:
         ticket: Ticket,
         slot: tuple[int, int] | None,
         beat: ty.Literal["thread", "external"],
+        worker: str | None = None,
     ) -> "Claim | None":
         lease = DirectoryLease.at(
             q.path / "claims" / f"{digest}.lease",
@@ -1946,6 +1961,8 @@ class PoolRoot:
             beat=beat,
             monotonic=self.monotonic,
             refused_since=q.refused.get(digest),
+            name=worker,
+            ended=self.worker_ended,
         )
         try:
             wait = lease.try_take()

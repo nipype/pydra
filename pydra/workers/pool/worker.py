@@ -1058,7 +1058,11 @@ class Worker:
     def _claim(self, queue: str, max_jobs: int | None) -> Claim | None:
         left = None if self.ends_at is None else self.ends_at - time.time()
         claim = self.pool.claim(
-            queue, beat="external", max_jobs=max_jobs, max_time=left
+            queue,
+            beat="external",
+            max_jobs=max_jobs,
+            max_time=left,
+            worker=self.token,
         )
         if claim is None:
             return None
@@ -2347,6 +2351,7 @@ class Worker:
                 "ticket": claim.digest,
                 "jobs": listed,
                 "deadline": deadline,
+                "under_claim": job.under_claim,
                 "uuid": uuid.uuid4().hex,
             },
         )
@@ -3077,7 +3082,16 @@ def main(argv: ty.Sequence[str] | None = None) -> int:
         type=int,
         help="the workers sharing this worker's allocation, named by its substrate",
     )
+    parser.add_argument(
+        "--witness",
+        type=int,
+        help="the descriptor its substrate watches for the end of its processes",
+    )
     args = parser.parse_args(argv)
+    if args.witness is not None:
+        from pydra.engine import procgroup
+
+        procgroup.WITNESS = args.witness
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s"
     )

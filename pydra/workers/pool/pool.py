@@ -73,6 +73,7 @@ from pydra.workers.pool.placement import (
 from pydra.workers.pool.settings import PoolSettings
 from pydra.utils.storagedir import StoreUnavailable
 from pydra.workers.pool.storage import (
+    ENDED_MARK,
     CorruptTicket,
     JobHeld,
     ListingBehind,
@@ -574,6 +575,8 @@ class WarmPool:
         self._queues: dict[str, set[tuple[str, str]]] = {}
         self._open: dict["Job", _Job] = {}
         self._started: dict[str, WorkerHandle] = {}
+        # token -> a worker that left and has no `ENDED_MARK` yet
+        self._ending: dict[str, WorkerHandle] = {}
         self._ready: set[str] = set()
         self._stopped: set[str] = set()
         self._failures: dict[str, int] = collections.defaultdict(int)
@@ -823,6 +826,8 @@ class WarmPool:
                     if live:
                         self._stop_workers(live)
         finally:
+            for h in (*self._ending.values(), *self._started.values()):
+                h.forget()
             try:
                 if self._lease is not None:
                     self._lease.__exit__(None, None, None)
@@ -2105,6 +2110,7 @@ class WarmPool:
                 ready = token in self._stopped or token in self._ready
                 ready = ready or self.pool.worker_record(token, "ready.json")
                 del self._started[token]
+                self._ending[token] = h
                 self._stopped.discard(token)  # stopped by this pool: not a failed start
                 self._ready.discard(token)
                 if ready:
@@ -2118,6 +2124,7 @@ class WarmPool:
                 failed_now.add(h.worker_class)
             if id(h) not in live_ids and token in self._started:
                 unread.add(h.worker_class)
+        self._mark_ended()
         wanted = self._demand()
         # ``idle_polls`` polls, the first at once, as a worker counts them
         idle_bound = (self.settings.idle_polls - 1) * self.settings.poll_s
@@ -2177,6 +2184,22 @@ class WarmPool:
                 if surplus:
                     self._stopped.update(h.token for h in surplus)
                     self._stop_workers(surplus)
+
+    def _mark_ended(self) -> None:
+        """Mark each worker that left once every process of it is known to have ended. One whose
+        call took a lease of the store's own is not marked: the next holder of its claim would
+        spend the job's time waiting for that lease."""
+        for token, h in list(self._ending.items()):
+            with self._retrying(f"the end of worker {token}"):
+                if h.gone():
+                    call = self.pool.in_flight(token)
+                    if call is None or call.get("under_claim"):
+                        self.pool.write_worker_record(
+                            token, ENDED_MARK, {"at": time.time()}
+                        )
+                    h.forget()
+                if h.witness is None:
+                    del self._ending[token]
 
     def _first_ready(self, token: str) -> bool:
         """Whether the ready mark of a worker not known ready is seen now, which restarts the waits:
