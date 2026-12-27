@@ -466,10 +466,10 @@ class _PathFiles:
             st = os.lstat(path)
         except OSError:
             return
-        if stat.S_ISDIR(st.st_mode):
-            shutil.rmtree(path, ignore_errors=True)
-        else:
-            with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError):  # Python 3.11's rmtree raises, too
+            if stat.S_ISDIR(st.st_mode):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
                 os.unlink(path)
 
     def read_text(self, path: Path) -> str:
@@ -1355,10 +1355,12 @@ class DirectoryLease:
             self._files.mkdir(gone / marker)
         except OSError as err:
             # ENOTDIR: what was renamed is not a directory (a symlink under an open
-            # directory), so there is nothing to claim and it is cleared as remains
+            # directory), so there is nothing to claim and it is cleared as remains;
+            # EINVAL: APFS, when the directory is being removed
             lost = err.errno in (
                 errno.ENOENT,
                 errno.EEXIST,
+                errno.EINVAL,
                 errno.ENOTDIR,
                 _ESTALE,
             ) or _delete_pending(err)

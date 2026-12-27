@@ -1,8 +1,8 @@
 import asyncio
 import errno
 import json
-import shutil
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -603,6 +603,46 @@ def test_token_mkdir_racing_an_rmdir_retries(tmp_path, monkeypatch):
     with lease:
         assert lease.held
     assert refused
+
+
+def test_losing_the_takeover_to_another_process_is_no_error(tmp_path, monkeypatch):
+    """Another taker removes what this one renamed aside, before it claims it: APFS answers
+    EINVAL to the claim's mkdir then"""
+    lockfile = tmp_path / "abc.lock"
+    plant_foreign_lease(lockfile)
+    real_mkdir, lost = os.mkdir, []
+
+    def removed(path, *args, **kwargs):
+        if Path(path).name.startswith("claimed-"):
+            lost.append(path)
+            shutil.rmtree(lockfile)
+            raise OSError(errno.EINVAL, "Invalid argument", str(path))
+        return real_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", removed)
+    clock = FakeTime(newest_mtime(lockfile) + 2 * SLOW.stale_after)
+    lease = clock.lease(tmp_path, lockfile, SLOW)
+    with lease:
+        assert lost and lease.held and lease.broke == []
+
+
+def test_clearing_what_another_process_clears_is_no_error(tmp_path, monkeypatch):
+    """`shutil.rmtree` of Python 3.11 raises for an entry that went meanwhile, whatever its
+    ``ignore_errors``"""
+    lockfile = tmp_path / "abc.lock"
+    (lockfile / ("gone-" + "e" * 32)).mkdir(parents=True)
+    real_rmtree, cleared = shutil.rmtree, []
+
+    def rmtree(path, *args, **kwargs):
+        if Path(path).parent != lockfile:
+            return real_rmtree(path, *args, **kwargs)
+        cleared.append(path)
+        real_rmtree(lockfile)
+        raise FileNotFoundError(errno.ENOENT, "gone", str(path))
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+    with FakeTime(time.time()).lease(tmp_path, lockfile, SLOW) as lease:
+        assert cleared and lease.held
 
 
 def test_several_waiters_on_one_dead_lease(tmp_path, monkeypatch):
