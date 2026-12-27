@@ -3,6 +3,8 @@ field attribute, propagation at release and the absence suffix of a checksum tha
 see an accepted or dropped ``Absent``
 """
 
+import typing as ty
+
 import cloudpickle as cp
 import pytest
 
@@ -685,11 +687,100 @@ def TwoReads(x: int, xs: list[int]):
     return first.out, last.out, firsts.out, lasts.out
 
 
-def test_an_element_is_skipped_whichever_input_is_absent(submitter):
-    outputs = submitter(TwoReads(x=-1, xs=[1, -1, 3])).outputs
-    absent = Absent("negative", "Maybe")
-    assert outputs.first == outputs.last == absent
-    assert outputs.firsts == outputs.lasts == [12, absent, 14]
+@python.define(outputs=["left", "right"])
+def Both(left: ty.Any, right: ty.Any):
+    return left, right
+
+
+@workflow.define
+def TenPlus(x: int) -> int:
+    return workflow.add(Add(a=x, b=10)).out
+
+
+SOURCES = {
+    "node output": (lambda y, ys, b, bs: b.out, 11),
+    "graph input": (lambda y, ys, b, bs: y, 7),
+    "graph input, a list": (lambda y, ys, b, bs: ys, [1, 2]),
+    "combined output": (lambda y, ys, b, bs: bs.out, [2, 3]),
+    "nested workflow output": (
+        lambda y, ys, b, bs: workflow.add(TenPlus(x=y), name="W").out,
+        17,
+    ),
+    "list of both": (lambda y, ys, b, bs: [b.out, y, 3], [11, 7, 3]),
+    "dict of both": (lambda y, ys, b, bs: {"b": b.out, "y": y}, {"b": 11, "y": 7}),
+    "static": (lambda y, ys, b, bs: 5, 5),
+}
+
+
+@workflow.define(outputs=["one", "many"])
+def ReadsBoth(source: str, absent_first: bool, x: int, xs: list, y: int, ys: list):
+    """``Both`` reading a `Maybe` at one port and ``source`` at the other"""
+    one = workflow.add(Maybe(x=x), name="A")
+    many = workflow.add(Maybe().split(x=xs), name="M")
+    b = workflow.add(Inc(a=10), name="B")
+    bs = workflow.add(Inc().split(a=ys).combine("a"), name="Bs")
+    other = SOURCES[source][0](y, ys, b, bs)
+    ports = ("left", "right") if absent_first else ("right", "left")
+    found = [
+        workflow.add(Both(**dict(zip(ports, (t.out, other)))), name=name)
+        for name, t in (("One", one), ("Many", many))
+    ]
+    return tuple(getattr(node, ports[1]) for node in found)
+
+
+@pytest.mark.parametrize("absent_first", [True, False])
+@pytest.mark.parametrize("source", SOURCES)
+def test_a_skipped_element_may_read_any_source(submitter, source, absent_first):
+    task = ReadsBoth(
+        source=source, absent_first=absent_first, x=-1, xs=[1, -1, 3], y=7, ys=[1, 2]
+    )
+    outputs = submitter(task).outputs
+    absent, value = Absent("negative", "Maybe"), SOURCES[source][1]
+    assert outputs.one == absent
+    assert outputs.many == [value, absent, value]
+
+
+@workflow.define(outputs=["first", "last"])
+def SplitReads(x: int, ys: list, source: str):
+    """``Both`` split over ``source``, reading an ``Absent`` at its other port"""
+    t = workflow.add(Maybe(x=x), name="A")
+    bs = workflow.add(Inc().split(a=ys).combine("a"), name="Bs")
+    over = {
+        "graph input": ys,
+        "output": bs.out,
+        "static": [5, 6],
+    }[source]
+    first = workflow.add(Both(left=t.out).split(right=over), name="First")
+    last = workflow.add(Both(right=t.out).split(left=over), name="Last")
+    return first.right, last.left
+
+
+@pytest.mark.parametrize("source", ["graph input", "output", "static"])
+def test_a_skipped_element_may_be_split_over_any_source(submitter, source):
+    outputs = submitter(SplitReads(x=-1, ys=[1, 2], source=source)).outputs
+    assert outputs.first == outputs.last == [Absent("negative", "Maybe")] * 2
+
+
+@workflow.define(outputs=["first", "last"])
+def RecordReads(xs: list, paired: bool):
+    """``Both`` reading, for each of ``xs``, a `Maybe` of it and a value beside it"""
+    records = workflow.add(Both(right=10).split(left=xs), name="Records")
+    t = workflow.add(Maybe(x=records.left), name="T")
+    first = Both(left=t.out, right=records.right)
+    last = Both(left=records.right, right=t.out)
+    if paired:
+        first, last = (b.split(("_Records", "_T")) for b in (first, last))
+    first = workflow.add(first, name="First")
+    last = workflow.add(last, name="Last")
+    return first.right, last.left
+
+
+@pytest.mark.parametrize("paired", [True, False])
+@pytest.mark.parametrize("xs", [[-1], [1, -1, 3]])
+def test_a_skipped_element_may_read_the_value_beside_it(submitter, xs, paired):
+    outputs = submitter(RecordReads(xs=xs, paired=paired)).outputs
+    expected = [10 if x > 0 else Absent("negative", "Maybe") for x in xs]
+    assert outputs.first == outputs.last == expected
 
 
 def test_a_skipped_element_holds_no_value_it_read(submitter):
