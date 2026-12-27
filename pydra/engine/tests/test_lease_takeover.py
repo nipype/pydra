@@ -390,6 +390,29 @@ def test_a_directory_being_made_is_swept_whole(claim, monkeypatch):
     assert claim.losses() == []
 
 
+def test_a_counted_entry_a_rival_moved_goes_with_the_release(claim):
+    """The rival moves it just before the winner clears it, and gives up"""
+    taker = claim.lease()
+    record = taker.took
+
+    def took(broke):
+        record(broke)
+        [entry] = [e for e in claim.entries() if claim.record(e)["token"] == claim.x]
+        os.rename(claim.path / entry, claim.path / f"gone-{'0' * 32}")
+
+    def moved_again(source, target, *args):
+        if Path(target).name == f"gone-{claim.x}":
+            raise FileNotFoundError(2, "moved", str(source))
+        return real(source, target, *args)
+
+    taker.took, real = took, os.rename
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "rename", moved_again)
+        assert taker.try_take() is None
+    taker.__exit__(None, None, None)
+    assert not claim.path.exists() and claim.losses() == [claim.x]
+
+
 def test_a_directory_being_removed_cannot_become_the_holders(claim, monkeypatch):
     """``T`` gives its directory its name while another removes what is in it"""
     token = killed_after_moving_the_holder(claim, monkeypatch)

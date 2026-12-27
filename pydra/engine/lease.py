@@ -848,6 +848,8 @@ class DirectoryLease:
     broke: list[dict] = attrs.field(factory=list, init=False, repr=False)
     lost: str | None = attrs.field(default=None, init=False, repr=False)
     _token: str | None = attrs.field(default=None, init=False, repr=False)
+    # the tokens whose takeover this process has counted
+    _counted: frozenset[str] = attrs.field(default=frozenset(), init=False, repr=False)
     _heartbeat: _Heartbeat | None = attrs.field(default=None, init=False, repr=False)
     _last_seen: tuple[dict | None, float | None] = attrs.field(
         default=(None, None), init=False, repr=False
@@ -1413,7 +1415,8 @@ class DirectoryLease:
             self.took(self.broke)
         if not self.prove():
             return False
-        # what stays is reported to the next taker too
+        self._counted = frozenset(left)
+        # what stays goes at the release, or is reported to the next taker too
         with contextlib.suppress(OSError):
             for entry, name, _ in self._left(self._files.listdir(self.lockfile)):
                 if name in left:
@@ -1620,7 +1623,9 @@ class DirectoryLease:
         files.rmtree(claimed)  # anything made meanwhile
         try:
             remains = [e for e in files.listdir(self.lockfile) if e.startswith("gone-")]
-            left = {entry for entry, _, _ in self._left(remains)}
+            left = {
+                e for e, name, _ in self._left(remains) if name not in self._counted
+            }
             left.update(self._holding(remains)[1])
             remains = [e for e in remains if e not in left]
         except OSError:
