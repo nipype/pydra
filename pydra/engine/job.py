@@ -759,6 +759,15 @@ class Job(ty.Generic[TaskType]):
         """Whether a worker pool's claim is the job's lease, in place of one of the store's"""
         return self.claim is not None and self._has_work_dir and not self.can_resume
 
+    @property
+    def ends_with_worker(self) -> bool:
+        """Whether nothing the job is known to use outlives the pool worker that runs it: no lease
+        of the store's own, and no command its environment runs detached (a Docker container)
+        """
+        return self.under_claim and not (
+            self.resolves_reference and self.environment.detached
+        )
+
     def _acquire(self):
         """The lease guarding the job; a resumable job's work directory is stable across
         runs, so a store with work directories guards it whatever its de-duplication."""

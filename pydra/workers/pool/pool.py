@@ -577,6 +577,7 @@ class WarmPool:
         self._started: dict[str, WorkerHandle] = {}
         # token -> a worker that left and has no `ENDED_MARK` yet
         self._ending: dict[str, WorkerHandle] = {}
+        self._gone_at: dict[str, float] = {}  # token -> when nothing of it was left
         self._ready: set[str] = set()
         self._stopped: set[str] = set()
         self._failures: dict[str, int] = collections.defaultdict(int)
@@ -2109,8 +2110,8 @@ class WarmPool:
                     continue
                 ready = token in self._stopped or token in self._ready
                 ready = ready or self.pool.worker_record(token, "ready.json")
-                del self._started[token]
                 self._ending[token] = h
+                del self._started[token]
                 self._stopped.discard(token)  # stopped by this pool: not a failed start
                 self._ready.discard(token)
                 if ready:
@@ -2124,7 +2125,7 @@ class WarmPool:
                 failed_now.add(h.worker_class)
             if id(h) not in live_ids and token in self._started:
                 unread.add(h.worker_class)
-        self._mark_ended()
+        self._mark_ended(now)
         wanted = self._demand()
         # ``idle_polls`` polls, the first at once, as a worker counts them
         idle_bound = (self.settings.idle_polls - 1) * self.settings.poll_s
@@ -2185,21 +2186,27 @@ class WarmPool:
                     self._stopped.update(h.token for h in surplus)
                     self._stop_workers(surplus)
 
-    def _mark_ended(self) -> None:
-        """Mark each worker that left once every process of it is known to have ended. One whose
-        call took a lease of the store's own is not marked: the next holder of its claim would
-        spend the job's time waiting for that lease."""
+    def _mark_ended(self, now: float) -> None:
+        """Mark each worker that left once every process of it is known to have ended, and
+        ``attribute_delay`` later, when a taker on another host sees what it wrote last. One whose
+        call is not known to end with it is not marked (`Job.ends_with_worker`): its container may
+        still run, or the next holder of its claim would spend the job's time waiting for its lease
+        of the store's own."""
+        delay = self.settings.lease.attribute_delay
         for token, h in list(self._ending.items()):
             with self._retrying(f"the end of worker {token}"):
                 if h.gone():
+                    if now - self._gone_at.setdefault(token, now) < delay:
+                        continue
                     call = self.pool.in_flight(token)
-                    if call is None or call.get("under_claim"):
+                    if call is None or call.get("ends_with_worker"):
                         self.pool.write_worker_record(
                             token, ENDED_MARK, {"at": time.time()}
                         )
                     h.forget()
                 if h.witness is None:
                     del self._ending[token]
+                    self._gone_at.pop(token, None)
 
     def _first_ready(self, token: str) -> bool:
         """Whether the ready mark of a worker not known ready is seen now, which restarts the waits:

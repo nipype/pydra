@@ -38,10 +38,13 @@ BOUND = 120.0  # seconds any wait on another process may take before the test fa
 TASKS = """
 import json
 import os
+import sys
 import time
 from pathlib import Path
 from uuid import uuid4
 from pydra.compose import python, workflow
+from pydra.engine.procgroup import ProcessProvider
+from pydra.engine.resident import Provided
 from pydra.utils.resources import ComputeResources
 
 
@@ -93,6 +96,32 @@ def Crash(where: str) -> str:
 
     d = Path(where)
     if not (d / "first").exists():
+        (d / "first").touch()
+        os.kill(os.getpid(), signal.SIGKILL)
+    return "later"
+
+
+class Stubborn(ProcessProvider):
+    # its server ignores SIGTERM and writes its pid
+    name = "stubborn"
+
+    def argv(self, spec, device):
+        code = (
+            "import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "f = open(sys.argv[1] + '.part', 'w'); f.write(str(os.getpid())); f.close(); "
+            "os.rename(sys.argv[1] + '.part', sys.argv[1]); time.sleep(600)"
+        )
+        return [sys.executable, "-c", code, os.path.join(spec, "server")]
+
+
+@python.define
+def CrashWithServer(server: Provided[str, "stubborn"], where: str) -> str:
+    import signal
+
+    d = Path(where)
+    if not (d / "first").exists():
+        while not (d / "server").exists():
+            time.sleep(0.01)
         (d / "first").touch()
         os.kill(os.getpid(), signal.SIGKILL)
     return "later"
@@ -1459,6 +1488,10 @@ class Pending(NeverStarts):
         self.handles.clear()
 
 
+NEVER_STALE = LeaseSettings(
+    stale_after=3600.0, renew_fraction=0.001, attribute_delay=0.0, timeout=7200.0
+)
+
 IN_USE, REFUSED, UNUSED = None, PermissionError, ProcessLookupError
 
 
@@ -1511,19 +1544,22 @@ def test_when_a_worker_is_known_to_have_ended(
             os.close(write)
 
 
-@pytest.mark.parametrize("under_claim", [True, False])
+@pytest.mark.parametrize("ends_with_worker", [True, False])
 def test_a_worker_is_marked_ended_once_it_is_known_to_be(
-    tmp_path, tasks, pools, monkeypatch, under_claim
+    tmp_path, tasks, pools, monkeypatch, ends_with_worker
 ):
-    """A coordinator marks a worker of its own, at the first poll that knows; not one whose call
-    took a lease of the store's."""
+    """A coordinator marks a worker of its own, ``attribute_delay`` after it knows; not one whose
+    call is not known to end with it."""
     from pydra.workers.pool.substrate import WorkerHandle
 
     known = [False]
     monkeypatch.setattr(WorkerHandle, "gone", lambda self: known[0])
     substrate = Pending()
     sub = _submitter(tmp_path)
-    pool = _polling_pool(tmp_path, pools, sub, substrate=substrate)
+    lease = LeaseSettings(stale_after=60.0, attribute_delay=5.0, timeout=120.0)
+    pool = _polling_pool(
+        tmp_path, pools, sub, substrate=substrate, settings=_settings(lease=lease)
+    )
     pool.bind(lambda job, outcome: None)
     pool.submit(_round(sub, tasks, [1]))
     pool._write()
@@ -1532,7 +1568,8 @@ def test_a_worker_is_marked_ended_once_it_is_known_to_be(
     handle.witness = open(os.devnull, "rb")
     other = "f" * 32
     for token in (handle.token, other):
-        pool.pool.write_call(token, 1, {"under_claim": under_claim, "jobs": []})
+        record = {"ends_with_worker": ends_with_worker, "jobs": []}
+        pool.pool.write_call(token, 1, record)
     pool._scale(1.0)
     known[0] = True
     pool._scale(2.0)
@@ -1542,8 +1579,11 @@ def test_a_worker_is_marked_ended_once_it_is_known_to_be(
     pool._scale(3.0)
     assert not pool.pool.worker_ended(handle.token)
     known[0] = True
-    pool._scale(4.0)
-    assert pool.pool.worker_ended(handle.token) is under_claim
+    for now in (4.0, 8.9):
+        pool._scale(now)
+        assert not pool.pool.worker_ended(handle.token)
+    pool._scale(9.0)
+    assert pool.pool.worker_ended(handle.token) is ends_with_worker
     assert not pool.pool.worker_ended(other)
     assert handle.witness is None and handle.token not in pool._ending
 
@@ -1556,15 +1596,152 @@ def test_the_job_of_a_killed_worker_does_not_wait_for_its_claim_to_age(
     where = tmp_path / "runs"
     where.mkdir()
     sub = _submitter(tmp_path)
-    lease = LeaseSettings(
-        stale_after=3600.0, renew_fraction=0.001, attribute_delay=0.0, timeout=7200.0
-    )
-    pool = _warm(tmp_path, pools, sub, settings=_settings(lease=lease))
+    pool = _warm(tmp_path, pools, sub, settings=_settings(lease=NEVER_STALE))
     runner = _drive(sub, tasks.OneCrash(where=str(where)), pool)
     ((job, _),) = runner.reported
-    with _raw_as(pool.root, lease) as raw:
+    with _raw_as(pool.root, NEVER_STALE) as raw:
         gens = [r["cause"] for _, r in raw.generations(*_key(sub, job))]
     assert gens == ["put", "takeover"]
+
+
+def _first_worker_ended(pool, jobs) -> bool:
+    """Put ``jobs`` on the pool, wait until its first worker has ended and the coordinator is done
+    with it, and return whether it was marked ended"""
+    pool.bind(lambda job, outcome: None)
+    pool.submit(jobs)
+    _wait(lambda: pool.substrate.handles, "a worker to start")
+    first = pool.substrate.handles[0]
+    _wait(
+        lambda: first.token not in pool._started and first.token not in pool._ending,
+        "the coordinator to be done with the worker",
+    )
+    return pool.pool.worker_ended(first.token)
+
+
+@pytest.fixture
+def runs(tmp_path):
+    where = tmp_path / "runs"
+    where.mkdir()
+    return where
+
+
+posix_only = pytest.mark.skipif(
+    not POSIX, reason="a process group is watched on POSIX only"
+)
+
+
+@posix_only
+@pytest.mark.parametrize("resumable", [False, True])
+def test_a_worker_whose_job_held_a_lease_of_the_stores_is_not_marked(
+    tmp_path, tasks, pools, runs, resumable
+):
+    sub = _submitter(tmp_path)
+    pool = _warm(tmp_path, pools, sub, settings=_settings(lease=NEVER_STALE))
+    [job] = _round(sub, tasks, [], task=tasks.OneCrash(where=str(runs)))
+    job._can_resume = resumable
+    assert _first_worker_ended(pool, [job]) is not resumable
+
+
+@posix_only
+def test_a_worker_is_not_marked_while_its_providers_process_runs(
+    tmp_path, tasks, pools, runs, monkeypatch
+):
+    """The provider's server outlives its worker until it is killed; the mark waits for it"""
+    sub = _submitter(tmp_path)
+    sub.providers = (tasks.Stubborn(),)
+    pool = _warm(
+        tmp_path,
+        pools,
+        sub,
+        settings=_settings(lease=NEVER_STALE),
+        providers=[f"{tasks.__name__}:Stubborn"],
+    )
+    alive = {}  # worker -> whether the server ran when it was marked
+    write = pool.pool.write_worker_record
+
+    def recording(token, name, record):
+        if name == "ended.json":
+            try:
+                os.kill(int((runs / "server").read_text()), 0)
+                alive[token] = True
+            except ProcessLookupError:
+                alive[token] = False
+        write(token, name, record)
+
+    monkeypatch.setattr(pool.pool, "write_worker_record", recording)
+    task = tasks.CrashWithServer(server=str(runs), where=str(runs))
+    assert _first_worker_ended(pool, [Job(task=task, submitter=sub, name="c")])
+    assert alive[pool.substrate.handles[0].token] is False
+
+
+@posix_only
+def test_a_worker_killed_by_a_stop_is_not_marked(tmp_path, tasks, pools, runs):
+    """`LocalSubstrate.stop` kills the clients of containers with the worker: they may run on"""
+    sub = _submitter(tmp_path)
+    pool = _warm(tmp_path, pools, sub, settings=_settings(lease=NEVER_STALE))
+    jobs = _round(sub, tasks, [], task=tasks.OneGate(where=str(runs)))
+    pool.bind(lambda job, outcome: None)
+    pool.submit(jobs)
+    _wait(lambda: (runs / "first").exists(), "the job to start")
+    first = pool.substrate.handles[0]
+    pool.substrate.stop_wait = 0.0
+    pool.substrate.stop([first])
+    first.process.wait(BOUND)
+    _wait(
+        lambda: first.token not in pool._started and first.token not in pool._ending,
+        "the coordinator to be done with the worker",
+    )
+    assert not first.gone() and not pool.pool.worker_ended(first.token)
+
+
+FAKE_DOCKER = """#!{python}
+# ``docker run`` whose container is no child of the client, which ends with its worker
+import os, signal, subprocess, sys
+code = "import os, sys, time; open(sys.argv[1], 'a').write(str(os.getpid()) + ' '); time.sleep(600)"
+container = subprocess.Popen(
+    [sys.executable, "-c", code, {started!r}],
+    start_new_session=True,
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+while not os.path.exists({started!r}):
+    pass
+os.kill(os.getppid(), signal.SIGKILL)
+"""
+
+
+@posix_only
+def test_a_worker_whose_container_may_run_on_is_not_marked(
+    tmp_path, pools, tasks, runs, monkeypatch
+):
+    """The worker and the client of its job's container have ended; the container runs on"""
+    from pydra.compose import shell
+    from pydra.environments.docker import Docker
+
+    started = runs / "started"
+    client = tmp_path / "bin" / "docker"
+    client.parent.mkdir()
+    client.write_text(FAKE_DOCKER.format(python=sys.executable, started=str(started)))
+    client.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{client.parent}{os.pathsep}{os.environ['PATH']}")
+    sub = _submitter(tmp_path)
+    pool = _warm(tmp_path, pools, sub, settings=_settings(lease=NEVER_STALE))
+    task = shell.define("true")()
+    job = Job(
+        task=task,
+        submitter=sub,
+        name="d",
+        environment=Docker(image="busybox", identity="sha256:0"),
+    )
+    try:
+        assert not _first_worker_ended(pool, [job])
+        [container] = started.read_text().split()
+        os.kill(int(container), 0)
+    finally:
+        pool.close()
+        for pid in started.read_text().split() if started.exists() else ():
+            os.kill(int(pid), signal.SIGKILL)
 
 
 class _Events(logging.Handler):

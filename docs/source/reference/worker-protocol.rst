@@ -111,13 +111,19 @@ heartbeat or when it calls ``prove()``.
 
 A ticket's claim names its worker, and is taken over before it is stale in one case: the worker's
 directory holds ``ended.json``. A coordinator writes it for a worker process it started itself on
-this host, once that process, its process group and the process groups of its providers are known to
-have ended, so that nothing still runs the job. The takeover is the same, loss record included. A
-worker that sees the mark after it judged the claim live takes it up to one renewal later. The mark
-is not written, and age decides, for a worker on another host or started by hand or by Slurm, on
-Windows, after the coordinator stopped the worker by force, and where the worker's last call took a
-lease of the store's own (a ``PickleStore``, or a job that can resume). A process that a job moves to
-a session of its own is not seen.
+this host, ``attribute_delay`` after that process, its process group and the process groups of its
+providers are known to have ended. The takeover is the same, loss record included. A worker that
+judged the claim live before it sees the mark takes it up to one renewal later. The mark is not
+written, and age decides, for a worker on another host or started by hand or by Slurm, on Windows,
+after the coordinator stopped the worker by force, and where the worker's last call ran a shell task
+in a Docker container, which outlives its client, or took a lease of the store's own (a
+``PickleStore``, or a job that can resume).
+
+.. warning::
+
+   A process that a job starts in a session of its own (``start_new_session``, ``setsid``, a daemon,
+   a container the job starts itself) is not seen. When the worker is killed, it may still run while
+   the next worker runs the job again.
 
 A named lease may also be taken under an open directory, with
 ``DirectoryLease.under(storage_dir, "name.lease", settings, mode=0o750)``, where ``storage_dir``

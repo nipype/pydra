@@ -943,6 +943,7 @@ def test_a_group_holds_the_witness_until_it_is_gone(tmp_path, witness):
         with pytest.raises(BlockingIOError):
             os.read(read, 1)
         os.kill(group.pid, signal.SIGKILL)  # the shim alone: its command holds it still
+        group.proc.wait(60)
         with pytest.raises(BlockingIOError):
             os.read(read, 1)
         group.stop()

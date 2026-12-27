@@ -2351,7 +2351,7 @@ class Worker:
                 "ticket": claim.digest,
                 "jobs": listed,
                 "deadline": deadline,
-                "under_claim": job.under_claim,
+                "ends_with_worker": job.ends_with_worker,
                 "uuid": uuid.uuid4().hex,
             },
         )

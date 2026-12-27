@@ -218,8 +218,10 @@ Settings that matter on a cluster
     How late a client may see a directory change on the shared storage: 60 s (the NFS default
     ``acdirmax``) unless you know your mount. The pool probes the storage when it is created and
     refuses a root whose measured delay is larger. ``stale_after`` must exceed two renewals plus
-    this delay; a worker that dies is taken over ``stale_after`` after its last heartbeat (at once
-    when it is a ``LocalSubstrate``'s and none of its processes is left).
+    this delay; a worker that dies is taken over ``stale_after`` after its last heartbeat (once
+    ``attribute_delay`` has passed when it is a ``LocalSubstrate``'s and none of its processes is
+    seen to be left). A process that a job starts in a session of its own (``start_new_session``,
+    ``setsid``, a daemon) is not seen: it may still run when the job starts again.
 ``PoolSettings.poll_s``
     The longest wait between two polls: the coordinator's of the queues and the Slurm queue (one
     ``squeue`` per ``poll_s`` for the whole process), and an idle worker's for a claim. The
