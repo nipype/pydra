@@ -15,6 +15,8 @@ class Native(base.Environment):
     Native environment, i.e. the tasks are executed in the current shell environment.
     """
 
+    detached: ty.ClassVar[bool] = False
+
     def execute(self, job: "Job[shell.Task]") -> dict[str, ty.Any]:
         # The tool a worker finds must be the one the job was keyed by (RFC 0004 5.2)
         check_in_worker(job.task, job.record.get("job", {}).get("tool_version"))

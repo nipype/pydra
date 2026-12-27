@@ -42,7 +42,7 @@ from pydra.engine.store import (
     check_declared_code,
 )
 from pydra.engine.submitter import Submitter
-from pydra.environments import docker, native, singularity
+from pydra.environments import base, docker, lmod, native, singularity
 from pydra.scripts.cli import crash
 from pydra.utils.storagedir import IS_WINDOWS, StoreAges, StorePolicy
 
@@ -119,6 +119,10 @@ def test_which_lease_guards_a_job(tmp_path, claimed, resumable, portable):
     assert isinstance(job._acquire(), DirectoryLease) is not job.under_claim
 
 
+class _Elsewhere(base.Environment):
+    """An environment that resolves no reference and says nothing of where its command runs"""
+
+
 @pytest.mark.parametrize(
     "environment, ends",
     [
@@ -126,11 +130,13 @@ def test_which_lease_guards_a_job(tmp_path, claimed, resumable, portable):
         (singularity.Singularity(image="a.sif"), True),
         (docker.Docker(image="a"), False),
         (docker.Docker(image="a", warm=True), False),
+        (lmod.Lmod(modules=["m"]), True),
+        (_Elsewhere(), False),
     ],
 )
 def test_which_jobs_end_with_their_worker(tmp_path, environment, ends):
-    """A command in a Docker container is no child of the worker; a python task ignores its
-    environment"""
+    """A command in a Docker container is no child of the worker, nor is one of an environment that
+    does not say so; a python task ignores its environment"""
     _, sub = portable_submitter(tmp_path)
     for task, expected in ((shell.define("true")(), ends), (_Inc(a=1), True)):
         job = Job(task=task, submitter=sub, name="j", environment=environment)

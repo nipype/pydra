@@ -28,6 +28,7 @@ class Lmod(base.Environment):
     modules: list[str] = attrs.field(converter=ensure_list)
 
     resolves: ty.ClassVar[bool] = True
+    detached: ty.ClassVar[bool] = False
 
     @modules.validator
     def _validate_modules(self, _, value: ty.Any) -> None:

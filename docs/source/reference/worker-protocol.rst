@@ -116,7 +116,8 @@ providers are known to have ended. The takeover is the same, loss record include
 judged the claim live before it sees the mark takes it up to one renewal later. The mark is not
 written, and age decides, for a worker on another host or started by hand or by Slurm, on Windows,
 after the coordinator stopped the worker by force, and where the worker's last call ran a shell task
-in a Docker container, which outlives its client, or took a lease of the store's own (a
+in an environment whose command may outlive it (``Environment.detached``: a Docker container
+outlives its client), or took a lease of the store's own (a
 ``PickleStore``, or a job that can resume).
 
 .. warning::
