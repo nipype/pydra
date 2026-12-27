@@ -109,6 +109,68 @@ is older than ``stale_after`` on the storage clock; takeover renames the holder'
 so of several takers exactly one succeeds, and a holder that was taken over learns it at its next
 heartbeat or when it calls ``prove()``.
 
+The taker's own directory is in the lease before the holder's is moved, so the lease is never free
+in between, and whoever holds it has recorded the loss. With ``X`` the holder's token and ``T``
+the taker's, the lease directory holds, when the taker dies or stalls *after* each step:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 26 24 20
+
+   * - Step of the taker
+     - The lease holds
+     - Who may go on
+     - The loss of ``X``
+   * - judged ``X``
+     - ``X``
+     - any taker, at once
+     - counted by the one that wins
+   * - made its directory, with its record
+     - ``X``, ``gone-m(T)``
+     - any taker, at once; ``X`` too, if it still runs
+     - counted by the one that wins; none if ``X`` releases
+   * - moved ``X`` (one rename, one winner)
+     - ``gone-t(T)``, ``gone-m(T)``
+     - this taker; another once ``gone-m(T)`` is stale
+     - counted by the one that goes on
+   * - gave its directory its name: holds the lease
+     - ``gone-t(T)``, ``T``
+     - this taker; another once ``T`` is stale
+     - counted by the one that goes on
+   * - recorded the loss (``losses/<digest>/<n>``)
+     - ``gone-t(T)``, ``T``
+     - as above
+     - recorded; a later taker finds the token in ``losses/`` and does not record it again
+   * - named it as counted
+     - ``gone-X``, ``T``
+     - as above
+     - recorded
+   * - removed it
+     - ``T``
+     - as above
+     - recorded
+
+``gone-m(T)`` and ``gone-t(T)`` are 32 hex digits derived from ``T``. A taker that takes over a
+taker makes the same steps, with ``gone-m(T)`` or ``T`` as the entry it moves, and
+records ``T`` as lost too. A taker that gives up, for example because
+the loss could not be written, removes its own directory and leaves ``gone-t(T)``, which any other
+takes at once. One that stalled past ``stale_after`` finds its directory gone at its next rename or
+at the ``prove()`` before it removes anything, and changes nothing but its own directory.
+
+On a network file system:
+
+* moving ``X`` is one rename by name on the server and uses no listing. A listing or attributes from
+  before a takeover only make a taker try, and its rename then finds nothing;
+* a taker's look for another holder, after its own rename in the same directory, does use a listing.
+  It matters only where another process listed the lease in the middle of these renames. The NFS
+  client drops its cached listing of a directory it has changed itself;
+* what a listing does not show yet of an earlier takeover is not counted by that taker. It stays, and
+  the next one counts it.
+
+A worker of a version without these steps can use the same pool. It clears ``gone-`` entries as
+remains, so it may take a lease without a loss record, as before, and the taker it overtook finds
+its directory gone.
+
 A ticket's claim names its worker, and is taken over before it is stale in one case: the worker's
 directory holds ``ended.json``. A coordinator writes it for a worker process it started itself on
 this host, ``attribute_delay`` after that process, its process group and the process groups of its

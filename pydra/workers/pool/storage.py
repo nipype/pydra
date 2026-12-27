@@ -1613,17 +1613,28 @@ class PoolRoot:
             return [r for n in numbers if (r := _read_record(d, str(n))) is not None]
 
     def _record_loss(self, q: _Queue, digest: str, broke: list[dict]) -> int:
-        lost = [
-            {"token": (b.get("holder") or {}).get("token"), "age": b.get("age")}
-            for b in broke
-        ]
+        """Record the lost holders ``broke`` in one ``losses/<digest>/<n>``, but for those a record
+        there names; return the number of the record written, or of the last that names one.
+        """
+        lost = {b["token"]: b for b in broke}
         with _dir(q.losses, digest) as d:
             numbers = sorted(int(n) for n in _names(d) if _GEN.fullmatch(n))
-            n = numbers[-1] + 1 if numbers else 0
+            n = named = 0
             while True:
-                record = {"broke": lost, "uuid": uuid.uuid4().hex}
-                if _create(d, str(n), jcs(record)) != "exists":
-                    return n
+                if n not in numbers:
+                    record = {
+                        "broke": [
+                            {"token": t, "age": b["age"]} for t, b in lost.items()
+                        ],
+                        "uuid": uuid.uuid4().hex,
+                    }
+                    if _create(d, str(n), jcs(record)) != "exists":
+                        return n
+                for b in (_read_record(d, str(n)) or {}).get("broke", []):
+                    if lost.pop(b.get("token"), None) is not None:
+                        named = n
+                if not lost:
+                    return named
                 n += 1
 
     # -- worker classes and workers ------------------------------------------------------
@@ -2057,6 +2068,7 @@ class PoolRoot:
         beat: ty.Literal["thread", "external"],
         worker: str | None = None,
     ) -> "Claim | None":
+        losses: list[int] = []
         lease = DirectoryLease.at(
             q.path / "claims" / f"{digest}.lease",
             self._lease_settings,
@@ -2065,6 +2077,7 @@ class PoolRoot:
             refused_since=q.refused.get(digest),
             name=worker,
             ended=self.worker_ended,
+            took=lambda broke: losses.append(self._record_loss(q, digest, broke)),
         )
         try:
             wait = lease.try_take()
@@ -2079,8 +2092,7 @@ class PoolRoot:
             return None
         claim = Claim(self, q, digest, ticket, lease, slot)
         try:
-            if lease.broke:
-                claim.loss = self._record_loss(q, digest, lease.broke)
+            claim.loss = losses[-1] if lease.broke else None
             self._settle(q, digest)  # an outcome whose writer died before its mark
             for job in ticket.jobs:
                 claim._state(job, repair=True)
