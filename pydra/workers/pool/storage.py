@@ -1755,29 +1755,131 @@ class PoolRoot:
                 found[m.group(2)] = max(found.get(m.group(2), 0), int(m.group(1)))
         return found
 
-    def release_holds(self, queue: str, label: str | None = None) -> int:
-        """Lift the holds of ``queue`` (of the residency ``label`` only, when given), whatever their
-        epoch, and remove the lifted residencies' fault records, so their counts start again;
-        return how many holds were lifted (``pydracli pool release-hold``)."""
+    def held_reason(self, queue: str, epoch: int, label: str, budget: int) -> str:
+        """Why ``label`` is held on ``queue`` in ``epoch``, from its fault records there."""
         q = self.queue(queue)
-        lifted = 0
-        labels = set()
-        for name in _names(q.dir):
-            m = _HELD.fullmatch(name)
-            if m and (label is None or m.group(2) == label):
-                labels.add(m.group(2))
-                with contextlib.suppress(FileNotFoundError):
-                    q.dir.unlink(name)
-                    lifted += 1
+        records = self._faults(q, f"{epoch}-{label}")
+        what = "warm environment" if self._names_environment(q, label) else "residency"
+        why = (
+            f"{what} {label} held on queue {queue!r} after {len(records)} infrastructure "
+            f"faults in coordinator epoch {epoch} (the budget is {budget})"
+        )
+        if records:
+            last, fault = records[-1], records[-1].get("fault") or {}
+            why += (
+                f"; the latest, at {last.get('phase')}: {fault.get('type')}: "
+                f"{fault.get('message')}"
+            )
+        return why
+
+    def _fault_names(self, q: _Queue, label: str) -> list[str]:
+        """The names in ``faults/`` of ``label``'s records, one per epoch."""
         with _dir(q.dir, "faults") as faults:
-            for name in _names(faults):
-                epoch, _, owner = name.partition("-")
-                if epoch.isdigit() and owner in labels:
+            names = [n.partition("-") for n in _names(faults)]
+        return [
+            "-".join((e, own)) for e, _, own in names if e.isdigit() and own == label
+        ]
+
+    def _faults(self, q: _Queue, name: str) -> list[dict]:
+        """The fault records of ``faults/<name>/``, in order."""
+        with _dir(q.dir, "faults") as faults:
+            d = _child(faults, name)
+            if d is None:
+                return []
+            with d:
+                numbers = sorted(int(n) for n in _names(d) if _GEN.fullmatch(n))
+                return [r for n in numbers if (r := _read_record(d, str(n)))]
+
+    def _names_environment(self, q: _Queue, label: str) -> bool:
+        """Whether ``label`` names a warm environment: a ticket it faulted has another residency."""
+        names = self._fault_names(q, label)
+        digests = {str(r.get("ticket")) for n in names for r in self._faults(q, n)}
+        tickets = [self._claimable(q, d) for d in digests if FINGERPRINT.fullmatch(d)]
+        return any(t is not None and t.residency_label != label for t in tickets)
+
+    def open_tickets(self, queue: str, label: str) -> list[str]:
+        """The unresolved tickets of ``queue`` a hold of ``label`` may stop: those of that
+        residency, or every one when ``label`` names a warm environment."""
+        q = self.queue(queue)
+        every = self._names_environment(q, label)
+        found = []
+        for seq, segment, slots, resolved, _ in self._segments(q):
+            for n in slots:
+                digest = None if n in resolved else self._target(q, segment, seq, n)
+                ticket = None if digest is None else self._claimable(q, digest)
+                if ticket is not None and (every or ticket.residency_label == label):
+                    found.append(digest)
+        return found
+
+    def withdraw(
+        self, queue: str, digest: str, which: ty.Callable[[JobKey], bool]
+    ) -> bool:
+        """Withdraw (reason ``cancel``) the jobs of ticket ``digest`` whose key ``which`` accepts and
+        that have no final outcome; False when another process's live claim prevents it.
+        """
+        claim = self.take(queue, digest)
+        if claim is None:
+            return digest not in self.claimed(queue)
+        try:
+            for entry in claim.ticket.jobs:
+                if not which(entry.key) or claim.current(entry) is None:
+                    continue
+                if claim._state(entry)[0] == "expired":
+                    claim.takeover(entry)
+                if claim.withdraw(entry, "cancel") is None:
+                    return False
+        finally:
+            claim.release()
+        return True
+
+    def release_holds(
+        self,
+        queue: str,
+        label: str | None = None,
+        followed: ty.Container[JobKey] = frozenset(),
+    ) -> bool:
+        """Release the holds of ``queue`` (of ``label`` only, when given), whatever their epoch:
+        withdraw the jobs of `open_tickets` that are not ``followed``, then remove the label's fault
+        records, so its count starts again, and its marks. The marks of a label stay, and False is
+        returned, while a live claim keeps one of its tickets."""
+        q = self.queue(queue)
+        labels = set(self.holds(queue, epoch=0)) if label is None else {label}
+        released = True
+        for held in sorted(labels):
+            tickets = self.open_tickets(queue, held)
+            free = [
+                self.withdraw(queue, d, lambda k: k not in followed) for d in tickets
+            ]
+            if not all(free):
+                released = False
+                continue
+            with _dir(q.dir, "faults") as faults:
+                for name in self._fault_names(q, held):
                     aside = f"lifted-{uuid.uuid4().hex}"
                     with contextlib.suppress(FileNotFoundError):
                         faults.rename(name, faults, aside)
                         shutil.rmtree(q.path / "faults" / aside, ignore_errors=True)
-        return lifted
+            for name in _names(q.dir):
+                if (m := _HELD.fullmatch(name)) and m.group(2) == held:
+                    with contextlib.suppress(FileNotFoundError):
+                        q.dir.unlink(name)
+        return released
+
+    def live_coordinator(self) -> tuple[int, dict | None] | None:
+        """The newest coordinator epoch whose lease is live, with its holder; None when none is."""
+        for epoch in reversed(self.epochs()):
+            if (self.path / "coordinator" / str(epoch) / "ended").exists():
+                continue
+            lease = self.coordinator_lease(epoch, beat="external")
+            try:
+                wait = lease.try_take()
+            except LeaseTimeout:
+                wait = 0.0
+            if wait is None:  # free or stale: not live
+                lease.__exit__(None, None, None)
+                continue
+            return epoch, lease.holder()
+        return None
 
     def _current(self, epoch: int | None) -> int:
         if epoch is not None:

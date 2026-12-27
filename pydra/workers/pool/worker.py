@@ -1735,11 +1735,7 @@ class Worker:
             )
             return "stopped"
         self.pool.hold(claim.queue, epoch, label)
-        reason = (
-            f"{what} {label} held on queue {claim.queue!r} after {count} infrastructure "
-            f"faults in coordinator epoch {epoch} (the budget is {budget}); the latest, at "
-            f"{phase}: {fault.type}: {fault.message}"
-        )
+        reason = self.pool.held_reason(claim.queue, epoch, label, budget)
         logger.error(reason, extra={"event": "held", "residency": label})
         self._holds[(claim.queue, label)] = (epoch, reason, fault)
         group["stop"] = True

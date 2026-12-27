@@ -868,7 +868,7 @@ def test_coordinator_follows_the_outcomes_hold_label(
         assert not held("plain5") and not held("fine6")
 
         starts_fail[0] = False
-        assert release_hold(pool.pool.path, "cpu", _env_label(first[0])) == 1
+        assert release_hold(pool.pool.path, "cpu", _env_label(first[0]))
         (again,) = jobs("broken")
         pool.submit([again])
         assert held(again.name)  # the running coordinator keeps the hold for its epoch
@@ -921,7 +921,7 @@ def test_release_hold_clears_the_environment_hold(
     assert label in q.pool.holds("cpu")
 
     fake.fail_start = False
-    assert release_hold(q.pool.path, "cpu", label) == 1
+    assert release_hold(q.pool.path, "cpu", label)
     assert q.pool.holds("cpu") == {}
     src = _input(tmp_path / "inputs" / "in-new.txt", "new\n")
     (d,) = q.jobs([Cp(in_file=src)], "d")

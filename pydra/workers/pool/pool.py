@@ -280,6 +280,16 @@ def _label(residency: ty.Sequence[dict]) -> str:
     return hashlib.sha256(jcs(list(residency))).hexdigest()
 
 
+def _hold_labels(job: "Job", residency: ty.Sequence[dict]) -> ty.Iterator[str]:
+    """The labels a hold of which stops ``job``: its residency's, then its warm environment's."""
+    from pydra.workers.pool.placement import warm_environment_label
+
+    yield _label(residency)
+    label = warm_environment_label(job)
+    if label is not None:
+        yield label
+
+
 def _classifier_reference(obj: ty.Any) -> str:
     """The ``module:qualname`` a worker imports the classifier ``obj`` by: a module-level function, or
     a class it makes with no arguments, or such a reference itself.
@@ -565,6 +575,9 @@ class WarmPool:
         self._reports: dict[object, ty.Callable[["Job", "Outcome"], None]] = {}
         self._by_key: dict[JobKey, _Job] = {}  # the open job followed for each key
         self._lock = threading.RLock()
+        self._pass = (
+            threading.RLock()
+        )  # held for a poll and for a release, before `_lock`
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -672,26 +685,10 @@ class WarmPool:
 
     # -- one live coordinator ------------------------------------------------------------------
 
-    def _live_coordinator(self) -> tuple[int, dict | None] | None:
-        """The newest coordinator epoch whose lease is live, with its holder; None when none is."""
-        for epoch in reversed(self.pool.epochs()):
-            if (self.root / "coordinator" / str(epoch) / "ended").exists():
-                continue
-            lease = self.pool.coordinator_lease(epoch, beat="external")
-            try:
-                wait = lease.try_take()
-            except LeaseTimeout:
-                wait = 0.0
-            if wait is None:  # free or stale: not live
-                lease.__exit__(None, None, None)
-                continue
-            return epoch, lease.holder()
-        return None
-
     def _await_coordinators(self) -> None:
         began, logged = time.monotonic(), False
         while True:
-            live = self._live_coordinator()
+            live = self.pool.live_coordinator()
             if live is None:
                 return
             epoch, holder = live
@@ -782,21 +779,11 @@ class WarmPool:
                     ).append(gone)
                 gone.ticket = None
         for (queue, digest), group in by_ticket.items():
+            keys = {j.key for j in group}
             try:
-                claim = self.pool.take(queue, digest)
+                self.pool.withdraw(queue, digest, keys.__contains__)
             except Exception as err:  # the storage: left to the ticket's holder
                 logger.warning("cancelling on ticket %s failed: %s", digest, err)
-                continue
-            if claim is None:
-                continue
-            try:
-                entries = {e.key: e for e in claim.ticket.jobs}
-                for j in group:
-                    entry = entries.get(j.key)
-                    if entry is not None and claim.current(entry) is not None:
-                        claim.withdraw(entry, "cancel")
-            finally:
-                claim.release()
         self._deliver(
             [(j.job, j, NotRun("cancelled", held=False)) for j in cancelled], handle
         )
@@ -1017,7 +1004,7 @@ class WarmPool:
             )
             name = placement.worker_class
             if name in self._broken and key in self._break_held.get(name, ()):
-                self.release_hold(name)  # a retry of a job the break held
+                self._lift_break(name)  # a retry of a job the break held
             broken = self._broken.get(name) or self._held_reason(
                 placement.queue, job, residency
             )
@@ -1506,7 +1493,7 @@ class WarmPool:
         list_due = floor = 0.0
         waits = None
         while not self._stop.is_set():
-            with self._retrying("a poll"):
+            with self._retrying("a poll"), self._pass:
                 self._poll(scale=scale, listing=listing)
             now = time.monotonic()
             if scale:
@@ -1569,14 +1556,17 @@ class WarmPool:
             self._fence()
             return
         now = time.monotonic() if now is None else now
-        if scale:
-            self._drop_lifted_holds()
+        # read before the outcomes and applied after them: a job that finished before the hold is
+        # reported with its result
+        holds = self._read_holds() if scale and listing else {}
         self._hold_broken()
         self._write(retry=scale)
         reports: list[tuple["Job", _Job | None, "Outcome"]] = []
         try:
             if listing:
                 self._read_queues(now, scale, reports)
+            with self._lock:
+                self._held.update(holds)
             if scale:
                 self._scale(now)
             self._hold_broken()
@@ -1707,6 +1697,10 @@ class WarmPool:
                 self._release(j)
                 if self._climb(j, verdict[1], reports):
                     self._enqueue(j)
+                return
+            if verdict[0] == "again":
+                self._release(j)
+                self._enqueue(j)
                 return
             if verdict[0] == "held":
                 # the job's residency (or, named by ``hold``, its warm environment) is held on
@@ -1921,7 +1915,8 @@ class WarmPool:
         self, t: _Ticket, outcome: dict, attempt: str, j: _Job
     ) -> tuple | None:
         """What a job's outcome means, read without the lock: ``("report", outcome)``,
-        ``("held", outcome)`` (its residency held), ``("climb", refused ticket)``, or None (an
+        ``("held", outcome)`` (its residency held), ``("climb", refused ticket)``, ``("again",)``
+        (another process withdrew it, so it is put anew), or None (an
         ``expired`` attempt waits for its taker; a moved job is followed by its generation).
         """
         kind = outcome.get("outcome")
@@ -1934,7 +1929,7 @@ class WarmPool:
                 return ("climb", ticket)
             if reason != "cancel":  # the job's generation in its new ticket came first
                 raise LookupError("the generation that moved the job cannot be read")
-            return ("report", NotRun("cancelled", held=False))
+            return ("again",)
         if kind == "held":
             why = outcome.get("reason") or (outcome.get("fault") or {}).get("message")
             return ("held", NotRun(f"held: {why}", held=True))
@@ -2325,18 +2320,62 @@ class WarmPool:
                 if _queue_class(queue) == name:
                     self._write_failing.pop(queue, None)
 
-    def release_hold(self, worker_class: str | None = None) -> list[str]:
-        """Lift this coordinator's break of ``worker_class`` (of every broken class when None) and
-        end its failure streaks, so the next start is a fresh attempt; its jobs held meanwhile are
-        handed out again by the runner's ``retry``. A ``retry`` of a job the break held lifts it
-        too. Residency holds on storage are lifted by `release_hold` of this module
-        (``pydracli pool release-hold``). Return the classes released.
+    def release_hold(
+        self, worker_class: str | None = None, residency: str | None = None
+    ) -> bool:
+        """Release the hold of ``residency`` (its label, or a warm environment's, as the held
+        outcomes name it) on the queues of ``worker_class`` (of every class when None): withdraw the
+        tickets of it no run follows, and clear its marks, its fault counts and this coordinator's
+        memory of it. Without ``residency``, release every hold of the class and lift its break, with
+        a fresh streak of starts. Held jobs are handed out again by the runner's ``retry``.
+
+        Returns
+        -------
+        bool
+            False when a hold stays: a job of it is still open here, a worker still has one of its
+            tickets, or a newer coordinator has the pool.
         """
+        with self._pass:
+            if residency is None:
+                self._lift_break(worker_class)
+            released = not self.pool.fenced(self.epoch)
+            for queue in self.pool.queues() if released else ():
+                if worker_class not in (None, _queue_class(queue)):
+                    continue
+                if residency is None:
+                    labels = set(self.pool.holds(queue, epoch=0))
+                    labels.update(label for q, label in self._held if q == queue)
+                else:
+                    labels = {residency}
+                for label in sorted(labels):
+                    released = self._release_label(queue, label) and released
+        self._wake.set()
+        return released
+
+    def _release_label(self, queue: str, label: str) -> bool:
         with self._lock:
-            names = [
-                n for n in self._broken if worker_class is None or n == worker_class
-            ]
-            for name in names:
+            for j in self._open.values():
+                on = j.queue if j.ticket is None else j.ticket.queue
+                if on == queue and label in _hold_labels(j.job, j.residency):
+                    return False
+            followed = set(self._by_key)
+        if not self.pool.release_holds(queue, label, followed):
+            return False
+        with self._lock:
+            self._held.pop((queue, label), None)
+        logger.info(
+            "the hold of %s on queue %r is released",
+            label,
+            queue,
+            extra={"event": "hold_released", "residency": label},
+        )
+        return True
+
+    def _lift_break(self, worker_class: str | None) -> None:
+        """Lift the break of ``worker_class`` (of every broken class when None) and end its failure
+        streaks, so its next start is a fresh attempt."""
+        with self._lock:
+            for name in [n for n in self._broken if worker_class in (None, n)]:
                 del self._broken[name]
                 self._break_held.pop(name, None)
                 self._end_streaks(name)
@@ -2345,8 +2384,6 @@ class WarmPool:
                     name,
                     extra={"event": "class_released", "worker_class": name},
                 )
-        self._wake.set()
-        return names
 
     def _break(self, cls: WorkerClass, cause: str | None = None) -> None:
         from pydra.workers.pool.worker import class_record
@@ -2367,20 +2404,30 @@ class WarmPool:
         self._broken[cls.name] = why
         self._hold_broken()
 
-    def _drop_lifted_holds(self) -> None:
-        """Forget each hold whose storage mark was lifted (``pydracli pool release-hold``), so
-        the residency's jobs are placed again"""
-        if not self._held:
-            return
+    def _read_holds(self) -> dict[tuple[str, str], str]:
+        """Read the hold marks of each queue with a remembered hold or a followed ticket no worker
+        has: forget the holds whose mark was lifted, and return the new ones with their reasons.
+        """
         with self._lock:
             queues = {queue for queue, _ in self._held}
+            queues.update(
+                t.queue for t in self._tickets.values() if t.jobs and not t.claimed
+            )
+        found = {}
         for queue in queues:
             with self._retrying(f"the holds of queue {queue!r}"):
-                marked = self.pool.holds(queue, self.epoch)
+                with self._costing():
+                    marked = self.pool.holds(queue, self.epoch)
                 with self._lock:
                     for key in [k for k in self._held if k[0] == queue]:
                         if key[1] not in marked:
                             del self._held[key]
+                    new = [k for k in marked if (queue, k) not in self._held]
+                budget = self.faults.infrastructure_replacements
+                for label in new:
+                    why = self.pool.held_reason(queue, marked[label], label, budget)
+                    found[queue, label] = f"held: {why}"
+        return found
 
     def _held_reason(
         self, queue: str, job: "Job", residency: ty.Sequence[dict]
@@ -2388,20 +2435,16 @@ class WarmPool:
         """Why a worker held ``job`` on ``queue`` in this epoch: its residency is held, or its warm
         environment (`pydra.workers.pool.placement.warm_environment_label`) is; None otherwise. A
         held environment never holds a job of another environment or of none."""
-        why = self._held.get((queue, _label(residency)))
-        if why is None and self._held:
-            from pydra.workers.pool.placement import warm_environment_label
-
-            label = warm_environment_label(job)
-            if label is not None:
-                why = self._held.get((queue, label))
-        return why
+        if not self._held:
+            return None
+        whys = (self._held.get((queue, k)) for k in _hold_labels(job, residency))
+        return next((why for why in whys if why is not None), None)
 
     def _hold_broken(self) -> None:
         """Report every open job placed on a broken class, or of a residency a worker held on its
         queue in this epoch, ``NotRun(held=True)``: queued, followed, or re-placed onto it since.
         Jobs of other residencies on the same queue (``residency="ignore"``) are not held. A hold is
-        kept until ``pydracli pool release-hold`` lifts its mark (`_drop_lifted_holds`).
+        kept until its mark is lifted (`release_hold`, `_read_holds`).
         """
         if not self._broken and not self._held:
             return
@@ -2477,9 +2520,14 @@ def pool_status(root: os.PathLike) -> dict:
         }
 
 
-def release_hold(root: os.PathLike, queue: str, residency: str | None = None) -> int:
-    """Lift the holds of ``queue`` (of one residency label, when given); return how many."""
+def release_hold(root: os.PathLike, queue: str, residency: str | None = None) -> bool:
+    """`PoolRoot.release_holds` from outside the pool's coordinator: False, with nothing changed,
+    while a live coordinator may follow a ticket of a held label."""
     with _open_existing(root) as pool:
+        labels = pool.holds(queue, epoch=0) if residency is None else (residency,)
+        if any(pool.open_tickets(queue, label) for label in labels):
+            if pool.live_coordinator() is not None:
+                return False
         return pool.release_holds(queue, residency)
 
 

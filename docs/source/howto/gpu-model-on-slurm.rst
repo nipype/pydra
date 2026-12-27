@@ -115,6 +115,13 @@ row over ``PoolSettings.start_deadline_s`` with no worker of the class ready or 
 comes first. ``WarmPool.release_hold``, or a ``retry`` of a held job, gives the class a fresh
 attempt.
 
+A model whose load or calls keep failing is held on its queue instead: its jobs are reported not
+run, and stay so in later runs on the same pool. Once the cause is fixed,
+``pool.release_hold("h100", residency=label)`` releases it, with the label the held outcome names
+(without ``residency``, every hold of the class). It withdraws the tickets that no run follows, and
+returns ``False``, to be tried again, while a run still waits for a job of that model or a worker
+still has one. ``pydracli pool release-hold`` does the same for a pool without a live coordinator.
+
 Classes may also be read from a TOML, JSON or YAML file with
 :meth:`~pydra.workers.pool.classes.WorkerClass.load`.
 

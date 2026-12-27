@@ -199,8 +199,17 @@ The coordinator
    kind is one this version does not know); submitted again, it gets a new ticket. What a poll cannot
    read (a queue's marks, claims or holds, a ticket, an outcome, a job's generations, a worker's
    ready mark) is read again at the next poll and holds up nothing else. The error is logged
-   (``poll_failed``), and again each ``stale_after`` while it lasts.
-6. **Close.** ``close`` writes the epoch's ``ended`` mark and, when the coordinator still holds the
+   (``poll_failed``), and again each ``stale_after`` while it lasts. Each ``poll_s`` it also reads
+   the hold marks of the queues where a ticket it follows is not claimed, and reports the open jobs
+   of a held residency ``NotRun(held=True)`` after the outcomes of that poll.
+6. **Release a hold.** ``WarmPool.release_hold(worker_class, residency=label)`` withdraws, each
+   under its claim, the jobs of the label's tickets that no run follows (every ticket of the queue
+   for a warm environment's label), then removes the label's fault records and its marks. While a
+   job of the label is open, or a worker has one of the tickets, the hold stays and it returns
+   ``False``. ``pydracli pool release-hold`` makes the same release from another process: which
+   tickets a live coordinator follows cannot be read, so while there is one the hold stays if it has
+   any ticket. A coordinator puts a followed job again that another process withdrew.
+7. **Close.** ``close`` writes the epoch's ``ended`` mark and, when the coordinator still holds the
    newest epoch, stops the workers its substrate lists.
 
 

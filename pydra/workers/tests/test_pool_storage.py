@@ -1314,9 +1314,26 @@ def test_release_holds_restarts_the_fault_count(tmp_path):
     pool.hold("cpu", epoch, label)
     other = "b" * 64
     pool.infrastructure_fault("cpu", epoch, other, {})
-    assert pool.release_holds("cpu", label) == 1
+    assert pool.release_holds("cpu", label)
     assert pool.infrastructure_fault("cpu", epoch, label, {}) == 1
     assert pool.infrastructure_fault("cpu", epoch, other, {}) == 2
+
+
+def test_withdrawing_an_expired_job_resolves_its_ticket(tmp_path):
+    """An expired attempt waits for a taker; withdrawn, the job waits for none"""
+    pool = _pool(tmp_path)
+    digest = pool.put("cpu", _ticket("late", jobs=2))
+    claim = pool.claim("cpu")
+    late, other = claim.ticket.jobs
+    assert claim.outcome(late, claim.start(late, "w"), "expired")
+    claim.release()
+    assert pool.withdraw("cpu", digest, lambda key: key == late.key)
+    left = pool.claim("cpu")
+    assert left.open_jobs() == [other]
+    assert not pool.withdraw("cpu", digest, lambda key: True)
+    left.release()
+    assert pool.withdraw("cpu", digest, lambda key: True)
+    assert pool.claim("cpu") is None and pool.open_tickets("cpu", "0" * 64) == []
 
 
 def test_a_ticket_carries_its_jobs_declared_time():

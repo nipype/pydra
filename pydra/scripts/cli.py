@@ -583,10 +583,17 @@ def pool_status(root):
     ),
 )
 def pool_release_hold(root, queue, residency):
-    """Lift the holds of QUEUE on the pool at ROOT, so a later run puts its held jobs again."""
+    """Release the holds of QUEUE on the pool at ROOT and withdraw the tickets they left, so a
+    later run puts its held jobs again. Fails while a live coordinator or worker may have one of
+    those tickets; a live coordinator releases the hold itself, with ``WarmPool.release_hold``.
+    """
     from pydra.workers.pool.pool import release_hold
 
-    click.echo(f"{release_hold(root, queue, residency)} hold(s) lifted")
+    if not release_hold(root, queue, residency):
+        raise click.ClickException(
+            "a hold stays: a live coordinator or worker may have one of its tickets"
+        )
+    click.echo("released")
 
 
 @pool.command("collect", context_settings=CONTEXT_SETTINGS)
