@@ -175,7 +175,11 @@ A ticket's claim names its worker, and is taken over before it is stale in one c
 directory holds ``ended.json``. A coordinator writes it for a worker process it started itself on
 this host, ``attribute_delay`` after that process, its process group and the process groups of its
 providers are known to have ended. The takeover is the same, loss record included. A worker that
-judged the claim live before it sees the mark takes it up to one renewal later. The mark is not
+judged a claim live does not judge it again for one renewal interval, but looks for the mark of
+its holder at every poll: for each queue, one file opened for each worker that has a claim in it,
+however many tickets that worker has, and usually not found. On a network file system each is one
+lookup on the server, or none while the client still remembers that the file was missing, which
+delays the notice by ``attribute_delay`` at most. The mark is not
 written, and age decides, for a worker on another host or started by hand or by Slurm, on Windows,
 after the coordinator stopped the worker by force, and where the worker's last call ran a shell task
 in an environment whose command may outlive it (``Environment.detached``: a Docker container

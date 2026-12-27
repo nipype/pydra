@@ -1012,6 +1012,12 @@ class DirectoryLease:
         return self._pending_since
 
     @property
+    def last_seen_name(self) -> str | None:
+        """The ``name`` of the holder the latest judgement found, None if it had none."""
+        name = (self._last_seen[0] or {}).get("name")
+        return name if isinstance(name, str) else None
+
+    @property
     def held(self) -> bool:
         """Whether this lease is entered and has not been found taken over."""
         return self._token is not None and self.lost is None

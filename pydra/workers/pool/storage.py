@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import hashlib
 import json
 import os
@@ -638,7 +639,8 @@ class _Queue:
         self.oldest = 0  # the oldest segment that may be live
         self.targets: dict[tuple[int, int], str] = {}
         self.cached: dict[str, Ticket] = {}
-        self.judged: dict[str, float] = {}  # tickets found under a live claim, when
+        # tickets found under a live claim: when, and the token of the worker that had it
+        self.judged: dict[str, tuple[float, str | None]] = {}
         self.refused: dict[str, float] = (
             {}
         )  # claim leases the storage refuses, since when
@@ -1978,7 +1980,8 @@ class PoolRoot:
         """Claim the oldest claimable ticket of ``queue``; None when there is none.
 
         Slots are walked oldest first from the oldest live segment. A ticket under a live claim is
-        passed over (and not judged again for one renewal interval), as is a missing or corrupt
+        passed over (and not judged again for one renewal interval, unless its worker carries
+        `ENDED_MARK`, which each call reads once a worker), as is a missing or corrupt
         one, and one whose residency is held (`holds` for ``epoch``). A claim that is stale, or
         whose worker has ended (`ENDED_MARK`), is taken over, and the takeover recorded in
         ``losses/``. A ticket whose jobs all have a final outcome, or moved, is marked resolved and
@@ -2008,7 +2011,8 @@ class PoolRoot:
             return None
         now = self.monotonic()
         interval = self.settings.renew_interval
-        q.judged = {d: at for d, at in q.judged.items() if now - at < interval}
+        q.judged = {d: j for d, j in q.judged.items() if now - j[0] < interval}
+        ended = functools.cache(self.worker_ended)  # one read a holder, not a ticket
         q.missing = {d: at for d, at in q.missing.items() if now - at < interval}
         walk = self._segments(q)
         with contextlib.closing(walk):
@@ -2019,8 +2023,12 @@ class PoolRoot:
                     if max_jobs is not None and counts.get(n, 1) > max_jobs:
                         continue
                     digest = self._target(q, segment, seq, n)
-                    if digest is None or digest in q.judged or digest in q.missing:
+                    if digest is None or digest in q.missing:
                         continue
+                    if digest in q.judged:
+                        holder = q.judged[digest][1]
+                        if holder is None or not ended(holder):
+                            continue
                     ticket = self._claimable(q, digest)
                     if ticket is None or (held and ticket.residency_label in held):
                         continue
@@ -2088,7 +2096,7 @@ class PoolRoot:
         else:
             q.refused[digest] = lease.refusing_since
         if wait is not None:
-            q.judged[digest] = self.monotonic()
+            q.judged[digest] = (self.monotonic(), lease.last_seen_name)
             return None
         claim = Claim(self, q, digest, ticket, lease, slot)
         try:

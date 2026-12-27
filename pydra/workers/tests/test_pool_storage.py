@@ -279,17 +279,51 @@ def test_a_worker_that_ended_after_its_outcome_is_not_run_again(tmp_path):
     assert [g for g, _ in pool.generations(*job.key)] == [0]
 
 
-def test_a_claim_judged_live_is_judged_again_after_one_renewal(tmp_path):
-    """A worker that saw the claim before its holder was marked takes it one renewal later."""
+def test_a_worker_marked_after_its_claim_was_judged_is_noticed_at_the_next_poll(
+    tmp_path,
+):
+    """On a clock that stands still"""
     pool = _still(tmp_path)
     digest = pool.put("cpu", _ticket("a"))
     pool.claim("cpu", beat="external", worker=A)
-    now = [0.0]
-    taker = _still(tmp_path, lambda: now[0])
+    taker = _still(tmp_path)
     assert taker.claim("cpu") is None
     pool.write_worker_record(A, ENDED_MARK, {"at": 0})
+    claim = taker.claim("cpu", beat="external")
+    assert claim.digest == digest and claim.took_over and claim.loss == 0
+
+
+def test_a_poll_reads_one_mark_for_each_holder_of_judged_claims(tmp_path, monkeypatch):
+    """However many tickets each has, and none for a holder without a token; the claims themselves
+    are judged again after one renewal interval only."""
+    pool = _still(tmp_path)
+    for i in range(9):
+        pool.put("cpu", _ticket(f"t{i}"))
+    for worker in (A, B, None) * 3:
+        assert pool.claim("cpu", beat="external", worker=worker)
+    now = [0.0]
+    taker = _still(tmp_path, lambda: now[0])
+    marks, takes = [], []
+    ended, take = PoolRoot.worker_ended, PoolRoot._take
+
+    def reading(self, token):
+        marks.append(token)
+        return ended(self, token)
+
+    def taking(self, q, digest, *args):
+        takes.append(digest)
+        return take(self, q, digest, *args)
+
+    monkeypatch.setattr(PoolRoot, "worker_ended", reading)
+    monkeypatch.setattr(PoolRoot, "_take", taking)
+    assert taker.claim("cpu") is None
+    assert len(takes) == 9
+    marks.clear(), takes.clear()
+    assert taker.claim("cpu") is None
+    assert sorted(marks) == [A, B] and takes == []
     now[0] = taker.settings.renew_interval
-    assert taker.claim("cpu", beat="external").digest == digest
+    assert taker.claim("cpu") is None
+    assert len(takes) == 9
 
 
 def test_double_claim_commits_once(tmp_path):
