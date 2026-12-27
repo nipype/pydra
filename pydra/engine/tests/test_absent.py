@@ -798,6 +798,25 @@ def test_a_skipped_element_holds_no_value_it_read(submitter):
         assert (task.a, task.b) == (absent, absent)
 
 
+@pytest.mark.parametrize("source, held", [("output", None), ("static", 6)])
+def test_a_skipped_element_holds_its_split_value_only_if_static(
+    submitter, source, held
+):
+    runner = GraphRunner(
+        SplitReads(x=-1, ys=[1, 2], source=source),
+        submitter.store,
+        submitter=submitter,
+        on_error="raise_at_end",
+    )
+    drive(runner)
+    absent = Absent("negative", "Maybe")
+    held = absent if held is None else held
+    task = handed_job(runner, "First", 1).task
+    assert (task.left, task.right) == (absent, held)
+    task = handed_job(runner, "Last", 1).task
+    assert (task.left, task.right) == (held, absent)
+
+
 def test_plan_counts_propagated_elements_without_store_reads(tmp_path):
     SEEN.clear()
     store = CountingStore(tmp_path / "cache")
