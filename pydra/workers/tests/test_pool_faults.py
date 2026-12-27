@@ -1879,7 +1879,8 @@ def test_released_hold_releases_the_worker(pool, tasks):
     pool.pool.take_epoch()
     worker, thread = _held_worker(pool, tasks)
     try:
-        assert pool.pool.release_holds("cpu")
+        # refused while the worker still has the claim of the ticket that failed
+        _wait(lambda: pool.pool.release_holds("cpu"), "the hold's release")
         later = pool.put([pool.job(tasks.Echo(x=8), "released")])
         _wait(lambda: pool.outcomes(digest=later), "the released job's outcome")
     finally:
