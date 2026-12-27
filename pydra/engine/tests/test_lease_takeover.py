@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -75,12 +76,13 @@ def claim(tmp_path):
 
 @contextlib.contextmanager
 def before_operation(step: int, act):
-    """Call ``act`` before the ``step``-th file operation of the block; yields what was called"""
-    seen, inside = [], []
+    """Call ``act`` before the ``step``-th file operation of the block; yields what was called.
+    Those of other threads, such as another test's heartbeat, do not count."""
+    seen, inside, me = [], [], threading.get_ident()
 
     def wrapped(real):
         def operation(*args, **kwargs):
-            if not inside:
+            if not inside and threading.get_ident() == me:
                 seen.append((real.__name__, *map(str, args[:2])))
                 if len(seen) >= step:
                     inside.append(True)
@@ -432,7 +434,13 @@ for line in sys.stdin:
     lease = DirectoryLease.at(
         Path(line.strip()), LeaseSettings(), beat="external", ended=lambda n: n == "dead"
     )
-    won = any(lease.try_take() is None for _ in range(20))
+    # until one has it: on Windows an open file of one makes another's rename fail
+    taken = Path(line.strip() + ".taken")
+    while not (won := lease.try_take() is None) and not taken.exists():
+        pass
+    taken.touch()
+    for _ in range(0 if won else 20):
+        won = won or lease.try_take() is None
     print(json.dumps([b["token"] for b in lease.broke] if won else None), flush=True)
     sys.stdin.readline()
     lease.__exit__(None, None, None)
@@ -467,7 +475,7 @@ def test_each_win_among_8_processes_has_its_loss(tmp_path):
             dead = DirectoryLease.at(path, SETTINGS, beat="external", name="dead")
             assert dead.try_take() is None
             token = dead.token_dir.name
-            # one holder a round, with the one loss; the others try 20 times
+            # one holder a round, with the one loss; the others try 20 times more
             assert [won for won in tell(path) if won is not None] == [[token]]
             tell("release")
     finally:
