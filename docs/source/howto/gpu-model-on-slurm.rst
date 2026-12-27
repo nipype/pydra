@@ -115,6 +115,13 @@ row over ``PoolSettings.start_deadline_s`` with no worker of the class ready or 
 comes first. ``WarmPool.release_hold``, or a ``retry`` of a held job, gives the class a fresh
 attempt.
 
+A model whose load or calls keep failing is held on its queue instead: its jobs are reported not
+run, and stay so in later runs on the same pool. Once the cause is fixed,
+``pool.release_hold("h100", residency=label)`` releases it, with the label the held outcome names
+(without ``residency``, every hold of the class). It withdraws the tickets that no run follows, and
+returns ``False``, to be tried again, while a run still waits for a job of that model or a worker
+still has one. ``pydracli pool release-hold`` does the same for a pool without a live coordinator.
+
 Classes may also be read from a TOML, JSON or YAML file with
 :meth:`~pydra.workers.pool.classes.WorkerClass.load`.
 
@@ -220,8 +227,12 @@ Settings that matter on a cluster
     refuses a root whose measured delay is larger. ``stale_after`` must exceed two renewals plus
     this delay; a worker that dies is taken over ``stale_after`` after its last heartbeat (once
     ``attribute_delay`` has passed when it is a ``LocalSubstrate``'s and none of its processes is
-    seen to be left). A process that a job starts in a session of its own (``start_new_session``,
-    ``setsid``, a daemon) is not seen: it may still run when the job starts again.
+    seen to be left). Set it to 0 when only processes of one host use the pool. A process that a
+    job starts in a session of its own (``start_new_session``, ``setsid``, a daemon) and a container
+    that a job starts itself are not seen: they may still run when the job starts again. A shell job
+    in a Docker container, or in an environment that does not say that its commands end with the
+    worker (``Environment.detached``), always waits the full ``stale_after``, and may then overlap a
+    container that still runs.
 ``PoolSettings.poll_s``
     The longest wait between two polls: the coordinator's of the queues and the Slurm queue (one
     ``squeue`` per ``poll_s`` for the whole process), and an idle worker's for a claim. The

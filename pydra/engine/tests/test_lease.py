@@ -1,8 +1,8 @@
 import asyncio
 import errno
 import json
-import shutil
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -474,7 +474,10 @@ def test_second_rename_of_a_claimed_token_does_not_count_twice(tmp_path, monkeyp
     monkeypatch.setattr(os, "rename", real_rename)
     assert len(calls) == 2  # both renames succeeded
     assert len(first.broke) + len(second.broke) == 1
-    assert outcomes.count(True) >= 1
+    assert outcomes.count(True) == 1
+    assert [first.held, second.held].count(True) == 1
+    for lease in (first, second):
+        lease._release()
     assert not lockfile.exists()
     with DirectoryLease("abc", tmp_path, lockfile, settings=settings, clock=clock):
         pass
@@ -497,8 +500,8 @@ def two_takers(tmp_path):
 
 def test_first_claim_before_second_rename_leaves_no_remains(tmp_path, monkeypatch):
     """The other order of the Windows handle rename: the first taker claims, then the
-    second's rename moves the claimed directory to its own name. The first removes
-    that remains too, so the lease is free at once, without another stale_after."""
+    second's rename moves the claimed directory to its own name. The first counts and
+    removes it there, so the lease is free once it is released."""
     lockfile, token_dir, clock, settings, (first, second) = two_takers(tmp_path)
     real_rename, real_mkdir = os.rename, os.mkdir
     calls, outcomes = [], []
@@ -525,6 +528,8 @@ def test_first_claim_before_second_rename_leaves_no_remains(tmp_path, monkeypatc
     monkeypatch.undo()
     assert outcomes == [True, False]
     assert len(first.broke) == 1 and second.broke == []
+    assert [e.name for e in lockfile.iterdir()] == [first.token_dir.name]
+    first._release()
     assert not lockfile.exists()  # the gone- remains were removed
     lease = DirectoryLease("abc", tmp_path, lockfile, settings=settings, clock=clock)
     lease._prepare()
@@ -538,26 +543,36 @@ def test_claim_after_the_marker_is_removed_loses(tmp_path, monkeypatch):
     directory emptied and loses: one takeover."""
     lockfile, token_dir, clock, settings, (first, second) = two_takers(tmp_path)
     real_rename, real_rmdir = os.rename, os.rmdir
+    real_listdir = os.listdir
     second_dst, results = [], {}
-
-    def first_rename_only(src, dst, *args, **kwargs):
-        return real_rename(src, dst, *args, **kwargs)
 
     def rmdir_then_second_claims(path, *args, **kwargs):
         real_rmdir(path, *args, **kwargs)
         path = Path(path)
         if path.name.startswith("claimed-") and not second_dst:
             # the second's open handle moves the directory, then it claims
-            second_dst.append(lockfile / "gone-second")
-            real_rename(path.parent, second_dst[0])
-            results["second"] = second._claim(second_dst[0], path.name, True)
+            second_dst.append(path.parent)
+            results["second"] = second._claim(token_dir.name, "gone-second")
 
-    monkeypatch.setattr(os, "rename", first_rename_only)
+    def rename(src, dst, *args, **kwargs):
+        if Path(dst).name == "gone-second":
+            src = second_dst[0]
+        return real_rename(src, dst, *args, **kwargs)
+
+    def listdir(path):
+        # as the second listed its source before the first moved it
+        if Path(path) == token_dir and second_dst:
+            return [HOLDER_FILE]
+        return real_listdir(path)
+
+    monkeypatch.setattr(os, "rename", rename)
+    monkeypatch.setattr(os, "listdir", listdir)
     monkeypatch.setattr(os, "rmdir", rmdir_then_second_claims)
     assert first._judge()
     monkeypatch.undo()
     assert results == {"second": False}
     assert len(first.broke) == 1 and second.broke == []
+    first._release()
     assert not lockfile.exists()
 
 
@@ -605,6 +620,46 @@ def test_token_mkdir_racing_an_rmdir_retries(tmp_path, monkeypatch):
     assert refused
 
 
+def test_losing_the_takeover_to_another_process_is_no_error(tmp_path, monkeypatch):
+    """Another taker removes what this one renamed aside, before it claims it: APFS answers
+    EINVAL to the claim's mkdir then"""
+    lockfile = tmp_path / "abc.lock"
+    plant_foreign_lease(lockfile)
+    real_mkdir, lost = os.mkdir, []
+
+    def removed(path, *args, **kwargs):
+        if Path(path).name.startswith("claimed-"):
+            lost.append(path)
+            shutil.rmtree(lockfile)
+            raise OSError(errno.EINVAL, "Invalid argument", str(path))
+        return real_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", removed)
+    clock = FakeTime(newest_mtime(lockfile) + 2 * SLOW.stale_after)
+    lease = clock.lease(tmp_path, lockfile, SLOW)
+    with lease:
+        assert lost and lease.held and lease.broke == []
+
+
+def test_clearing_what_another_process_clears_is_no_error(tmp_path, monkeypatch):
+    """`shutil.rmtree` of Python 3.11 raises for an entry that went meanwhile, whatever its
+    ``ignore_errors``"""
+    lockfile = tmp_path / "abc.lock"
+    (lockfile / ("gone-" + "e" * 32)).mkdir(parents=True)
+    real_rmtree, cleared = shutil.rmtree, []
+
+    def rmtree(path, *args, **kwargs):
+        if Path(path).parent != lockfile:
+            return real_rmtree(path, *args, **kwargs)
+        cleared.append(path)
+        real_rmtree(lockfile)
+        raise FileNotFoundError(errno.ENOENT, "gone", str(path))
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+    with FakeTime(time.time()).lease(tmp_path, lockfile, SLOW) as lease:
+        assert cleared and lease.held
+
+
 def test_several_waiters_on_one_dead_lease(tmp_path, monkeypatch):
     """Several waiters all judge one dead lease stale before any of them moves it:
     one takes it over, and each then holds the lease in turn."""
@@ -635,6 +690,8 @@ def test_several_waiters_on_one_dead_lease(tmp_path, monkeypatch):
     monkeypatch.undo()
     assert [outcomes[i] for i in range(4)] == [False, False, False, True]
     assert sum(len(lease.broke) for lease in leases) == 1
+    assert [lease.held for lease in leases] == [False, False, False, True]
+    leases[3]._release()
     assert not lockfile.exists()
     clock.now = time.time()  # the new holders' leases are fresh
     for lease in leases:

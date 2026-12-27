@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import errno
 import getpass
+import hashlib
 import importlib
 import json
 import logging
@@ -83,6 +84,8 @@ HOLDER_FILE = "holder.json"
 _TOKEN = re.compile(r"^[0-9a-f]{32}$")
 _BEATS = ("thread", "external")
 _ESTALE = getattr(errno, "ESTALE", None)
+#: a file operation in a directory another process moved or removed (EINVAL: APFS)
+_GONE = (errno.ENOENT, errno.EINVAL, _ESTALE)
 
 
 def _delete_pending(err: OSError) -> bool:
@@ -378,6 +381,12 @@ def read_holder_record(
     return None, unreadable
 
 
+def _aside(use: str, token: str) -> str:
+    """The ``gone-`` name the taker ``token`` uses for its own directory until it holds the
+    lease (``"making"``), or for the one it takes over (``"taken"``)."""
+    return "gone-" + hashlib.sha256(f"{use} {token}".encode()).hexdigest()[:32]
+
+
 def release_patience(settings: LeaseSettings) -> float:
     """Most seconds a refusal explained by another process's open handle is retried: a
     release renaming its directory aside, and on Windows a mkdir or listing of a lease
@@ -456,7 +465,13 @@ class _PathFiles:
         os.rename(source, target)
 
     def listdir(self, path: Path) -> list[str]:
-        return os.listdir(path)
+        try:
+            return os.listdir(path)
+        except OSError as err:
+            if err.errno != _ESTALE:
+                raise
+            # NFS: another host removed it after it was opened
+            raise FileNotFoundError(errno.ENOENT, "removed", str(path)) from err
 
     def lstat(self, path: Path) -> os.stat_result:
         return os.lstat(path)
@@ -466,10 +481,10 @@ class _PathFiles:
             st = os.lstat(path)
         except OSError:
             return
-        if stat.S_ISDIR(st.st_mode):
-            shutil.rmtree(path, ignore_errors=True)
-        else:
-            with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError):  # Python 3.11's rmtree raises, too
+            if stat.S_ISDIR(st.st_mode):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
                 os.unlink(path)
 
     def read_text(self, path: Path) -> str:
@@ -699,17 +714,20 @@ class _Heartbeat(threading.Thread):
 
 
 def _newest_mtime(
-    lockfile: Path, entries: list[str], files: _LeaseFiles = _PATH_FILES
+    lockfile: Path,
+    entries: list[str],
+    files: _LeaseFiles = _PATH_FILES,
+    own: bool = True,
 ) -> tuple[float | None, OSError | None]:
     """The newest mtime of the lease at ``lockfile``, its entries and theirs (the holder
     record and heartbeats), so a renewal shows even where a directory's own mtime is
     reported late, and the error of a mark that exists but could not be read. The mtime
-    is None if the lease is gone.
+    is None if the lease is gone. Without ``own`` the lease directory's own mtime is left out.
 
     A mark that is gone is skipped. The children of an entry that cannot be listed are
     not marks; one that is listed but cannot be read is reported."""
     mtimes, unreadable = [], None
-    paths = [lockfile]
+    paths = [lockfile] if own else []
     for entry in entries:
         paths.append(lockfile / entry)
         try:
@@ -723,7 +741,9 @@ def _newest_mtime(
             if err.errno not in (errno.ENOENT, errno.ENOTDIR, _ESTALE):
                 unreadable = err
     try:  # read again after listing, so a takeover renamed meanwhile shows
-        mtimes.append(files.lstat(lockfile).st_mtime)
+        mtime = files.lstat(lockfile).st_mtime
+        if own:
+            mtimes.append(mtime)
     except FileNotFoundError:
         return None, unreadable
     except OSError as err:
@@ -803,6 +823,10 @@ class DirectoryLease:
     ended : callable, optional
         Whether the holder of a name is known to have ended, with every process it
         started: its lease is then taken over whatever its age. None: age alone decides.
+    took : callable, optional
+        Called with ``broke`` once this process holds a lease it took over, before what shows
+        the takeover is removed. A taker that dies or fails in it leaves that to the next one, so
+        one loss may be reported twice, with the same ``token``, and is never left out.
     """
 
     exclusive: ty.ClassVar[bool] = True
@@ -824,9 +848,14 @@ class DirectoryLease:
     ended: ty.Callable[[str], bool] | None = attrs.field(
         default=None, kw_only=True, repr=False
     )
+    took: ty.Callable[[list[dict]], None] | None = attrs.field(
+        default=None, kw_only=True, repr=False
+    )
     broke: list[dict] = attrs.field(factory=list, init=False, repr=False)
     lost: str | None = attrs.field(default=None, init=False, repr=False)
     _token: str | None = attrs.field(default=None, init=False, repr=False)
+    # the tokens whose takeover this process has counted
+    _counted: frozenset[str] = attrs.field(default=frozenset(), init=False, repr=False)
     _heartbeat: _Heartbeat | None = attrs.field(default=None, init=False, repr=False)
     _last_seen: tuple[dict | None, float | None] = attrs.field(
         default=(None, None), init=False, repr=False
@@ -888,6 +917,7 @@ class DirectoryLease:
         mode: int | None = None,
         name: str | None = None,
         ended: ty.Callable[[str], bool] | None = None,
+        took: ty.Callable[[list[dict]], None] | None = None,
     ) -> "DirectoryLease":
         """A named lease: the lease directory ``lockfile``, guarding no job.
 
@@ -903,7 +933,7 @@ class DirectoryLease:
             See `DirectoryLease`.
         refused_since : float, optional
             See `DirectoryLease`.
-        mode, name, ended : optional
+        mode, name, ended, took : optional
             See `DirectoryLease`.
         """
         return cls(
@@ -919,6 +949,7 @@ class DirectoryLease:
             mode=mode,
             name=name,
             ended=ended,
+            took=took,
         )
 
     @classmethod
@@ -987,6 +1018,12 @@ class DirectoryLease:
         """When, on ``monotonic``, the refusals `LeaseRefused` bounds began, None while the
         latest attempt saw none."""
         return self._pending_since
+
+    @property
+    def last_seen_name(self) -> str | None:
+        """The ``name`` of the holder the latest judgement found, None if it had none."""
+        name = (self._last_seen[0] or {}).get("name")
+        return name if isinstance(name, str) else None
 
     @property
     def held(self) -> bool:
@@ -1079,7 +1116,7 @@ class DirectoryLease:
         token = uuid.uuid4().hex
         token_dir = self.lockfile / token
         try:
-            self._files.mkdir(token_dir, self.mode)
+            self._mkdir_own(token_dir)
         except OSError as err:
             # the lease was removed as empty by a process taking it over or
             # releasing; APFS answers EINVAL instead of ENOENT when the rmdir races
@@ -1103,6 +1140,17 @@ class DirectoryLease:
             except OSError:
                 pass
             return False
+        self._write_holder(token_dir, token)
+        self._start(token)
+        return True
+
+    def _mkdir_own(self, path: Path) -> None:
+        """Make ``path``, whose name is this process's alone: if it exists, the reply to an earlier
+        send of this request was lost."""
+        with contextlib.suppress(FileExistsError):
+            self._files.mkdir(path, self.mode)
+
+    def _write_holder(self, token_dir: Path, token: str) -> None:
         record = {
             "started": self._files.lstat(token_dir).st_mtime,
             "token": token,
@@ -1118,12 +1166,14 @@ class DirectoryLease:
         if self.name is not None:
             record["name"] = self.name
         self._files.write_json(token_dir / HOLDER_FILE, record)
+
+    def _start(self, token: str) -> None:
+        """Hold the lease under ``token``, and beat it."""
         with self._state:
             self._token = token
         if self.beat == "thread":
-            self._heartbeat = _Heartbeat(self, token_dir)
+            self._heartbeat = _Heartbeat(self, self.lockfile / token)
             self._heartbeat.start()
-        return True
 
     # Judging and taking over
 
@@ -1156,11 +1206,16 @@ class DirectoryLease:
         return record or None
 
     def _newest_mtime(self, entries: list[str]) -> tuple[float | None, OSError | None]:
-        return _newest_mtime(self.lockfile, entries, self._files)
+        """`_newest_mtime` of ``entries``; without the lease directory's own mtime, which a taker
+        that gave up moves too, for a holder's directory (`_holding`)."""
+        own = not entries or not all(
+            _TOKEN.match(e) or e.startswith("gone-") for e in entries
+        )
+        return _newest_mtime(self.lockfile, entries, self._files, own=own)
 
     def _judge(self) -> bool:
-        """Take over the lease if it is stale or its holder has ended; whether it was
-        removed."""
+        """Take over the lease if it is stale or its holder has ended; whether it is held now,
+        or free to be made."""
         try:
             st = self._files.lstat(self.lockfile)
         except FileNotFoundError:
@@ -1170,13 +1225,19 @@ class DirectoryLease:
         if not stat.S_ISDIR(st.st_mode):  # a file, or a symlink, which is not followed
             return self._judge_legacy(st)
         try:
-            holder, entries = self._read_holder()
+            entries = self._files.listdir(self.lockfile)
+        except FileNotFoundError:
+            entries = []
         except PermissionError as err:
             return self._held_pending(err)
-        if entries and all(e.startswith("gone-") for e in entries):
+        holder, judged = self._holding(entries)
+        left = [] if judged else self._left(entries)
+        if left:  # by a taker that gave up before it counted them
+            return self._take_over(left[0][0], None, None, False)
+        if not judged and entries and all(e.startswith("gone-") for e in entries):
             return self._clear_remains(entries)
         now = self._now()  # before the marks: a stall after this only shrinks the age
-        newest, unreadable = self._newest_mtime(entries)
+        newest, unreadable = self._newest_mtime(judged or entries)
         if newest is None:
             return unreadable is None
         self._saw(newest)
@@ -1200,12 +1261,7 @@ class DirectoryLease:
         ended = age <= stale_after and self._holder_ended(holder)
         if age <= stale_after and not ended:
             return False
-        tokens = [e for e in entries if _TOKEN.match(e)]
-        if tokens:
-            claimed = tokens[0]
-        elif entries:
-            claimed = sorted(entries)[0]  # a takeover that died before it finished
-        else:
+        if not entries:
             # a taker that died between its two mkdirs
             try:
                 self._files.rmdir(self.lockfile)
@@ -1216,34 +1272,175 @@ class DirectoryLease:
                 return False
             logger.debug("Removed the empty stale lease %s", self.lockfile)
             return True
-        gone = self.lockfile / f"gone-{uuid.uuid4().hex}"
+        source = (judged or sorted(entries))[0]
         try:
-            kind = self._files.lstat(self.lockfile / claimed).st_mode
+            kind = self._files.lstat(self.lockfile / source).st_mode
         except OSError:
             return False  # another process took it over first
         if not stat.S_ISDIR(kind):
-            return self._clear_entry(claimed, gone)
+            return self._clear_entry(source, self.lockfile / f"gone-{uuid.uuid4().hex}")
+        return self._take_over(source, holder, age, ended)
+
+    def _holding(self, entries: list[str]) -> tuple[dict | None, list[str]]:
+        """The holder's record and its directory's name, in a list: a token directory, else the
+        one a taker is making, once it has moved the directory it takes over. Without a
+        holder, None and an empty list."""
+        self._record_unreadable = False
+        for token in sorted(e for e in entries if _TOKEN.match(e)):
+            record, self._record_unreadable = self._read_record(token)
+            return record, [token]
+        for entry, token, record in self._gone(entries):
+            if entry == _aside("making", token) and _aside("taken", token) in entries:
+                return record, [entry]
+        return None, []
+
+    def _read_record(self, entry: str) -> tuple[dict | None, bool]:
+        return read_holder_record(
+            [entry],
+            lambda e: self._files.read_text(self.lockfile / e / HOLDER_FILE),
+        )
+
+    def _gone(self, entries: list[str]) -> list[tuple[str, str, dict | None]]:
+        """The ``gone-`` entries of ``entries`` that say whose directory they are, each with that
+        token and its record. A record that cannot be read is empty, and without a claim
+        marker beside it None, with the entry's own name as the token."""
+        found = []
+        for entry in sorted(e for e in entries if e.startswith("gone-")):
+            record, unreadable = self._read_record(entry)
+            if unreadable:
+                record = {}
+            token = (record or {}).get("token")
+            if token is None:
+                try:
+                    inside = self._files.listdir(self.lockfile / entry)
+                except OSError:
+                    continue
+                marks = [
+                    e.removeprefix("claimed-")
+                    for e in sorted(inside)
+                    if e.startswith("claimed-")
+                ]
+                token = next((m for m in marks if _TOKEN.match(m)), None)
+                if unreadable and token is None:
+                    token, record = (marks or [entry])[0], record if marks else None
+            if token is not None:
+                found.append((entry, token, record))
+        return found
+
+    def _left(self, entries: list[str]) -> list[tuple[str, str, dict | None]]:
+        """Those of `_gone` that were taken over and may not have been counted. A counted or a
+        released directory is named by its token, one still being made by `_aside`."""
+        return [
+            (entry, token, record)
+            for entry, token, record in self._gone(entries)
+            if entry not in (f"gone-{token}", _aside("making", token))
+        ]
+
+    def _take_over(
+        self, source: str, holder: dict | None, age: float | None, ended: bool
+    ) -> bool:
+        """Take the lease from ``source``, an entry of it; whether it is held. This process makes
+        its own directory in the lease, moves ``source`` aside, which one taker can do, and
+        gives its directory its token's name, which fails once another took it over."""
+        token = uuid.uuid4().hex
+        making = _aside("making", token)
         try:
-            had_contents = bool(self._files.listdir(self.lockfile / claimed))
-        except OSError:
-            had_contents = False
-        try:
-            self._files.rename(self.lockfile / claimed, gone)
+            self._mkdir_own(self.lockfile / making)
         except OSError as err:
-            if err.errno in (errno.ENOENT, errno.EINVAL, _ESTALE):
-                return False  # another process took it over first
-            if err.errno in (errno.EACCES, errno.EPERM):
+            if err.errno in _GONE:
+                return False  # another process took it over and released it
+            if isinstance(err, PermissionError):
                 self._refused = err
                 return False
             raise
-        marker = f"claimed-{claimed}"
-        if not self._claim(gone, marker, had_contents):
+        held = False
+        try:
+            self._write_holder(self.lockfile / making, token)
+            held = (
+                self._claim(source, _aside("taken", token))
+                and self._claim(making, token)
+                and self._hold_taken(token, source, holder, age, ended)
+            )
+        except OSError as err:
+            if self._token is not None:
+                raise
+            if isinstance(err, PermissionError):
+                self._refused = err
+            elif err.errno not in _GONE:
+                raise  # else its directory went with a lease released meanwhile
+        finally:
+            if not held:
+                self._withdraw(making, token)
+        return held
+
+    def _withdraw(self, making: str, token: str) -> None:
+        """Give up a takeover: what it moved aside stays for the next taker to count."""
+        with self._state:
+            self._token = None
+        heartbeat, self._heartbeat = self._heartbeat, None
+        if heartbeat is not None:
+            heartbeat.stopped.set()
+            heartbeat.join(self.settings.renew_interval)
+        self.lost, self.broke = None, []
+        for own in (making, token):
+            # under a released directory's name first: NFS keeps a file that a process of this
+            # host still has open, and with it the directory
+            with contextlib.suppress(OSError):
+                self._files.rename(self.lockfile / own, self.lockfile / f"gone-{token}")
+            self._files.rmtree(self.lockfile / own)
+        self._files.rmtree(self.lockfile / f"gone-{token}")
+        with contextlib.suppress(OSError):
+            self._files.rmdir(self.lockfile)
+
+    def _hold_taken(
+        self,
+        token: str,
+        source: str,
+        holder: dict | None,
+        age: float | None,
+        ended: bool,
+    ) -> bool:
+        """Hold the lease this process moved ``source`` aside for: report the lost holders to
+        ``took``, then name them as counted and remove them. False if it was taken over
+        meanwhile.
+
+        A process that listed the lease before this one's directory had its name may move the
+        same entry on. Each looks after its own renames, this one for that entry and the
+        other for a token directory, so at most one of them holds."""
+        entries = self._files.listdir(self.lockfile)
+        if any(_TOKEN.match(e) and e != token for e in entries):
             return False
-        self._remove(gone, keep_last=marker)
-        if tokens:
-            self._broke(holder, age, ended)
-        else:
-            logger.debug("Removed the remains of a takeover in %s", self.lockfile)
+        found = self._left(entries)
+        taken, lost = _aside("taken", token), (holder or {}).get("token") or source
+        # a rename that did not win may have moved it, as `_claim` says: still this one's
+        moved = next((e for e, name, _ in found if name == lost), taken)
+        self._files.lstat(self.lockfile / moved)
+        with contextlib.suppress(FileNotFoundError):
+            self._files.lstat(self.lockfile / moved / f"claimed-{taken}")
+            return False
+        self._start(token)
+        left = {name: record for _, name, record in found}
+        if holder is not None:
+            left[lost] = holder
+        for name, record in left.items():
+            if record is not None:
+                judged = name == lost
+                self._broke(
+                    record or None, age if judged else None, ended and judged, name
+                )
+        if self.took is not None and self.broke:
+            self.took(self.broke)
+        # a worker of an earlier version may have removed the record during the rename
+        if not self.prove() or self._read_record(token)[0] is None:
+            return False
+        self._counted = frozenset(left)
+        # what stays goes at the release, or is reported to the next taker too
+        with contextlib.suppress(OSError):
+            for entry, name, _ in self._left(self._files.listdir(self.lockfile)):
+                if name in left:
+                    counted = self.lockfile / f"gone-{name}"
+                    self._files.rename(self.lockfile / entry, counted)
+                    self._remove(counted, keep_last=f"claimed-{name}")
         return True
 
     def _holder_ended(self, holder: dict | None) -> bool:
@@ -1270,8 +1467,7 @@ class DirectoryLease:
         was removed. They are what a release or a takeover renamed aside and could not
         remove yet (on Windows, while another process had a file in them open), never
         a holder: a holder's directory is its bare token."""
-        for entry in entries:
-            self._files.rmtree(self.lockfile / entry)
+        self._sweep(entries)
         try:
             self._files.rmdir(self.lockfile)
         except FileNotFoundError:
@@ -1280,6 +1476,20 @@ class DirectoryLease:
             return False  # not emptied yet, or a new holder made its token meanwhile
         logger.debug("Removed the released remains in %s", self.lockfile)
         return True
+
+    def _sweep(self, entries: list[str]) -> None:
+        """Remove ``gone-`` entries. Each goes under a name no taker uses first, so that a taker
+        still making its directory cannot hold the lease with what is left of it."""
+        tokens = {entry: token for entry, token, _ in self._gone(entries)}
+        for entry in entries:
+            # `_gone` sees no taken entry in a ``gone-swept-`` one, if this process dies here
+            aside = f"gone-{tokens.get(entry) or f'swept-{uuid.uuid4().hex}'}"
+            if entry != aside:
+                try:
+                    self._files.rename(self.lockfile / entry, self.lockfile / aside)
+                except OSError:
+                    continue
+            self._files.rmtree(self.lockfile / aside)
 
     def _clear_entry(self, entry: str, gone: Path) -> bool:
         """Remove ``entry``, which is not a directory (a symlink or a file where a holder's
@@ -1315,9 +1525,15 @@ class DirectoryLease:
         self._broke(holder, age)
         return True
 
-    def _broke(self, holder: dict | None, age: float, ended: bool = False) -> None:
+    def _broke(
+        self,
+        holder: dict | None,
+        age: float | None,
+        ended: bool = False,
+        token: str | None = None,
+    ) -> None:
         """Record that a holder's lease was taken over."""
-        self.broke.append({"holder": holder, "age": age})
+        self.broke.append({"holder": holder, "age": age, "token": token})
         logger.warning(
             "Took over the lease %s from %s (%s)",
             self.lockfile,
@@ -1329,15 +1545,15 @@ class DirectoryLease:
             ),
         )
 
-    def _claim(self, gone: Path, marker: str, had_contents: bool) -> bool:
-        """Whether this process claimed the entry it renamed to ``gone``.
+    def _claim(self, source: str, target: str) -> bool:
+        """Move the entry ``source`` of the lease to ``target``; whether this process did.
 
         A rename does not settle this alone: on Windows a rename opens its source and
         renames the open handle, so two processes renaming one entry can both
         succeed, the second moving the directory the first just moved. Each then
-        makes ``marker`` in the directory it moved, which is one directory whatever
-        its name now, and only one ``mkdir`` succeeds. A process whose directory was
-        moved on before its ``mkdir`` finds nothing at ``gone``.
+        makes a marker, ``claimed-<source>``, in the directory it moved, which is one
+        directory whatever its name now, and only one ``mkdir`` succeeds. A process whose
+        directory was moved on before its ``mkdir`` finds nothing at ``target``.
 
         The claimant removes the directory's contents before its marker (see
         `_remove`). A ``mkdir`` that lands after the marker is gone finds the
@@ -1351,14 +1567,30 @@ class DirectoryLease:
             The marker could not be made for another reason than losing (for
             example the storage is full).
         """
+        gone, marker = self.lockfile / target, f"claimed-{source}"
+        try:
+            had_contents = bool(self._files.listdir(self.lockfile / source))
+        except OSError:
+            had_contents = False
+        try:
+            self._files.rename(self.lockfile / source, gone)
+        except OSError as err:
+            if err.errno in _GONE:
+                return False  # another process took it over first
+            if err.errno in (errno.EACCES, errno.EPERM):
+                self._refused = err
+                return False
+            raise
         try:
             self._files.mkdir(gone / marker)
         except OSError as err:
             # ENOTDIR: what was renamed is not a directory (a symlink under an open
-            # directory), so there is nothing to claim and it is cleared as remains
+            # directory), so there is nothing to claim and it is cleared as remains;
+            # EINVAL: APFS, when the directory is being removed
             lost = err.errno in (
                 errno.ENOENT,
                 errno.EEXIST,
+                errno.EINVAL,
                 errno.ENOTDIR,
                 _ESTALE,
             ) or _delete_pending(err)
@@ -1379,9 +1611,9 @@ class DirectoryLease:
 
     def _remove(self, claimed: Path, keep_last: str | None = None) -> None:
         """Remove a claimed entry, keeping its claim marker ``keep_last`` until its
-        other contents are gone, then every ``gone-`` entry beside it (claimed or
-        released remains, or a claim in flight that has lost), then the lease
-        directory, if nothing else is in it."""
+        other contents are gone, then every ``gone-`` entry beside it whose takeover needs no
+        more counting (see `_left`), then the lease directory, if nothing else is in it.
+        """
         files = self._files
         try:
             contents = [e for e in files.listdir(claimed) if e != keep_last]
@@ -1408,10 +1640,14 @@ class DirectoryLease:
         files.rmtree(claimed)  # anything made meanwhile
         try:
             remains = [e for e in files.listdir(self.lockfile) if e.startswith("gone-")]
+            left = {
+                e for e, name, _ in self._left(remains) if name not in self._counted
+            }
+            left.update(self._holding(remains)[1])
+            remains = [e for e in remains if e not in left]
         except OSError:
             remains = []
-        for entry in remains:
-            files.rmtree(self.lockfile / entry)
+        self._sweep(remains)
         try:
             files.rmdir(self.lockfile)
         except OSError:
@@ -1471,7 +1707,7 @@ class DirectoryLease:
         self._pending = None
         if self._try_take():
             return True
-        return self._judge() and self._try_take()
+        return self._judge() and (self._token is not None or self._try_take())
 
     def _step(self) -> float | None:
         """Try to take the lease once: None if it is held now, otherwise the seconds to

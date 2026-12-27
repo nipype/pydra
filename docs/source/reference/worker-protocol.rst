@@ -109,14 +109,81 @@ is older than ``stale_after`` on the storage clock; takeover renames the holder'
 so of several takers exactly one succeeds, and a holder that was taken over learns it at its next
 heartbeat or when it calls ``prove()``.
 
+The taker's own directory is in the lease before the holder's is moved, so the lease is never free
+in between, and whoever holds it has recorded the loss. With ``X`` the holder's token and ``T``
+the taker's, the lease directory holds, when the taker dies or stalls *after* each step:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 26 24 20
+
+   * - Step of the taker
+     - The lease holds
+     - Who may go on
+     - The loss of ``X``
+   * - judged ``X``
+     - ``X``
+     - any taker, at once
+     - counted by the one that wins
+   * - made its directory, with its record
+     - ``X``, ``gone-m(T)``
+     - any taker, at once; ``X`` too, if it still runs
+     - counted by the one that wins; none if ``X`` releases
+   * - moved ``X`` (one rename, one winner)
+     - ``gone-t(T)``, ``gone-m(T)``
+     - this taker; another once ``gone-m(T)`` is stale
+     - counted by the one that goes on
+   * - gave its directory its name: holds the lease
+     - ``gone-t(T)``, ``T``
+     - this taker; another once ``T`` is stale
+     - counted by the one that goes on
+   * - recorded the loss (``losses/<digest>/<n>``)
+     - ``gone-t(T)``, ``T``
+     - as above
+     - recorded; a later taker finds the token in ``losses/`` and does not record it again
+   * - named it as counted
+     - ``gone-X``, ``T``
+     - as above
+     - recorded
+   * - removed it
+     - ``T``
+     - as above
+     - recorded
+
+``gone-m(T)`` and ``gone-t(T)`` are 32 hex digits derived from ``T``. A taker that takes over a
+taker makes the same steps, with ``gone-m(T)`` or ``T`` as the entry it moves, and
+records ``T`` as lost too. A taker that gives up, for example because
+the loss could not be written, removes its own directory and leaves ``gone-t(T)``, which any other
+takes at once. One that stalled past ``stale_after`` finds its directory gone at its next rename or
+at the ``prove()`` before it removes anything, and changes nothing but its own directory.
+
+On a network file system:
+
+* moving ``X`` is one rename by name on the server and uses no listing. A listing or attributes from
+  before a takeover only make a taker try, and its rename then finds nothing;
+* a taker's look for another holder, after its own rename in the same directory, does use a listing.
+  It matters only where another process listed the lease in the middle of these renames. The NFS
+  client drops its cached listing of a directory it has changed itself;
+* what a listing does not show yet of an earlier takeover is not counted by that taker. It stays, and
+  the next one counts it.
+
+A worker of a version without these steps can use the same pool. It clears ``gone-`` entries as
+remains, so it may take a lease without a loss record, as before, and the taker it overtook finds
+its directory or its record gone and gives up.
+
 A ticket's claim names its worker, and is taken over before it is stale in one case: the worker's
 directory holds ``ended.json``. A coordinator writes it for a worker process it started itself on
 this host, ``attribute_delay`` after that process, its process group and the process groups of its
 providers are known to have ended. The takeover is the same, loss record included. A worker that
-judged the claim live before it sees the mark takes it up to one renewal later. The mark is not
+judged a claim live does not judge it again for one renewal interval, but looks for the mark of
+its holder at every poll: for each queue, one file opened for each worker that has a claim in it,
+however many tickets that worker has, and usually not found. On a network file system each is one
+lookup on the server, or none while the client still remembers that the file was missing, which
+delays the notice by ``attribute_delay`` at most. The mark is not
 written, and age decides, for a worker on another host or started by hand or by Slurm, on Windows,
 after the coordinator stopped the worker by force, and where the worker's last call ran a shell task
-in a Docker container, which outlives its client, or took a lease of the store's own (a
+in an environment whose command may outlive it (``Environment.detached``: a Docker container
+outlives its client), or took a lease of the store's own (a
 ``PickleStore``, or a job that can resume).
 
 .. warning::
@@ -199,8 +266,17 @@ The coordinator
    kind is one this version does not know); submitted again, it gets a new ticket. What a poll cannot
    read (a queue's marks, claims or holds, a ticket, an outcome, a job's generations, a worker's
    ready mark) is read again at the next poll and holds up nothing else. The error is logged
-   (``poll_failed``), and again each ``stale_after`` while it lasts.
-6. **Close.** ``close`` writes the epoch's ``ended`` mark and, when the coordinator still holds the
+   (``poll_failed``), and again each ``stale_after`` while it lasts. Each ``poll_s`` it also reads
+   the hold marks of the queues where a ticket it follows is not claimed, and reports the open jobs
+   of a held residency ``NotRun(held=True)`` after the outcomes of that poll.
+6. **Release a hold.** ``WarmPool.release_hold(worker_class, residency=label)`` withdraws, each
+   under its claim, the jobs of the label's tickets that no run follows (every ticket of the queue
+   for a warm environment's label), then removes the label's fault records and its marks. While a
+   job of the label is open, or a worker has one of the tickets, the hold stays and it returns
+   ``False``. ``pydracli pool release-hold`` makes the same release from another process: which
+   tickets a live coordinator follows cannot be read, so while there is one the hold stays if it has
+   any ticket. A coordinator puts a followed job again that another process withdrew.
+7. **Close.** ``close`` writes the epoch's ``ended`` mark and, when the coordinator still holds the
    newest epoch, stops the workers its substrate lists.
 
 

@@ -22,6 +22,7 @@ import cloudpickle
 import pytest
 
 from pydra.engine.lease import LeaseSettings
+from pydra.engine.tests.test_lease_takeover import before_operation, each_step
 from pydra.utils.digest import jcs
 from pydra.utils.storage import PROBE_PREFIX
 from pydra.utils.storagedir import StorageDir, StorePolicy
@@ -202,6 +203,42 @@ def test_expired_claim_reclaimed(tmp_path):
     taker.release()
 
 
+def test_a_slow_worker_writes_its_outcome_at_any_step_of_a_takeover(tmp_path):
+    """Written before its claim's directory is moved it stands, and the ticket is not run again;
+    after that nothing is written, and the taker runs it."""
+
+    def run(step):
+        pool = _pool(tmp_path / str(step))
+        digest = pool.put("cpu", _ticket("t"))
+        slow = pool.claim("cpu", beat="external")
+        [job] = slow.ticket.jobs
+        attempt = slow.start(job, "w")
+        claims, token = _claim_dir(pool, "cpu", digest), slow.lease.token_dir.name
+        _age(claims)
+        written = []
+
+        def write(at):
+            if at == step:
+                held = (claims / token).exists()
+                written.append((held, slow.outcome(job, attempt, "done")))
+
+        with before_operation(step, write):
+            taken = _pool(tmp_path / str(step)).claim("cpu", beat="external")
+        if not written:
+            assert taken.took_over
+            return False
+        [(held, outcome)] = written
+        assert outcome is (True if held else None)
+        assert len(pool.outcomes("cpu", digest)) == held
+        if held:
+            assert taken is None
+        else:
+            assert taken.took_over and taken.loss == 0
+        return True
+
+    each_step(run)
+
+
 A, B, C = (c * 32 for c in "abc")  # worker tokens
 
 
@@ -242,17 +279,51 @@ def test_a_worker_that_ended_after_its_outcome_is_not_run_again(tmp_path):
     assert [g for g, _ in pool.generations(*job.key)] == [0]
 
 
-def test_a_claim_judged_live_is_judged_again_after_one_renewal(tmp_path):
-    """A worker that saw the claim before its holder was marked takes it one renewal later."""
+def test_a_worker_marked_after_its_claim_was_judged_is_noticed_at_the_next_poll(
+    tmp_path,
+):
+    """On a clock that stands still"""
     pool = _still(tmp_path)
     digest = pool.put("cpu", _ticket("a"))
     pool.claim("cpu", beat="external", worker=A)
-    now = [0.0]
-    taker = _still(tmp_path, lambda: now[0])
+    taker = _still(tmp_path)
     assert taker.claim("cpu") is None
     pool.write_worker_record(A, ENDED_MARK, {"at": 0})
+    claim = taker.claim("cpu", beat="external")
+    assert claim.digest == digest and claim.took_over and claim.loss == 0
+
+
+def test_a_poll_reads_one_mark_for_each_holder_of_judged_claims(tmp_path, monkeypatch):
+    """However many tickets each has, and none for a holder without a token; the claims themselves
+    are judged again after one renewal interval only."""
+    pool = _still(tmp_path)
+    for i in range(9):
+        pool.put("cpu", _ticket(f"t{i}"))
+    for worker in (A, B, None) * 3:
+        assert pool.claim("cpu", beat="external", worker=worker)
+    now = [0.0]
+    taker = _still(tmp_path, lambda: now[0])
+    marks, takes = [], []
+    ended, take = PoolRoot.worker_ended, PoolRoot._take
+
+    def reading(self, token):
+        marks.append(token)
+        return ended(self, token)
+
+    def taking(self, q, digest, *args):
+        takes.append(digest)
+        return take(self, q, digest, *args)
+
+    monkeypatch.setattr(PoolRoot, "worker_ended", reading)
+    monkeypatch.setattr(PoolRoot, "_take", taking)
+    assert taker.claim("cpu") is None
+    assert len(takes) == 9
+    marks.clear(), takes.clear()
+    assert taker.claim("cpu") is None
+    assert sorted(marks) == [A, B] and takes == []
     now[0] = taker.settings.renew_interval
-    assert taker.claim("cpu", beat="external").digest == digest
+    assert taker.claim("cpu") is None
+    assert len(takes) == 9
 
 
 def test_double_claim_commits_once(tmp_path):
@@ -1314,9 +1385,26 @@ def test_release_holds_restarts_the_fault_count(tmp_path):
     pool.hold("cpu", epoch, label)
     other = "b" * 64
     pool.infrastructure_fault("cpu", epoch, other, {})
-    assert pool.release_holds("cpu", label) == 1
+    assert pool.release_holds("cpu", label)
     assert pool.infrastructure_fault("cpu", epoch, label, {}) == 1
     assert pool.infrastructure_fault("cpu", epoch, other, {}) == 2
+
+
+def test_withdrawing_an_expired_job_resolves_its_ticket(tmp_path):
+    """An expired attempt waits for a taker; withdrawn, the job waits for none"""
+    pool = _pool(tmp_path)
+    digest = pool.put("cpu", _ticket("late", jobs=2))
+    claim = pool.claim("cpu")
+    late, other = claim.ticket.jobs
+    assert claim.outcome(late, claim.start(late, "w"), "expired")
+    claim.release()
+    assert pool.withdraw("cpu", digest, lambda key: key == late.key)
+    left = pool.claim("cpu")
+    assert left.open_jobs() == [other]
+    assert not pool.withdraw("cpu", digest, lambda key: True)
+    left.release()
+    assert pool.withdraw("cpu", digest, lambda key: True)
+    assert pool.claim("cpu") is None and pool.open_tickets("cpu", "0" * 64) == []
 
 
 def test_a_ticket_carries_its_jobs_declared_time():

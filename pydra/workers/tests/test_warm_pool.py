@@ -760,9 +760,9 @@ def test_job_outlives_stale_after(tmp_path, tasks, pools, processes):
 
 
 def test_follower_cost_10k_jobs(tmp_path, tasks, pools, monkeypatch):
-    """Following 10 000 jobs in 200 tickets on two queues lists two directories per queue per poll (the
-    settled marks, and the live claims while a ticket has not been seen claimed), plus the epoch
-    fence; a ticket's outcomes (and its jobs' newest generations) are
+    """Following 10 000 jobs in 200 tickets on two queues lists three directories per queue per poll
+    (the settled marks, and the hold marks and live claims while a ticket has not been seen claimed),
+    plus the epoch fence; a ticket's outcomes (and its jobs' newest generations) are
     listed only when its settled count moved."""
     import hashlib
 
@@ -810,8 +810,11 @@ def test_follower_cost_10k_jobs(tmp_path, tasks, pools, monkeypatch):
         listed.clear()
         entries.clear()
         pool._poll()
-        # settled/ and claims/ of each queue, and coordinator/ for the fence; nothing is settled yet
-        assert len(listed) == 4 + 1 and sum(entries) == 1
+        settled = [
+            e for d, e in zip(listed, entries) if Path(d.path).name == "settled" and e
+        ]
+        # each queue's own directory, its settled/ and its claims/, and coordinator/ for the fence
+        assert len(listed) == 6 + 1 and settled == []
     claim = pool.pool.take("cpu", digest)
     entry = [e for e in claim.ticket.jobs if e.checksum == jobs[0].checksum][0]
     claim.outcome(
@@ -822,11 +825,11 @@ def test_follower_cost_10k_jobs(tmp_path, tasks, pools, monkeypatch):
     pool._poll()
     # and, once, that ticket's outcome directory and the settled job's follow directory (not
     # its two open neighbours')
-    assert len(listed) == 4 + 1 + 2
+    assert len(listed) == 6 + 1 + 2
     assert [j for j, _ in reported] == [jobs[0]]
     listed.clear()
     pool._poll()
-    assert len(listed) == 4 + 1
+    assert len(listed) == 6 + 1
     for t in pool._tickets.values():
         t.claimed = True
     listed.clear()
@@ -1220,7 +1223,7 @@ def test_pydracli_pool_status_release_hold_collect(tmp_path, tasks, pools):
     assert status["queues"]["cpu"]["holds"] == {label: 1}
 
     out = cli_runner.invoke(cli, ["pool", "release-hold", root, "--queue", "cpu"])
-    assert out.exit_code == 0 and "1 hold(s) lifted" in out.output
+    assert out.exit_code == 0 and "released" in out.output
     status = json.loads(cli_runner.invoke(cli, ["pool", "status", root]).output)
     assert status["queues"]["cpu"]["holds"] == {}
 
@@ -1230,6 +1233,199 @@ def test_pydracli_pool_status_release_hold_collect(tmp_path, tasks, pools):
     assert (
         len(list((first.root / "payloads").iterdir())) == 1
     )  # its ticket is unsettled
+
+
+# -- releasing a hold ------------------------------------------------------------------------
+
+
+FAULT = {"kind": "infrastructure", "type": "Probe", "message": "a probe"}
+
+
+def _held_runs(tmp_path, tasks, pools, xs):
+    """A coordinator whose follower the test drives, following one ticket for each of ``xs``, with
+    the jobs, the outcomes reported and the jobs' residency label"""
+    from pydra.workers.pool.pool import _label
+
+    sub = _submitter(tmp_path)
+    pool = _polling_pool(tmp_path, pools, sub, classes=[_class(quantum_jobs=1)])
+    reported = {}
+    pool.bind(reported.__setitem__)
+    jobs = _round(sub, tasks, xs)
+    pool.submit(jobs)
+    pool._write()
+    assert len(pool._tickets) == len(xs)
+    return pool, jobs, reported, _label(())
+
+
+def _hold(pool, label, epoch=1, ticket=None):
+    """Hold ``label`` on ``cpu`` as a worker does at its budget"""
+    pool.pool.infrastructure_fault(
+        "cpu", epoch, label, {"fault": FAULT, "phase": "load", "ticket": ticket}
+    )
+    pool.pool.hold("cpu", epoch, label)
+
+
+def _held(outcome):
+    return isinstance(outcome, NotRun) and outcome.held
+
+
+def test_a_run_on_a_queue_held_by_anothers_ticket_is_told(tmp_path, tasks, pools):
+    """No outcome of a followed ticket says that the residency is held: the mark does. A job that
+    finished before the hold is reported with its result."""
+    pool, jobs, reported, label = _held_runs(tmp_path, tasks, pools, [1, 2])
+    first = pool._by_key[next(k for k, j in pool._by_key.items() if j.job is jobs[0])]
+    _settle_ticket(pool.root, "cpu", first.ticket.digest, fault=NOT_CONTENT)
+    _hold(pool, label)
+    pool._poll()
+    assert isinstance(reported[jobs[0]], Failed)
+    assert _held(reported[jobs[1]])
+    why = reported[jobs[1]].reason
+    assert f"residency {label} held on queue 'cpu'" in why
+    assert "at load: Probe: a probe" in why
+
+
+def test_release_hold_withdraws_what_no_run_follows(tmp_path, tasks, pools):
+    """The tickets a held run left are withdrawn and the marks, the counts and the coordinator's
+    memory of the hold are cleared; the next run puts its jobs in new tickets"""
+    pool, jobs, reported, label = _held_runs(tmp_path, tasks, pools, [1, 2])
+    _hold(pool, label)
+    pool._poll()
+    assert all(_held(reported[job]) for job in jobs) and pool._held
+    assert len(pool.pool.open_tickets("cpu", label)) == 2
+
+    assert pool.release_hold("cpu", residency=label) is True
+    assert pool.pool.open_tickets("cpu", label) == []
+    assert pool.pool.claim("cpu") is None
+    assert pool.pool.holds("cpu", epoch=0) == {} and pool._held == {}
+    assert pool.pool.infrastructure_fault("cpu", 1, label, {}) == 1
+    reported.clear()
+    pool.submit(jobs)
+    pool._poll()
+    assert reported == {} and len(pool.pool.open_tickets("cpu", label)) == 2
+
+
+def test_a_hold_stays_while_a_job_of_it_is_open(tmp_path, tasks, pools):
+    """In another class's queue the job would not count"""
+    pool, jobs, reported, label = _held_runs(tmp_path, tasks, pools, [1])
+    _hold(pool, label)
+    assert pool.release_hold("cpu", residency=label) is False
+    assert pool.pool.holds("cpu") == {label: 1}
+    assert len(pool.pool.open_tickets("cpu", label)) == 1
+    assert pool.release_hold("other", residency=label) is True
+    assert pool.pool.holds("cpu") == {label: 1}
+    pool._poll()
+    assert _held(reported[jobs[0]])
+    assert pool.release_hold("cpu", residency=label) is True
+
+
+def test_a_hold_stays_while_a_worker_has_a_ticket_of_it(tmp_path, tasks, pools):
+    pool, jobs, reported, label = _held_runs(tmp_path, tasks, pools, [1])
+    [digest] = pool.pool.open_tickets("cpu", label)
+    with _raw(pool.root) as raw:
+        claim = raw.take("cpu", digest)
+        _hold(pool, label)
+        pool._poll()
+        assert _held(reported[jobs[0]])
+        assert pool.release_hold("cpu", residency=label) is False
+        assert pool.pool.holds("cpu") == {label: 1}
+        claim.release()
+    assert pool.release_hold("cpu") is True
+    assert pool.pool.holds("cpu") == {}
+
+
+def test_a_fenced_coordinator_releases_no_hold(tmp_path, tasks, pools):
+    pool, jobs, reported, label = _held_runs(tmp_path, tasks, pools, [1])
+    pool.pool.take_epoch()
+    _hold(pool, label, epoch=2)
+    pool._poll()
+    assert pool._open == {}
+    assert pool.release_hold("cpu") is False
+    assert pool.pool.holds("cpu") == {label: 2}
+    assert len(pool.pool.open_tickets("cpu", label)) == 1
+
+
+def test_release_of_an_environments_hold_leaves_the_followed_jobs(
+    tmp_path, tasks, pools
+):
+    """An environment's tickets have any residency, so every ticket no run follows goes"""
+    pool, jobs, reported, label = _held_runs(tmp_path, tasks, pools, [1, 2])
+    environment = "e" * 64
+    tickets = pool.pool.open_tickets("cpu", label)
+    left = next(j for j in pool._by_key.values() if j.job is jobs[1])
+    digest = left.ticket.digest
+    with pool._lock:
+        pool._forget(left)
+    _hold(pool, environment, ticket=digest)
+    assert sorted(pool.pool.open_tickets("cpu", environment)) == sorted(tickets)
+    assert pool.release_hold("cpu", residency=environment) is True
+    [kept] = pool.pool.open_tickets("cpu", label)
+    assert kept != digest and kept in tickets
+
+
+def test_no_poll_runs_during_a_release(tmp_path, tasks, pools, monkeypatch):
+    """A poll could otherwise follow a ticket the release is about to withdraw"""
+    pool, _, _, label = _held_runs(tmp_path, tasks, pools, [])
+    pool.pool.hold("cpu", 1, label)
+    free = []
+
+    def seen(*args, **kwargs):
+        def take():
+            free.append(pool._pass.acquire(blocking=False))
+            if free[-1]:
+                pool._pass.release()
+
+        thread = threading.Thread(target=take)
+        thread.start()
+        thread.join()
+        return True
+
+    monkeypatch.setattr(pool.pool, "release_holds", seen)
+    assert pool.release_hold("cpu")
+
+    def polled(**kwargs):
+        seen()
+        pool._stop.set()
+
+    monkeypatch.setattr(pool, "_poll", polled)
+    pool._follow_loop()
+    assert free == [False, False]
+
+
+def test_a_job_another_process_withdrew_is_put_again(tmp_path, tasks, pools):
+    pool, jobs, reported, label = _held_runs(tmp_path, tasks, pools, [1])
+    [digest] = pool.pool.open_tickets("cpu", label)
+    with _raw(pool.root) as raw:
+        assert raw.withdraw("cpu", digest, lambda key: True)
+    pool._poll()
+    pool._poll()
+    [again] = pool.pool.open_tickets("cpu", label)
+    assert again != digest and reported == {}
+    _settle_ticket(pool.root, "cpu", again, fault=NOT_CONTENT)
+    pool._poll()
+    assert isinstance(reported[jobs[0]], Failed)
+
+
+def test_release_hold_from_outside_leaves_a_live_coordinators_tickets(
+    tmp_path, tasks, pools
+):
+    """Another process cannot see which tickets a coordinator follows, so all count as followed"""
+    from click.testing import CliRunner
+
+    from pydra.scripts.cli import cli
+
+    pool, jobs, reported, label = _held_runs(tmp_path, tasks, pools, [1])
+    _hold(pool, label)
+    argv = ["pool", "release-hold", str(pool.root), "--queue", "cpu"]
+    out = CliRunner().invoke(cli, argv)
+    assert out.exit_code == 1 and "a hold stays" in out.output
+    assert pool.pool.holds("cpu") == {label: 1}
+    assert len(pool.pool.open_tickets("cpu", label)) == 1
+    pool.close()
+    out = CliRunner().invoke(cli, [*argv, "--residency", label])
+    assert out.exit_code == 0 and "released" in out.output
+    with _raw(pool.root) as raw:
+        assert raw.holds("cpu", epoch=0) == {}
+        assert raw.open_tickets("cpu", label) == []
 
 
 # -- broken classes, blocking reads, queue caps and lagging listings --------------------
@@ -2158,7 +2354,7 @@ def test_a_broken_class_recovers(tmp_path, tasks, pools, lift):
     assert isinstance(held, NotRun) and held.held and "Socket timed out" in held.reason
     substrate.refuse = False
     if lift == "release_hold":
-        assert pool.release_hold("cpu") == ["cpu"]
+        assert pool.release_hold("cpu") and "cpu" not in pool._broken
     reported.clear()
     pool.submit(jobs)  # the runner's retry hands the held job out again
     _wait(lambda: reported, "the retried job's outcome")
@@ -3459,7 +3655,7 @@ def test_a_read_that_fails_holds_up_nothing_else(
     events = [
         (1.0, settle),
         (2.0, lambda: workers.leave("other" if reader == "left worker" else "cpu")),
-        (3.0, lambda: pool.pool.release_holds("other")),
+        (3.0, lambda: pool.pool.release_holds("other", held)),
         (32.0, lambda: workers.leave("cpu")),
         (70.0, lambda: pool.submit([later])),
         (71.0, lambda: _settle_open_of(pool, later)),

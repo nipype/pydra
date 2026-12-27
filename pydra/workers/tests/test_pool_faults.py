@@ -1421,6 +1421,29 @@ def test_held_residency_reports_its_jobs_not_run(tmp_path, tasks, pools):
     )
 
 
+def test_a_run_after_a_released_hold_ends(tmp_path, tasks, pools):
+    """Two runs of a model that never loads, one after the other in one thread: each is told that
+    its jobs are held, and the hold it leaves is released"""
+    from pydra.engine.runner import GraphRunner, NotRun
+
+    sub = _submitter(tmp_path)
+    sub.providers = (tasks.Broken(),)
+    pool = _warm(tmp_path, pools, sub, [_class(quantum_jobs=1)])
+    reported = {}
+    pool.bind(reported.__setitem__)
+    for xs in ([1, 2, 3], [4, 5, 6]):
+        runner = GraphRunner(
+            tasks.Brokens(xs=xs), sub.store, on_error="raise_at_end", submitter=sub
+        )
+        jobs = runner.ready().dispatch
+        pool.submit(jobs)
+        _wait(lambda: all(job in reported for job in jobs), "every job's outcome")
+        assert all(isinstance(reported[j], NotRun) and reported[j].held for j in jobs)
+        _wait(lambda: pool.release_hold("cpu"), "the workers to let the tickets go")
+        [queue] = [q for q in pool.pool.queues() if q.startswith("cpu")]
+        assert pool.pool.holds(queue, epoch=0) == {}
+
+
 def test_a_lifted_hold_is_forgotten_by_the_coordinator(tmp_path, pools):
     """``pydracli pool release-hold`` on a live pool: the coordinator keeps a hold while its
     storage mark stands and drops it once the mark is lifted"""
@@ -1429,10 +1452,10 @@ def test_a_lifted_hold_is_forgotten_by_the_coordinator(tmp_path, pools):
     label = "a" * 64
     pool.pool.hold("cpu", pool.epoch, label)
     pool._held[("cpu", label)] = "held"
-    pool._drop_lifted_holds()
+    pool._read_holds()
     assert pool._held == {("cpu", label): "held"}
-    assert pool.pool.release_holds("cpu") == 1
-    pool._drop_lifted_holds()
+    assert pool.pool.release_holds("cpu")
+    pool._read_holds()
     assert pool._held == {}
 
 
@@ -1856,7 +1879,8 @@ def test_released_hold_releases_the_worker(pool, tasks):
     pool.pool.take_epoch()
     worker, thread = _held_worker(pool, tasks)
     try:
-        assert pool.pool.release_holds("cpu") == 1
+        # refused while the worker still has the claim of the ticket that failed
+        _wait(lambda: pool.pool.release_holds("cpu"), "the hold's release")
         later = pool.put([pool.job(tasks.Echo(x=8), "released")])
         _wait(lambda: pool.outcomes(digest=later), "the released job's outcome")
     finally:
