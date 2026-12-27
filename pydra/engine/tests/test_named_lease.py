@@ -77,6 +77,56 @@ def entries(directory: Path) -> list[str]:
         return []
 
 
+# Never stale in a test
+LONG = LeaseSettings(stale_after=3600, timeout=7200, attribute_delay=0)
+
+
+def named(lockfile: Path, name: str | None, ended=None) -> DirectoryLease:
+    return DirectoryLease.at(lockfile, LONG, beat="external", name=name, ended=ended)
+
+
+def test_a_lease_whose_holder_ended_is_taken_at_any_age(tmp_path):
+    lockfile = tmp_path / "claim.lease"
+    old = named(lockfile, "a")
+    assert old.try_take() is None
+    assert old.holder()["name"] == "a"
+    for ended in (None, {"b"}.__contains__):
+        assert named(lockfile, "c", ended).try_take() is not None
+    new = named(lockfile, "c", {"a"}.__contains__)
+    assert new.try_take() is None
+    assert new.broke[0]["holder"]["name"] == "a"
+    assert not old.prove() and new.prove()
+
+
+@pytest.mark.parametrize("record", [None, {}, {"name": 1}, {"name": None}])
+def test_a_holder_without_a_name_is_judged_by_age(tmp_path, record):
+    lockfile = tmp_path / "claim.lease"
+    old = named(lockfile, None)
+    assert old.try_take() is None
+    where = old.token_dir / "holder.json"
+    if record is None:
+        where.unlink()
+    else:
+        where.write_text(json.dumps(record))
+    assert named(lockfile, "b", lambda name: True).try_take() is not None
+    assert old.prove()
+
+
+def test_one_taker_of_an_ended_holder_wins(tmp_path):
+    """A second taker completes its take between the first one's judgement and its rename"""
+    lockfile = tmp_path / "claim.lease"
+    assert named(lockfile, "a").try_take() is None
+    rival = named(lockfile, "b", {"a"}.__contains__)
+
+    def ended(name):
+        if name == "a":
+            assert rival.try_take() is None
+        return name == "a"
+
+    assert named(lockfile, "c", ended).try_take() is not None
+    assert rival.prove()
+
+
 def beat_count(lockfile: Path) -> int:
     """The highest beat number in a lease's token directories, 0 if none. A beat
     makes ``beat-<n+1>`` before it removes ``beat-<n>``, so the number grows exactly

@@ -1,5 +1,6 @@
 """Process-owning providers (RFC 0005 section 3.1, W2b)"""
 
+import json
 import os
 import signal
 import stat
@@ -915,3 +916,73 @@ def test_command_killed_by_a_signal_is_relayed(signame):
     assert group.proc.wait(timeout=60) == -sig
     assert "Traceback" not in err
     group.stop()
+
+
+@pytest.fixture
+def witness(monkeypatch):
+    """The read end of the pipe the groups started in the test hold open"""
+    from pydra.engine import procgroup
+
+    read, write = os.pipe()
+    os.set_blocking(read, False)
+    monkeypatch.setattr(procgroup, "WITNESS", write)
+    yield read, lambda: os.close(write)
+    os.close(read)
+
+
+@posix_only
+def test_a_group_holds_the_witness_until_it_is_gone(tmp_path, witness):
+    from pydra.engine.procgroup import ProcessGroup
+
+    read, close = witness
+    record = tmp_path / "pids"
+    group = ProcessGroup.start([sys.executable, "-c", CHILD, str(record)])
+    close()
+    try:
+        _wait_for(record)
+        with pytest.raises(BlockingIOError):
+            os.read(read, 1)
+        os.kill(group.pid, signal.SIGKILL)  # the shim alone: its command holds it still
+        group.proc.wait(60)
+        with pytest.raises(BlockingIOError):
+            os.read(read, 1)
+        group.stop()
+        assert os.read(read, 1) == b""
+    finally:
+        _kill_recorded(record)
+
+
+@posix_only
+def test_a_shim_that_gives_up_on_its_tree_says_so(tmp_path, witness):
+    read, close = witness
+    from pydra.engine import procgroup
+
+    record = tmp_path / "pids"
+    lifeline, parent = os.pipe()
+    stubborn = f"""
+import os, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+open({str(record)!r}, "w").write(f"{{os.getpid()}} {{os.getppid()}}")
+time.sleep(600)
+"""
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps({"argv": [sys.executable, "-c", stubborn], "env": None, "cwd": None})
+    )
+    shim = "import sys; from pydra.engine import _procshim as s; s.TEARDOWN_BOUND = 0; "
+    with open(config) as cfg:
+        fds = [lifeline, cfg.fileno(), procgroup.WITNESS]
+        proc = subprocess.Popen(
+            [sys.executable, "-c", shim + "s.main(sys.argv[1:])", *map(str, fds)],
+            pass_fds=fds,
+        )
+    os.close(lifeline)
+    close()
+    try:
+        _wait_for(record)
+        os.close(parent)
+        proc.wait(60)
+        assert os.read(read, 1) == b"x"
+    finally:
+        proc.kill()
+        _kill_recorded(record)

@@ -51,6 +51,8 @@ class Singularity(base.Container):
     ``image`` is a ``docker://`` URI, a path to a ``.sif`` file, or another URI that
     Singularity pulls (``library://``, ``shub://``, ...)."""
 
+    detached: ty.ClassVar[bool] = False
+
     def _warm_handle(
         self,
         ref: base.ResolvedRef,

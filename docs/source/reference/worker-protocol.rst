@@ -37,7 +37,8 @@ Layout
         faults/<epoch>-<label>/<n>            an infrastructure fault of a residency in an epoch
       follow/<job>/<g>                        generation g of a job: the ticket that holds it
       follow/<job>/<g>.started                attempt <pool id>.<g> was started, and by whom
-      workers/<token>/                        lease/, ready.json, samples.jsonl, calls/
+      workers/<token>/                        lease/, ready.json, samples.jsonl, calls/,
+                                              ended.json
       payloads/<sha256>                       a job's payload, read by every attempt of the job
       calibration/                            measurements (the default DirectoryCalibration)
       private/                                settings, Slurm logs; 0700
@@ -78,7 +79,8 @@ Worker records
     ``ready.json`` (written once the worker has checked the pool's settings and its hardware: the
     class, the device memory read, the GPUs and CPUs it may use), ``samples.jsonl`` (one sample per
     job: wall time, peak host and device memory, whether the residency was cold), ``calls/<seq>.json``
-    before each call and ``<seq>.done`` after it.
+    before each call and ``<seq>.done`` after it. ``ended.json`` is written by the coordinator (see
+    `Leases and liveness`_).
 ``faults.json``
     Written once by each coordinator into its epoch: the ``FaultBudgets``, the classifier as a
     ``module:qualname`` reference and the calibration directory. Every worker, however started,
@@ -106,6 +108,22 @@ a heartbeat that makes and removes an entry in the holder's token directory ever
 is older than ``stale_after`` on the storage clock; takeover renames the holder's token directory,
 so of several takers exactly one succeeds, and a holder that was taken over learns it at its next
 heartbeat or when it calls ``prove()``.
+
+A ticket's claim names its worker, and is taken over before it is stale in one case: the worker's
+directory holds ``ended.json``. A coordinator writes it for a worker process it started itself on
+this host, ``attribute_delay`` after that process, its process group and the process groups of its
+providers are known to have ended. The takeover is the same, loss record included. A worker that
+judged the claim live before it sees the mark takes it up to one renewal later. The mark is not
+written, and age decides, for a worker on another host or started by hand or by Slurm, on Windows,
+after the coordinator stopped the worker by force, and where the worker's last call ran a shell task
+in a Docker container, which outlives its client, or took a lease of the store's own (a
+``PickleStore``, or a job that can resume).
+
+.. warning::
+
+   A process that a job starts in a session of its own (``start_new_session``, ``setsid``, a daemon,
+   a container the job starts itself) is not seen. When the worker is killed, it may still run while
+   the next worker runs the job again.
 
 A named lease may also be taken under an open directory, with
 ``DirectoryLease.under(storage_dir, "name.lease", settings, mode=0o750)``, where ``storage_dir``

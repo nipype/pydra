@@ -102,6 +102,10 @@ class Environment:
     """Whether a shell job resolves the environment's reference once, carries it and
     runs it (`resolve`), rather than keying the environment's checksum"""
 
+    detached: ty.ClassVar[bool] = False
+    """Whether a shell job's command is not a child of the process that runs the job, so that it
+    may outlive that process unseen"""
+
     def setup(self):
         pass
 
@@ -285,6 +289,7 @@ class Container(Environment):
     identity: str | None = None
 
     resolves: ty.ClassVar[bool] = True
+    detached: ty.ClassVar[bool] = True
 
     def _identity(self) -> ty.Any:
         # what was declared: resolving reaches a container runtime, the network or the

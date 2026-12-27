@@ -27,6 +27,7 @@ from pydra.utils.storage import PROBE_PREFIX
 from pydra.utils.storagedir import StorageDir, StorePolicy
 from pydra.workers.pool import storage as pool_storage
 from pydra.workers.pool.storage import (
+    ENDED_MARK,
     Claim,
     JobHeld,
     PoolRoot,
@@ -199,6 +200,59 @@ def test_expired_claim_reclaimed(tmp_path):
     assert other.digest == second
     other.release()
     taker.release()
+
+
+A, B, C = (c * 32 for c in "abc")  # worker tokens
+
+
+def _still(tmp_path, now=lambda: 0.0) -> PoolRoot:
+    """The pool as another process opens it, with claims that do not grow old in a test, on the clock
+    ``now``."""
+    lease = LeaseSettings(stale_after=3600, attribute_delay=0, timeout=7200)
+    pool = PoolRoot.open(tmp_path / "pool", lease, probe=False)
+    pool.monotonic = now
+    return pool
+
+
+def test_the_claims_of_a_worker_that_ended_are_taken_over(tmp_path):
+    """They are taken over at any age and recorded as losses; those of a worker not marked, and of
+    a claimant without a token, are not."""
+    pool = _still(tmp_path)
+    digests = [pool.put("cpu", _ticket(f"t{i}")) for i in range(5)]
+    for worker in (A, B, None, A, C):
+        pool.claim("cpu", beat="external", worker=worker)
+    assert _still(tmp_path).claim("cpu", worker=B) is None
+    pool.write_worker_record(A, ENDED_MARK, {"at": 0})
+    taker = _still(tmp_path)
+    claims = [taker.claim("cpu", beat="external", worker=B) for _ in range(3)]
+    assert [c and c.digest for c in claims] == [digests[0], digests[3], None]
+    assert all(c.took_over and c.loss == 0 for c in claims[:2])
+
+
+def test_a_worker_that_ended_after_its_outcome_is_not_run_again(tmp_path):
+    pool = _still(tmp_path)
+    digest = pool.put("cpu", _ticket("a"))
+    claim = pool.claim("cpu", beat="external", worker=A)
+    (job,) = claim.ticket.jobs
+    attempt = claim.start(job, A)
+    assert claim.outcome(job, attempt, "done")
+    pool.write_worker_record(A, ENDED_MARK, {"at": 0})
+    assert _still(tmp_path).claim("cpu", worker=B) is None
+    assert not _claim_dir(pool, "cpu", digest).exists()
+    assert [g for g, _ in pool.generations(*job.key)] == [0]
+
+
+def test_a_claim_judged_live_is_judged_again_after_one_renewal(tmp_path):
+    """A worker that saw the claim before its holder was marked takes it one renewal later."""
+    pool = _still(tmp_path)
+    digest = pool.put("cpu", _ticket("a"))
+    pool.claim("cpu", beat="external", worker=A)
+    now = [0.0]
+    taker = _still(tmp_path, lambda: now[0])
+    assert taker.claim("cpu") is None
+    pool.write_worker_record(A, ENDED_MARK, {"at": 0})
+    now[0] = taker.settings.renew_interval
+    assert taker.claim("cpu", beat="external").digest == digest
 
 
 def test_double_claim_commits_once(tmp_path):

@@ -3,10 +3,12 @@ helpers it shares with it.
 
 Run as a script under ``python -I``, importing nothing from pydra. The parent passes it the
 read end of a lifeline pipe (end of file means the parent is gone) and an anonymous file with
-the command's JSON ``{"argv", "env", "cwd"}``. The shim runs the command and stays until the
+the command's JSON ``{"argv", "env", "cwd"}``, and optionally the write end of
+``procgroup.WITNESS``, which the command inherits. The shim runs the command and stays until the
 command, its group and everything below it are gone; on Linux it is a child subreaper, so a
 daemonised descendant is stopped too. When the lifeline reaches end of file it stops its tree,
-TERM then KILL after a grace period; on SIGTERM it forwards TERM once and carries on.
+TERM then KILL after a grace period, and writes to the witness if some of it survives; on SIGTERM
+it forwards TERM once and carries on.
 """
 
 import json
@@ -141,6 +143,7 @@ def main(args: list[str]) -> int:
     with os.fdopen(int(args[1]), "r") as cfg_file:
         cfg_file.seek(0)
         cfg = json.load(cfg_file)
+    witness = [int(fd) for fd in args[2:]]
     wake_r, wake_w = os.pipe()
     os.set_blocking(wake_r, False)
     os.set_blocking(wake_w, False)
@@ -156,7 +159,9 @@ def main(args: list[str]) -> int:
         except Exception:  # pragma: no cover
             pass
     me = os.getpid()
-    child = subprocess.Popen(cfg["argv"], env=cfg["env"], cwd=cfg["cwd"])
+    child = subprocess.Popen(
+        cfg["argv"], env=cfg["env"], cwd=cfg["cwd"], pass_fds=witness
+    )
     status: int | None = None  # the command's exit code, once reaped here
     forwarded = False
     teardown_at: float | None = None
@@ -178,6 +183,11 @@ def main(args: list[str]) -> int:
                     "procshim: tree still alive after teardown bound, exiting",
                     file=sys.stderr,
                 )
+                for fd in witness:
+                    try:
+                        os.write(fd, b"x")
+                    except OSError:
+                        pass  # nobody watches any more
                 break
             fresh = _tree(me)
             _signal(fresh, signal.SIGTERM)

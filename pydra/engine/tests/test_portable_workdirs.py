@@ -22,15 +22,27 @@ from pathlib import Path
 import attrs
 import pytest
 
-from pydra.compose import python, workflow
+from pydra.compose import python, shell, workflow
 from pydra.engine.runner import GraphRunner
 from pydra.engine.job import Job
-from pydra.engine.lease import POLL_MAX, Lease, LeaseSettings, LeaseTimeout, _describe
+from pydra.engine.lease import (
+    POLL_MAX,
+    DirectoryLease,
+    Lease,
+    LeaseSettings,
+    LeaseTimeout,
+    _describe,
+)
 from pydra.engine.portable.entry import CorruptEntry, EntryNotTrusted
 from pydra.engine.portable.layout import cdir_for
 from pydra.engine.portable.store import PortableStore
-from pydra.engine.store import DeclaredVersionWarning, check_declared_code
+from pydra.engine.store import (
+    DeclaredVersionWarning,
+    PickleStore,
+    check_declared_code,
+)
 from pydra.engine.submitter import Submitter
+from pydra.environments import docker, native, singularity
 from pydra.scripts.cli import crash
 from pydra.utils.storagedir import IS_WINDOWS, StoreAges, StorePolicy
 
@@ -91,6 +103,40 @@ def portable_submitter(tmp_path, **kw):
     return store, Submitter(
         worker="debug", store=store, cache_root=tmp_path / "pc", **kw
     )
+
+
+@pytest.mark.parametrize("claimed", [True, False])
+@pytest.mark.parametrize("resumable", [True, False])
+@pytest.mark.parametrize("portable", [True, False])
+def test_which_lease_guards_a_job(tmp_path, claimed, resumable, portable):
+    if portable:
+        _, sub = portable_submitter(tmp_path)
+    else:
+        sub = Submitter(worker="debug", store=PickleStore(tmp_path))
+    job = job_in(sub, _Inc(a=1), resumable=resumable)
+    job.claim = object() if claimed else None
+    assert job.under_claim is (claimed and portable and not resumable)
+    assert isinstance(job._acquire(), DirectoryLease) is not job.under_claim
+
+
+@pytest.mark.parametrize(
+    "environment, ends",
+    [
+        (native.Environment(), True),
+        (singularity.Singularity(image="a.sif"), True),
+        (docker.Docker(image="a"), False),
+        (docker.Docker(image="a", warm=True), False),
+    ],
+)
+def test_which_jobs_end_with_their_worker(tmp_path, environment, ends):
+    """A command in a Docker container is no child of the worker; a python task ignores its
+    environment"""
+    _, sub = portable_submitter(tmp_path)
+    for task, expected in ((shell.define("true")(), ends), (_Inc(a=1), True)):
+        job = Job(task=task, submitter=sub, name="j", environment=environment)
+        assert not job.ends_with_worker
+        job.claim = object()
+        assert job.ends_with_worker is expected
 
 
 def results(root):

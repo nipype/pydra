@@ -71,6 +71,9 @@ class WorkerHandle:
         Its scheduler job, for a batch substrate.
     ended : str, optional
         Why it ended, set by a substrate that has no process to ask.
+    witness : file, optional
+        The read end of a pipe that the worker and its process groups hold open, for a local
+        substrate on POSIX.
     """
 
     token: str
@@ -82,6 +85,34 @@ class WorkerHandle:
     cpus: int = 1
     job_id: str | None = None
     ended: str | None = None
+    witness: ty.BinaryIO | None = attrs.field(default=None, repr=False)
+
+    def gone(self) -> bool:
+        """Whether the worker's process, the rest of its process group and the process groups it
+        started are known to have ended. False when that is not known, as for a worker without a
+        ``witness``."""
+        if self.witness is None or self.process.poll() is None:
+            return False
+        try:
+            survivors = os.read(self.witness.fileno(), 1)
+        except BlockingIOError:  # held open
+            return False
+        if survivors:
+            self.forget()
+            return False
+        try:
+            os.killpg(self.process.pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            pass
+        return False
+
+    def forget(self) -> None:
+        """Stop watching for the worker's end: `gone` stays False."""
+        if self.witness is not None:
+            self.witness.close()
+            self.witness = None
 
     @property
     def cause(self) -> str | None:
@@ -479,15 +510,30 @@ class LocalSubstrate:
         if cls.device == "cuda":
             env["CUDA_VISIBLE_DEVICES"] = ",".join(devices)
         log = _logs(at.root) / f"{token}.log"
-        with open(log, "ab") as out:
-            process = subprocess.Popen(
-                argv,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=out,
-                stderr=subprocess.STDOUT,
-                start_new_session=not IS_WINDOWS,
-            )
+        witness, held = None, []
+        if not IS_WINDOWS:
+            read_fd, write_fd = os.pipe()
+            os.set_blocking(read_fd, False)
+            witness, held = open(read_fd, "rb", buffering=0), [write_fd]
+            argv += ["--witness", str(write_fd)]
+        try:
+            with open(log, "ab") as out:
+                process = subprocess.Popen(
+                    argv,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=out,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=not IS_WINDOWS,
+                    pass_fds=held,
+                )
+        except BaseException:
+            if witness is not None:
+                witness.close()
+            raise
+        finally:
+            for fd in held:
+                os.close(fd)
         handle = WorkerHandle(
             token=token,
             worker_class=cls.name,
@@ -495,6 +541,7 @@ class LocalSubstrate:
             process=process,
             log=log,
             cpus=cls.cpus or 1,
+            witness=witness,
         )
         self.handles.append(handle)
         logger.info(
@@ -531,6 +578,8 @@ class LocalSubstrate:
                 # the group: a worker's beater and providers' processes go with it
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(h.process.pid, signal.SIGKILL)
+                # a container whose client was killed runs on, unseen
+                h.forget()
             with contextlib.suppress(subprocess.TimeoutExpired):
                 h.process.wait(self.stop_wait)
 
