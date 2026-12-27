@@ -4,6 +4,7 @@
 """
 
 import contextlib
+import errno
 import json
 import os
 import subprocess
@@ -486,6 +487,44 @@ def test_a_lost_reply_to_a_mkdir_is_no_error(claim, monkeypatch, free):
     taker = claim.lease()
     assert taker.try_take() is None and taker.prove() and lost
     assert claim.losses() == ([] if free else [claim.x])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no ESTALE")
+def test_a_lease_removed_while_it_is_listed_is_no_error(claim, monkeypatch):
+    """NFS answers ESTALE for a directory that another host removed after it was opened"""
+    real, stale = os.listdir, []
+
+    def listdir(path="."):
+        if Path(path) == claim.path and not stale:
+            stale.append(path)
+            claim.dead.__exit__(None, None, None)
+            raise OSError(errno.ESTALE, "Stale file handle", str(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "listdir", listdir)
+    taker = claim.lease()
+    if taker.try_take() is not None:
+        assert taker.try_take() is None
+    assert stale and taker.prove() and claim.losses() == []
+
+
+def test_a_loser_whose_directory_cannot_be_removed_does_not_hold(claim, monkeypatch):
+    """NFS keeps a file that another process of the host has open, and so its directory"""
+    real = os.rmdir
+
+    def rmdir(path, *args, **kwargs):
+        if Path(path) != claim.path:
+            raise OSError(errno.ENOTEMPTY, "Directory not empty", str(path))
+        return real(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "rmdir", rmdir)
+        patch.setattr(DirectoryLease, "_hold_taken", lambda self, *args: False)
+        assert claim.lease().try_take() is not None
+    after = claim.lease()
+    assert after.try_take() is None and claim.losses() == [claim.x]
+    after.__exit__(None, None, None)
+    assert not claim.path.exists()
 
 
 def test_a_directory_removed_while_its_record_is_written_is_a_lost_takeover(

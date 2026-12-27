@@ -465,7 +465,13 @@ class _PathFiles:
         os.rename(source, target)
 
     def listdir(self, path: Path) -> list[str]:
-        return os.listdir(path)
+        try:
+            return os.listdir(path)
+        except OSError as err:
+            if err.errno != _ESTALE:
+                raise
+            # NFS: another host removed it after it was opened
+            raise FileNotFoundError(errno.ENOENT, "removed", str(path)) from err
 
     def lstat(self, path: Path) -> os.stat_result:
         return os.lstat(path)
@@ -1377,7 +1383,12 @@ class DirectoryLease:
             heartbeat.join(self.settings.renew_interval)
         self.lost, self.broke = None, []
         for own in (making, token):
+            # under a released directory's name first: NFS keeps a file that a process of this
+            # host still has open, and with it the directory
+            with contextlib.suppress(OSError):
+                self._files.rename(self.lockfile / own, self.lockfile / f"gone-{token}")
             self._files.rmtree(self.lockfile / own)
+        self._files.rmtree(self.lockfile / f"gone-{token}")
         with contextlib.suppress(OSError):
             self._files.rmdir(self.lockfile)
 
