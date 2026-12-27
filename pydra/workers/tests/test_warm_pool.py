@@ -760,9 +760,9 @@ def test_job_outlives_stale_after(tmp_path, tasks, pools, processes):
 
 
 def test_follower_cost_10k_jobs(tmp_path, tasks, pools, monkeypatch):
-    """Following 10 000 jobs in 200 tickets on two queues lists two directories per queue per poll (the
-    settled marks, and the live claims while a ticket has not been seen claimed), plus the epoch
-    fence; a ticket's outcomes (and its jobs' newest generations) are
+    """Following 10 000 jobs in 200 tickets on two queues lists three directories per queue per poll
+    (the settled marks, and the hold marks and live claims while a ticket has not been seen claimed),
+    plus the epoch fence; a ticket's outcomes (and its jobs' newest generations) are
     listed only when its settled count moved."""
     import hashlib
 
@@ -810,8 +810,11 @@ def test_follower_cost_10k_jobs(tmp_path, tasks, pools, monkeypatch):
         listed.clear()
         entries.clear()
         pool._poll()
-        # settled/ and claims/ of each queue, and coordinator/ for the fence; nothing is settled yet
-        assert len(listed) == 4 + 1 and sum(entries) == 1
+        settled = [
+            e for d, e in zip(listed, entries) if Path(d.path).name == "settled" and e
+        ]
+        # each queue's own directory, its settled/ and its claims/, and coordinator/ for the fence
+        assert len(listed) == 6 + 1 and settled == []
     claim = pool.pool.take("cpu", digest)
     entry = [e for e in claim.ticket.jobs if e.checksum == jobs[0].checksum][0]
     claim.outcome(
@@ -822,11 +825,11 @@ def test_follower_cost_10k_jobs(tmp_path, tasks, pools, monkeypatch):
     pool._poll()
     # and, once, that ticket's outcome directory and the settled job's follow directory (not
     # its two open neighbours')
-    assert len(listed) == 4 + 1 + 2
+    assert len(listed) == 6 + 1 + 2
     assert [j for j, _ in reported] == [jobs[0]]
     listed.clear()
     pool._poll()
-    assert len(listed) == 4 + 1
+    assert len(listed) == 6 + 1
     for t in pool._tickets.values():
         t.claimed = True
     listed.clear()
