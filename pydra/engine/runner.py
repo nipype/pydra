@@ -1915,7 +1915,7 @@ class GraphRunner:
         store has it (a `Verify` marks the job, which is then expanded; RFC 0003 section 13
         item 6), otherwise what ``job.result()`` reads"""
         if not self.store.finds:
-            return job.result()
+            return job.result(by_link=False)
         return job.accept_found(self.store.find(job), errored=True)
 
     def _release_lease(self, frame: _Frame) -> None:

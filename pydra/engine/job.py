@@ -865,7 +865,7 @@ class Job(ty.Generic[TaskType]):
             if result is not None:  # a reader in another process finds what was served
                 self.store.record_served(self, result)
             return result
-        return self.result()
+        return self.result(by_link=False)
 
     def accept_found(
         self, found: ty.Any, *, errored: bool = False, complete: bool = False
@@ -1271,7 +1271,7 @@ class Job(ty.Generic[TaskType]):
         self._run_start_time = datetime.fromtimestamp(stat.st_ctime)
         return self._run_start_time
 
-    def result(self, return_inputs=False, *, settled=False):
+    def result(self, return_inputs=False, *, settled=False, by_link=True):
         """
         Retrieve the outcomes of this particular job.
 
@@ -1287,6 +1287,10 @@ class Job(ty.Generic[TaskType]):
             result that is not found is a failure, reported as an errored result naming the
             work directory, after the store's visibility retry for ``_committed.json``
             (RFC 0003 section 7.2). Otherwise nothing found is None, a job not yet run.
+        by_link : bool
+            Whether a result not found by the job's checksum is read through
+            ``cache_dir_ref`` where that names another slot. False for a job yet to run,
+            which may reuse only what its checksum finds
 
         Returns
         -------
@@ -1323,10 +1327,14 @@ class Job(ty.Generic[TaskType]):
             result = self.store.lookup(
                 self.checksum, context, task=self.task, stored=stored
             )
-        if result is None and self.cache_dir_ref is not None:
-            result = load_result_from_dir(self.cache_dir_ref)
-            if result is not None:
-                result.cache_dir = self.cache_dir_ref.resolve()
+        if result is None and by_link and self.cache_dir_ref is not None:
+            linked = self.cache_dir_ref.resolve()
+            if (
+                linked != self.cache_dir.resolve()
+            ):  # the lookup answered for its own slot
+                result = load_result_from_dir(linked)
+                if result is not None:
+                    result.cache_dir = linked
         if result is not None:
             self.create_cache_dir_ref(result.cache_dir, update=True)
         if result and result.errored:
