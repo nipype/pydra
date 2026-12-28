@@ -361,11 +361,11 @@ def reuse_policy(reuse: "str | ReusePolicy") -> ReusePolicy:
 
 
 def _is_store_internal(name: str) -> bool:
-    """Whether ``name`` in a cache root is a lease, a success record, a probe or a warm
-    container's scratch directory, not a job's directory."""
+    """Whether ``name`` in a cache root is a lease, a success record, the links to runs, a
+    probe or a warm container's scratch directory, not a job's directory."""
     return (
         name.endswith(LEASE_SUFFIX)
-        or name == SUCCESS_DIR
+        or name in (SUCCESS_DIR, RUNS_DIR)
         or name.startswith((PROBE_PREFIX, CLOCK_PREFIX, WARM_PREFIX))
     )
 
