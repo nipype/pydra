@@ -2027,6 +2027,8 @@ class GraphRunner:
             for job in node._tasks.values():
                 if job is None or job.cache_dir_ref is not None:
                     continue
+                if job._checksum is None:  # it could not be computed (see `_keyed`)
+                    continue
                 job.cache_dir_ref = node._cache_dir_ref(job.state_index, job.state_key)
                 if job._propagated_absent is None:
                     job.create_cache_dir_ref()

@@ -5,12 +5,13 @@ import errno
 import logging
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
 import pytest
 
-from pydra.compose import python, workflow
+from pydra.compose import python, shell, workflow
 from pydra.engine.job import Job
 from pydra.engine.links import make_link
 from pydra.engine.store import NODES_DIR, RUNS_DIR, PickleStore
@@ -199,3 +200,26 @@ def test_a_link_is_replaced_where_a_rename_onto_one_is_refused(
     make_link(link, new, update=True)
     assert link.resolve() == new.resolve()
     assert sorted(p.name for p in tmp_path.iterdir()) == ["link", "new", "old"]
+
+
+def test_elements_without_a_checksum_are_recorded_and_the_lease_released(
+    tmp_path: Path,
+):
+    Tool = shell.define(
+        "tool <x:int>",
+        version_command=[sys.executable, "-c", "print('no version here')"],
+        version_pattern=r"tool (\d+)",
+    )
+
+    @workflow.define
+    def Fan(n: int) -> list[int]:
+        items = workflow.add(Items(n=n), name="items")
+        tool = workflow.add(Tool().split(x=items.out).combine("x"), name="tool")
+        return tool.return_code
+
+    with submitter(tmp_path) as sub:
+        result = sub(Fan(n=3), raise_errors=False)
+    assert result.errored
+    assert "no version here" in str(result.errors)
+    assert (result.cache_dir / "_error.pklz").exists()
+    assert not list(tmp_path.glob("**/*.lock"))
