@@ -35,6 +35,7 @@ from pydra.engine.result import (
     Runtime,
     RuntimeSpec,
     Result,
+    load_result_from_dir,
     record_error,
 )
 from pydra.utils.general import (
@@ -131,6 +132,8 @@ class Job(ty.Generic[TaskType]):
     # This job's element of a batched call a pool worker made (RFC 0005 section 4.4), as a
     # 1-tuple holding its return value or its exception; None when the task runs alone
     batched_element: tuple[ty.Any] | None = None
+    # The link to the job's slot in the slot of the workflow that holds it
+    cache_dir_ref: Path | None = None
 
     _inputs: dict[str, ty.Any] | None = None
     _run_start_time: datetime | None
@@ -160,6 +163,7 @@ class Job(ty.Generic[TaskType]):
         hooks: TaskHooks | None = None,
         resources: ComputeResources | None = None,
         state_key: tuple | None = None,
+        cache_dir_ref: os.PathLike | None = None,
     ):
         """
         Initialize a job.
@@ -194,6 +198,7 @@ class Job(ty.Generic[TaskType]):
         self.state_index = state_index
         self.state_key = state_key
         self.resources = resources if resources is not None else task._resources
+        self.cache_dir_ref = Path(cache_dir_ref) if cache_dir_ref is not None else None
 
         self.return_values = {}
         self._result = {}
@@ -623,6 +628,48 @@ class Job(ty.Generic[TaskType]):
         """Record ``error`` (a formatted traceback) and ``exception`` beside the job."""
         return self.store.record_error(self, error, exception)
 
+    def create_cache_dir_ref(
+        self,
+        target: os.PathLike | None = None,
+        *,
+        update: bool = False,
+    ) -> None:
+        """Create a stable workflow-local reference to this job's cache directory."""
+        if self.cache_dir_ref is None:
+            return
+        reference = self.cache_dir_ref
+        target = Path(target) if target is not None else self.cache_dir
+        relative_target = os.path.relpath(target, start=reference.parent)
+        try:
+            reference.parent.mkdir(parents=True, exist_ok=True)
+            if reference.is_symlink():
+                if not update:
+                    return
+                temporary = reference.with_name(f".{reference.name}-{self.uid}.tmp")
+                temporary.unlink(missing_ok=True)
+                try:
+                    temporary.symlink_to(relative_target, target_is_directory=True)
+                    os.replace(temporary, reference)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            elif reference.exists():
+                logger.warning(
+                    "Cannot create cache reference %s because a non-symlink path exists",
+                    reference,
+                )
+                return
+            else:
+                reference.symlink_to(relative_target, target_is_directory=True)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            logger.warning(
+                "Could not create cache reference %s -> %s: %s",
+                reference,
+                target,
+                exc,
+            )
+
     @property
     def inputs(self) -> dict[str, ty.Any]:
         """Resolve any template inputs of the job ahead of its execution:
@@ -1031,6 +1078,7 @@ class Job(ty.Generic[TaskType]):
                     self._record_pool_facts(result)
                     self._prove_claim(result)
                     self.store.commit(lease, result, job=self._pickle_to_commit(result))
+                    self.create_cache_dir_ref(result.cache_dir, update=True)
                     self._awaiting_run = False
                     self._remove_info_file()
             finally:
@@ -1116,6 +1164,7 @@ class Job(ty.Generic[TaskType]):
                     self._record_pool_facts(result)
                     self._prove_claim(result)
                     self.store.commit(lease, result, job=self._pickle_to_commit(result))
+                    self.create_cache_dir_ref(result.cache_dir, update=True)
                     self._awaiting_run = False
                     self._remove_info_file()
             finally:
@@ -1274,6 +1323,12 @@ class Job(ty.Generic[TaskType]):
             result = self.store.lookup(
                 self.checksum, context, task=self.task, stored=stored
             )
+        if result is None and self.cache_dir_ref is not None:
+            result = load_result_from_dir(self.cache_dir_ref)
+            if result is not None:
+                result.cache_dir = self.cache_dir_ref.resolve()
+        if result is not None:
+            self.create_cache_dir_ref(result.cache_dir, update=True)
         if result and result.errored:
             self._errored = True
         if return_inputs is True or return_inputs == "val":

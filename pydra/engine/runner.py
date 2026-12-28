@@ -12,6 +12,7 @@ from collections import defaultdict
 from datetime import datetime
 import logging
 import time
+from urllib.parse import quote
 from uuid import uuid4
 import attrs
 import cloudpickle as cp
@@ -40,7 +41,7 @@ from pydra.engine.absent import (
     task_definition,
 )
 from pydra.engine.lease import LeaseLost
-from pydra.engine.store import forget_outcome
+from pydra.engine.store import NODES_DIR, forget_outcome
 from pydra.engine.loop import MAX_ADVANCES, LoopState, advance, loop_label
 from pydra.engine.partial import (
     ALL,
@@ -294,8 +295,11 @@ class NodeExecution(ty.Generic[TaskType]):
         workflow: "Workflow",
         path: tuple[str, ...] = (),
         elements: ElementPath = (),
+        cache_dir: Path | None = None,
     ):
         self.name = node.name
+        # the slot of the workflow job, where links to the node's jobs are made
+        self.cache_dir = cache_dir
         self.path = path
         self.elements = elements
         self.node = node
@@ -390,6 +394,7 @@ class NodeExecution(ty.Generic[TaskType]):
             resources=self.node._resources,
             state_index=state_index,
             state_key=state_key,
+            cache_dir_ref=self._cache_dir_ref(state_index, state_key),
         )
         job.workflow_path = self.path
         job.workflow_elements = self.elements
@@ -400,6 +405,15 @@ class NodeExecution(ty.Generic[TaskType]):
             job._gated = how == "gated"
             job._unsuffixed_checksum = job._checksum = identity
         return job
+
+    def _cache_dir_ref(
+        self, state_index: int | None, state_key: tuple | None = None
+    ) -> Path | None:
+        """Where the link to the slot of an element's job is made; None if it is not"""
+        if self.cache_dir is None or (state_key is not None and state_index is None):
+            return None
+        node_ref = self.cache_dir / NODES_DIR / quote(self.name, safe="")
+        return node_ref if state_index is None else node_ref / str(state_index)
 
     # ------------------------------------------------------------------------------
     # Classification
@@ -1793,8 +1807,12 @@ class GraphRunner:
 
     def _expand(self, frame: _Frame, task: "Task") -> None:
         frame.workflow = task.construct()
+        linked = frame.job is not None and self.store.links_results
         frame.graph = frame.workflow.execution_graph(
-            submitter=self.submitter, path=frame.path, elements=frame.elements
+            submitter=self.submitter,
+            path=frame.path,
+            elements=frame.elements,
+            cache_dir=frame.job.cache_dir if linked else None,
         )
         frame.state = "expanding"
         spec = task._loop
@@ -2174,6 +2192,7 @@ class GraphRunner:
             for job in jobs:
                 if job in self._handed or not self._keyed(job, frame):
                     continue
+                job.create_cache_dir_ref()
                 if is_workflow(job.task):
                     self._enter(job, frame)
                 else:
