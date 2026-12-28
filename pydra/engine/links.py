@@ -1,12 +1,17 @@
 """Links from names people can follow to the directories of results (see
 `~pydra.engine.store.RUNS_DIR` and `~pydra.engine.store.NODES_DIR`)."""
 
+import errno
 import logging
 import os
 from pathlib import Path
 from uuid import uuid4
 
 logger = logging.getLogger("pydra")
+
+_NO_PRIVILEGE = 1314  # ERROR_PRIVILEGE_NOT_HELD
+_NO_SYMLINKS = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS})
+_none_reported = False
 
 
 def make_link(link: Path, target: Path, *, update: bool = False) -> None:
@@ -39,6 +44,24 @@ def make_link(link: Path, target: Path, *, update: bool = False) -> None:
     except FileExistsError:
         pass
     except (OSError, ValueError) as exc:  # ValueError: on another Windows drive
-        logger.warning(
-            "Could not create cache reference %s -> %s: %s", link, target, exc
-        )
+        report_no_link("cache", link, target, exc)
+
+
+def report_no_link(kind: str, link: Path, target: Path, exc: Exception) -> None:
+    """Log that ``link`` could not be made: once per process if the filesystem or the
+    user can make no symlink at all, which every later link would repeat"""
+    global _none_reported
+    refused = getattr(exc, "winerror", None) == _NO_PRIVILEGE or (
+        isinstance(exc, OSError) and exc.errno in _NO_SYMLINKS
+    )
+    if refused and _none_reported:
+        return
+    _none_reported = _none_reported or refused
+    logger.warning(
+        "Could not create %s reference %s -> %s: %s%s",
+        kind,
+        link,
+        target,
+        exc,
+        " (no link is made here; not reported again)" if refused else "",
+    )

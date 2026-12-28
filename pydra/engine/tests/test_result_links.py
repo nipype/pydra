@@ -1,6 +1,8 @@
 """The links to results a PickleStore's cache root holds: ``runs/<task>-<time>`` and
 ``<workflow slot>/_nodes/<node>``."""
 
+import errno
+import logging
 import os
 import shutil
 import sys
@@ -103,3 +105,15 @@ def test_a_cache_on_another_drive_costs_the_link_only(tmp_path: Path, monkeypatc
     monkeypatch.setattr(os.path, "relpath", relpath)
     with submitter(tmp_path) as sub:
         assert sub(Chain(x=1)).outputs.out == 3
+
+
+def test_a_system_without_links_is_reported_once(tmp_path: Path, monkeypatch, caplog):
+    def symlink_to(self, target, target_is_directory=False):
+        raise OSError(errno.EPERM, "Operation not permitted", str(self))
+
+    monkeypatch.setattr(Path, "symlink_to", symlink_to)
+    monkeypatch.setattr("pydra.engine.links._none_reported", False)
+    with caplog.at_level(logging.WARNING, logger="pydra"):
+        with submitter(tmp_path) as sub:
+            assert sub(Chain(x=1)).outputs.out == 3
+    assert len([r for r in caplog.records if "reference" in r.getMessage()]) == 1

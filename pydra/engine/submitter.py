@@ -29,6 +29,7 @@ from pydra.engine.executor import (
     no_result_diagnosis,
 )
 from pydra.engine.job import Job
+from pydra.engine.links import report_no_link
 from pydra.engine.runner import (  # noqa: F401
     Failed,
     GraphRunner,
@@ -788,12 +789,7 @@ class Submitter:
                 else:
                     break
         except (OSError, ValueError) as exc:  # ValueError: on another Windows drive
-            logger.warning(
-                "Could not create run reference %s -> %s: %s",
-                reference,
-                cache_dir,
-                exc,
-            )
+            report_no_link("run", reference, cache_dir, exc)
 
     @staticmethod
     def _failed_here(job: "Job[TaskType]") -> bool:
