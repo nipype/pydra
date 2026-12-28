@@ -2456,6 +2456,7 @@ class GraphRunner:
         job.hooks.pre_run(job)
         job._cached_result = result
         job._awaiting_run = False
+        job.link_result(result)
 
     def _harvest(self) -> list[Job]:
         """Settle the jobs whose read off the thread found a result to serve; return those
@@ -2526,6 +2527,7 @@ class GraphRunner:
         else:
             result = outcome
             job._held = outcome
+            job.link_result(outcome)
             if outcome is not None and outcome.errored:
                 job._errored = True
         self._settled.append(Settled(job, "shared", result))
@@ -2640,6 +2642,7 @@ class GraphRunner:
                 self._record_failure(frame, job, exc)
             else:
                 forget_outcome(self.store, job)
+                job.link_result(outcome)
         if self._first.get(job.slot) is job:
             del self._first[job.slot]
             self._finished[job.slot] = outcome

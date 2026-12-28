@@ -760,7 +760,7 @@ class Submitter:
             raise RuntimeError(no_result_diagnosis(job))
         forget_outcome(self.store, job)
         if self.store.links_results:
-            self._create_run_ref(run_name, result.cache_dir, run_start_time)
+            self._create_run_ref(run_name, job.result_dir(result), run_start_time)
         return result
 
     def _create_run_ref(

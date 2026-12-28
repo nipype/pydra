@@ -24,6 +24,7 @@ from pydra.engine.hooks import TaskHooks
 from pydra.engine.absent import absence_suffix, absence_triples
 from pydra.engine.context import _nonce, job_context
 from pydra.engine.lease import LeaseLost, LeaseTimeout
+from pydra.engine.links import make_link
 from pydra.engine.store import (
     check_declared_code,
     context_key,
@@ -634,41 +635,30 @@ class Job(ty.Generic[TaskType]):
         *,
         update: bool = False,
     ) -> None:
-        """Create a stable workflow-local reference to this job's cache directory."""
-        if self.cache_dir_ref is None:
+        """Make the link at `cache_dir_ref` to ``target`` (default: the job's slot). An
+        existing link is kept, unless ``update``, which only replaces one that names
+        another directory. A link that cannot be made is logged."""
+        if self.cache_dir_ref is None or self._has_work_dir:
             return
-        reference = self.cache_dir_ref
-        target = Path(target) if target is not None else self.cache_dir
-        relative_target = os.path.relpath(target, start=reference.parent)
-        try:
-            reference.parent.mkdir(parents=True, exist_ok=True)
-            if reference.is_symlink():
-                if not update:
-                    return
-                temporary = reference.with_name(f".{reference.name}-{self.uid}.tmp")
-                temporary.unlink(missing_ok=True)
-                try:
-                    temporary.symlink_to(relative_target, target_is_directory=True)
-                    os.replace(temporary, reference)
-                finally:
-                    temporary.unlink(missing_ok=True)
-            elif reference.exists():
-                logger.warning(
-                    "Cannot create cache reference %s because a non-symlink path exists",
-                    reference,
-                )
-                return
-            else:
-                reference.symlink_to(relative_target, target_is_directory=True)
-        except FileExistsError:
-            pass
-        except OSError as exc:
-            logger.warning(
-                "Could not create cache reference %s -> %s: %s",
-                reference,
-                target,
-                exc,
-            )
+        make_link(
+            self.cache_dir_ref,
+            Path(target) if target is not None else self.cache_dir,
+            update=update,
+        )
+
+    def result_dir(self, result: Result) -> Path:
+        """The directory ``result`` was read from: the job's slot if it holds one, else
+        the one recorded in the result, which a copied cache still names"""
+        own = self.cache_dir
+        recorded = Path(result.cache_dir)
+        if recorded == own or (own / "_result.pklz").exists():
+            return own
+        return recorded
+
+    def link_result(self, result: Result | None) -> None:
+        """Point the job's link at the directory ``result`` was read from"""
+        if not (self.cache_dir_ref is None or self._has_work_dir or result is None):
+            self.create_cache_dir_ref(self.result_dir(result), update=True)
 
     @property
     def inputs(self) -> dict[str, ty.Any]:
@@ -1078,7 +1068,7 @@ class Job(ty.Generic[TaskType]):
                     self._record_pool_facts(result)
                     self._prove_claim(result)
                     self.store.commit(lease, result, job=self._pickle_to_commit(result))
-                    self.create_cache_dir_ref(result.cache_dir, update=True)
+                    self.link_result(result)
                     self._awaiting_run = False
                     self._remove_info_file()
             finally:
@@ -1164,7 +1154,7 @@ class Job(ty.Generic[TaskType]):
                     self._record_pool_facts(result)
                     self._prove_claim(result)
                     self.store.commit(lease, result, job=self._pickle_to_commit(result))
-                    self.create_cache_dir_ref(result.cache_dir, update=True)
+                    self.link_result(result)
                     self._awaiting_run = False
                     self._remove_info_file()
             finally:
@@ -1327,16 +1317,19 @@ class Job(ty.Generic[TaskType]):
             result = self.store.lookup(
                 self.checksum, context, task=self.task, stored=stored
             )
-        if result is None and by_link and self.cache_dir_ref is not None:
+        if (
+            result is None
+            and by_link
+            and self.cache_dir_ref is not None
+            and not self._has_work_dir
+        ):
             linked = self.cache_dir_ref.resolve()
-            if (
-                linked != self.cache_dir.resolve()
-            ):  # the lookup answered for its own slot
+            # the lookup has answered for the job's own slot
+            if linked != self.cache_dir.resolve():
                 result = load_result_from_dir(linked)
                 if result is not None:
                     result.cache_dir = linked
-        if result is not None:
-            self.create_cache_dir_ref(result.cache_dir, update=True)
+        self.link_result(result)
         if result and result.errored:
             self._errored = True
         if return_inputs is True or return_inputs == "val":

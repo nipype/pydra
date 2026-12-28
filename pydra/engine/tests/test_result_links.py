@@ -1,6 +1,7 @@
 """The links to results a PickleStore's cache root holds: ``runs/<task>-<time>`` and
 ``<workflow slot>/_nodes/<node>``."""
 
+import shutil
 import sys
 from pathlib import Path
 
@@ -67,3 +68,26 @@ def test_a_refused_result_is_not_served_through_the_link(tmp_path: Path):
         sub.store = Refusing(tmp_path / "cache")
         again = Job(name="add", task=Add(x=1), submitter=sub, cache_dir_ref=link)
         assert again.result() is None
+
+
+def test_links_of_a_copied_cache_stay_in_it(tmp_path: Path):
+    """A result records the directory it was made in, which a copied cache is not"""
+    with submitter(tmp_path / "old") as sub:
+        sub(Add(x=1))
+    shutil.copytree(tmp_path / "old", tmp_path / "new", symlinks=True)
+    with submitter(tmp_path / "new") as sub:
+        result = sub(Chain(x=1))
+        sub(Add(x=1))
+    links = [result.cache_dir / NODES_DIR / "first"]
+    links += (tmp_path / "new" / RUNS_DIR).glob("Add-*")
+    assert len(links) == 3
+    for link in links:
+        assert link.resolve().is_relative_to(tmp_path / "new"), link
+
+
+def test_links_follow_a_result_served_from_another_cache(tmp_path: Path):
+    with submitter(tmp_path / "old") as sub:
+        made = sub(Add(x=1))
+    with submitter(tmp_path / "new", readonly_caches=[tmp_path / "old"]) as sub:
+        result = sub(Chain(x=1))
+    assert (result.cache_dir / NODES_DIR / "first").resolve() == made.cache_dir
