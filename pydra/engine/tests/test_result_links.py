@@ -5,7 +5,7 @@ import errno
 import logging
 import os
 import shutil
-import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -15,8 +15,18 @@ from pydra.engine.job import Job
 from pydra.engine.store import NODES_DIR, RUNS_DIR, PickleStore
 from pydra.engine.submitter import Submitter, WorkflowError
 
+
+def _can_link() -> bool:
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            os.symlink(tmp, os.path.join(tmp, "link"), target_is_directory=True)
+        except OSError:
+            return False
+    return True
+
+
 pytestmark = pytest.mark.skipif(
-    sys.platform.startswith("win"), reason="symlinks need a privilege on Windows"
+    not _can_link(), reason="this user or filesystem makes no symlinks"
 )
 
 
@@ -156,3 +166,14 @@ def test_a_workflow_that_lost_its_lease_makes_no_links(tmp_path: Path, monkeypat
         with pytest.raises(WorkflowError, match="taken over"):
             sub(Chain(x=1))
     assert not (slots[0] / NODES_DIR).exists()
+
+
+def test_a_rerun_removes_links_and_not_what_they_name(tmp_path: Path):
+    with submitter(tmp_path / "old") as sub:
+        made = sub(Add(x=1))
+    with submitter(tmp_path / "new", readonly_caches=[tmp_path / "old"]) as sub:
+        sub(Chain(x=1))
+        again = sub(Chain(x=1), rerun=True)
+    assert (made.cache_dir / "_result.pklz").exists()
+    link = again.cache_dir / NODES_DIR / "first"
+    assert link.resolve().is_relative_to(tmp_path / "new")
