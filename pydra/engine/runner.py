@@ -2192,7 +2192,8 @@ class GraphRunner:
             for job in jobs:
                 if job in self._handed or not self._keyed(job, frame):
                     continue
-                job.create_cache_dir_ref()
+                if not getattr(frame.lease, "lost", None):  # else its slot is another's
+                    job.create_cache_dir_ref()
                 if is_workflow(job.task):
                     self._enter(job, frame)
                 else:

@@ -13,7 +13,7 @@ import pytest
 from pydra.compose import python, workflow
 from pydra.engine.job import Job
 from pydra.engine.store import NODES_DIR, RUNS_DIR, PickleStore
-from pydra.engine.submitter import Submitter
+from pydra.engine.submitter import Submitter, WorkflowError
 
 pytestmark = pytest.mark.skipif(
     sys.platform.startswith("win"), reason="symlinks need a privilege on Windows"
@@ -117,3 +117,20 @@ def test_a_system_without_links_is_reported_once(tmp_path: Path, monkeypatch, ca
         with submitter(tmp_path) as sub:
             assert sub(Chain(x=1)).outputs.out == 3
     assert len([r for r in caplog.records if "reference" in r.getMessage()]) == 1
+
+
+def test_a_workflow_that_lost_its_lease_makes_no_links(tmp_path: Path, monkeypatch):
+    """The slot then belongs to the process that took the lease over"""
+    start, slots = Job._start_workflow, []
+
+    def lose(self, lease):
+        result = start(self, lease)
+        slots.append(self.cache_dir)
+        lease.lost = "taken over"
+        return result
+
+    monkeypatch.setattr(Job, "_start_workflow", lose)
+    with submitter(tmp_path) as sub:
+        with pytest.raises(WorkflowError, match="taken over"):
+            sub(Chain(x=1))
+    assert not (slots[0] / NODES_DIR).exists()
