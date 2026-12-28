@@ -8,7 +8,11 @@ stored result instead of running a job again. Two stores ship with Pydra:
   each result is an *entry*, a directory of JSON and member files that any process, host or
   user with access to the root can read, published by an atomic rename;
 * :class:`~pydra.engine.store.PickleStore` (``store="pickle"``): each job has a slot in the
-  cache directory, holding its pickled result.
+  cache directory, holding its pickled result. Two kinds of links lead to the slots:
+  ``runs/<task>-<time>`` names the result of each call of a submitter, and
+  ``_nodes/<node>``, or ``_nodes/<node>/<index>`` for a split node, in the slot of a
+  workflow names the slots of its jobs. They are for people to follow, may be deleted, and
+  are not made where the user or the filesystem can make no symlink.
 
 .. code-block:: python
 
