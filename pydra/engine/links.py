@@ -33,7 +33,11 @@ def make_link(link: Path, target: Path, *, update: bool = False) -> None:
             temporary = link.with_name(f".{link.name}-{uuid4().hex}.tmp")
             try:
                 temporary.symlink_to(relative, target_is_directory=True)
-                os.replace(temporary, link)
+                try:
+                    os.replace(temporary, link)
+                except PermissionError:  # Windows, onto a link to a directory
+                    link.unlink()
+                    os.replace(temporary, link)
             finally:
                 temporary.unlink(missing_ok=True)
         elif link.exists():

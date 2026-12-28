@@ -12,6 +12,7 @@ import pytest
 
 from pydra.compose import python, workflow
 from pydra.engine.job import Job
+from pydra.engine.links import make_link
 from pydra.engine.store import NODES_DIR, RUNS_DIR, PickleStore
 from pydra.engine.submitter import Submitter, WorkflowError
 
@@ -177,3 +178,24 @@ def test_a_rerun_removes_links_and_not_what_they_name(tmp_path: Path):
     assert (made.cache_dir / "_result.pklz").exists()
     link = again.cache_dir / NODES_DIR / "first"
     assert link.resolve().is_relative_to(tmp_path / "new")
+
+
+def test_a_link_is_replaced_where_a_rename_onto_one_is_refused(
+    tmp_path: Path, monkeypatch
+):
+    """Windows renames nothing onto a link to a directory"""
+    replace = os.replace
+
+    def refuse(source, target):
+        if os.path.islink(target):
+            raise PermissionError(errno.EACCES, "Access is denied", str(target))
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", refuse)
+    old, new, link = tmp_path / "old", tmp_path / "new", tmp_path / "link"
+    old.mkdir()
+    new.mkdir()
+    make_link(link, old)
+    make_link(link, new, update=True)
+    assert link.resolve() == new.resolve()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["link", "new", "old"]
