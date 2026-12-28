@@ -1,6 +1,7 @@
 """The links to results a PickleStore's cache root holds: ``runs/<task>-<time>`` and
 ``<workflow slot>/_nodes/<node>``."""
 
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -91,3 +92,14 @@ def test_links_follow_a_result_served_from_another_cache(tmp_path: Path):
     with submitter(tmp_path / "new", readonly_caches=[tmp_path / "old"]) as sub:
         result = sub(Chain(x=1))
     assert (result.cache_dir / NODES_DIR / "first").resolve() == made.cache_dir
+
+
+def test_a_cache_on_another_drive_costs_the_link_only(tmp_path: Path, monkeypatch):
+    """`os.path.relpath` raises ValueError between two Windows drives"""
+
+    def relpath(path, start=None):
+        raise ValueError("path is on mount 'D:', start on mount 'C:'")
+
+    monkeypatch.setattr(os.path, "relpath", relpath)
+    with submitter(tmp_path) as sub:
+        assert sub(Chain(x=1)).outputs.out == 3

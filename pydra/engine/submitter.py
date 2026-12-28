@@ -774,8 +774,8 @@ class Submitter:
         timestamp = started_at.strftime("%Y%m%d%H%M%S")
         reference_stem = f"{quote(task_name, safe='')}-{timestamp}"
         reference = runs_dir / reference_stem
-        relative_target = os.path.relpath(cache_dir, start=runs_dir)
         try:
+            relative_target = os.path.relpath(cache_dir, start=runs_dir)
             runs_dir.mkdir(parents=True, exist_ok=True)
             counter = 0
             while True:
@@ -787,7 +787,7 @@ class Submitter:
                     counter += 1
                 else:
                     break
-        except OSError as exc:
+        except (OSError, ValueError) as exc:  # ValueError: on another Windows drive
             logger.warning(
                 "Could not create run reference %s -> %s: %s",
                 reference,

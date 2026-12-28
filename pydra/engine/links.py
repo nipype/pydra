@@ -38,7 +38,7 @@ def make_link(link: Path, target: Path, *, update: bool = False) -> None:
             link.symlink_to(relative, target_is_directory=True)
     except FileExistsError:
         pass
-    except OSError as exc:
+    except (OSError, ValueError) as exc:  # ValueError: on another Windows drive
         logger.warning(
             "Could not create cache reference %s -> %s: %s", link, target, exc
         )
