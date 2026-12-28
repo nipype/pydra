@@ -4,6 +4,7 @@ import typing as ty
 import weakref
 from copy import copy
 from collections import defaultdict
+from pathlib import Path
 from typing import Self
 import attrs
 from pydra.compose import workflow
@@ -324,9 +325,17 @@ class Workflow(ty.Generic[WorkflowOutputsType]):
         submitter: "Submitter",
         path: tuple[str, ...] = (),
         elements: ElementPath = (),
+        cache_dir: Path | None = None,
     ) -> DiGraph:
         exec_nodes = [
-            NodeExecution(n, submitter, workflow=self, path=path, elements=elements)
+            NodeExecution(
+                n,
+                submitter,
+                workflow=self,
+                path=path,
+                elements=elements,
+                cache_dir=cache_dir,
+            )
             for n in self.nodes
         ]
         graph = self._create_graph(exec_nodes)

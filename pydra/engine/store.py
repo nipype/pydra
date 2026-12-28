@@ -33,6 +33,14 @@ CONTEXT_FILE = "_context.json"
 LEASE_SUFFIX = ".lock"
 """The suffix of a job's lease in ``PickleStore.cache_root``."""
 
+RUNS_DIR = "runs"
+"""The directory in ``PickleStore.cache_root`` holding one link per top-level call, named
+``<task>-<timestamp>``, to the directory of its result."""
+
+NODES_DIR = "_nodes"
+"""The directory in the slot of a workflow holding a link per node, ``<node>`` or
+``<node>/<state index>``, to the slot of its job."""
+
 SUCCESS_DIR = ".pydra-succeeded"
 """The directory in ``PickleStore.cache_root`` holding the jobs' success records: one
 empty file per slot, named ``<checksum>-<context key>``, whose presence says that the
@@ -353,11 +361,11 @@ def reuse_policy(reuse: "str | ReusePolicy") -> ReusePolicy:
 
 
 def _is_store_internal(name: str) -> bool:
-    """Whether ``name`` in a cache root is a lease, a success record, a probe or a warm
-    container's scratch directory, not a job's directory."""
+    """Whether ``name`` in a cache root is a lease, a success record, the links to runs, a
+    probe or a warm container's scratch directory, not a job's directory."""
     return (
         name.endswith(LEASE_SUFFIX)
-        or name == SUCCESS_DIR
+        or name in (SUCCESS_DIR, RUNS_DIR)
         or name.startswith((PROBE_PREFIX, CLOCK_PREFIX, WARM_PREFIX))
     )
 
@@ -370,6 +378,11 @@ def lease_still_held(lease: Lease) -> bool:
     if callable(prove):
         return bool(prove())
     return not getattr(lease, "lost", None)
+
+
+def known_lost(lease: Lease | None) -> bool:
+    """Whether ``lease`` is marked as taken over, without asking the storage"""
+    return bool(getattr(lease, "lost", None))
 
 
 def context_key(context: Context) -> str:
@@ -401,6 +414,9 @@ class ResultStore(ty.Protocol):
     has_work_dirs: ty.ClassVar[bool] = False
     """Whether jobs run in work directories of their own (`work_dir`), apart from the
     entries the store commits"""
+    links_results: ty.ClassVar[bool] = False
+    """Whether links to results are made in the cache root for people to follow
+    (`RUNS_DIR`, `NODES_DIR`)"""
     finds: ty.ClassVar[bool] = False
     """Whether the store answers `find`; otherwise a job's result is read by `lookup`"""
 
@@ -643,6 +659,8 @@ class PickleStore(ResultStore):
         how long a wait for a live one lasts (``timeout``). The defaults suit a cache
         on NFS; see `~pydra.engine.lease.LeaseSettings`.
     """
+
+    links_results = True
 
     def __init__(
         self,

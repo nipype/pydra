@@ -9,6 +9,7 @@ import os
 import re
 from pathlib import Path
 from tempfile import mkdtemp
+from urllib.parse import quote
 from uuid import uuid4
 from datetime import datetime
 import logging
@@ -28,6 +29,7 @@ from pydra.engine.executor import (
     no_result_diagnosis,
 )
 from pydra.engine.job import Job
+from pydra.engine.links import report_no_link
 from pydra.engine.runner import (  # noqa: F401
     Failed,
     GraphRunner,
@@ -39,6 +41,7 @@ from pydra.engine.runner import (  # noqa: F401
     find_before_dispatch,
 )
 from pydra.engine.store import (
+    RUNS_DIR,
     PickleStore,
     ResultStore,
     ReusePolicy,
@@ -668,6 +671,7 @@ class Submitter:
         """
         from pydra.environments.base import Environment
 
+        run_name = type(task).__name__
         if raise_errors is None:
             raise_errors = self.worker.plugin_name() == "debug"
         if not isinstance(raise_errors, bool):
@@ -720,7 +724,7 @@ class Submitter:
         self.errors = []
         self.entries = []
         try:
-            self.run_start_time = datetime.now()
+            run_start_time = self.run_start_time = datetime.now()
             if is_workflow(task):  # the runner leases, expands and commits it
                 job.attempt = uuid4().hex
                 self.store.note_attempt(job)
@@ -756,7 +760,36 @@ class Submitter:
         if result is None:
             raise RuntimeError(no_result_diagnosis(job))
         forget_outcome(self.store, job)
+        if self.store.links_results:
+            self._create_run_ref(run_name, job.result_dir(result), run_start_time)
         return result
+
+    def _create_run_ref(
+        self,
+        task_name: str,
+        cache_dir: Path,
+        started_at: datetime,
+    ) -> None:
+        """Create a timestamped reference for a top-level task execution."""
+        runs_dir = self.cache_root / RUNS_DIR
+        timestamp = started_at.strftime("%Y%m%d%H%M%S")
+        reference_stem = f"{quote(task_name, safe='')}-{timestamp}"
+        reference = runs_dir / reference_stem
+        try:
+            relative_target = os.path.relpath(cache_dir, start=runs_dir)
+            runs_dir.mkdir(parents=True, exist_ok=True)
+            counter = 0
+            while True:
+                if counter:
+                    reference = runs_dir / f"{reference_stem}-{counter}"
+                try:
+                    reference.symlink_to(relative_target, target_is_directory=True)
+                except FileExistsError:
+                    counter += 1
+                else:
+                    break
+        except (OSError, ValueError) as exc:  # ValueError: on another Windows drive
+            report_no_link("run", reference, cache_dir, exc)
 
     @staticmethod
     def _failed_here(job: "Job[TaskType]") -> bool:

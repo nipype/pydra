@@ -24,6 +24,7 @@ from pydra.engine.hooks import TaskHooks
 from pydra.engine.absent import absence_suffix, absence_triples
 from pydra.engine.context import _nonce, job_context
 from pydra.engine.lease import LeaseLost, LeaseTimeout
+from pydra.engine.links import make_link
 from pydra.engine.store import (
     check_declared_code,
     context_key,
@@ -35,6 +36,7 @@ from pydra.engine.result import (
     Runtime,
     RuntimeSpec,
     Result,
+    load_result_from_dir,
     record_error,
 )
 from pydra.utils.general import (
@@ -131,6 +133,8 @@ class Job(ty.Generic[TaskType]):
     # This job's element of a batched call a pool worker made (RFC 0005 section 4.4), as a
     # 1-tuple holding its return value or its exception; None when the task runs alone
     batched_element: tuple[ty.Any] | None = None
+    # The link to the job's slot in the slot of the workflow that holds it
+    cache_dir_ref: Path | None = None
 
     _inputs: dict[str, ty.Any] | None = None
     _run_start_time: datetime | None
@@ -160,6 +164,7 @@ class Job(ty.Generic[TaskType]):
         hooks: TaskHooks | None = None,
         resources: ComputeResources | None = None,
         state_key: tuple | None = None,
+        cache_dir_ref: os.PathLike | None = None,
     ):
         """
         Initialize a job.
@@ -194,6 +199,7 @@ class Job(ty.Generic[TaskType]):
         self.state_index = state_index
         self.state_key = state_key
         self.resources = resources if resources is not None else task._resources
+        self.cache_dir_ref = Path(cache_dir_ref) if cache_dir_ref is not None else None
 
         self.return_values = {}
         self._result = {}
@@ -623,6 +629,59 @@ class Job(ty.Generic[TaskType]):
         """Record ``error`` (a formatted traceback) and ``exception`` beside the job."""
         return self.store.record_error(self, error, exception)
 
+    def create_cache_dir_ref(
+        self,
+        target: os.PathLike | None = None,
+        *,
+        update: bool = False,
+    ) -> None:
+        """Make the link at `cache_dir_ref` to ``target`` (default: the job's slot). An
+        existing link is kept, unless ``update``, which only replaces one that names
+        another directory. A link that cannot be made is logged."""
+        if self.cache_dir_ref is None or self._has_work_dir:
+            return
+        make_link(
+            self.cache_dir_ref,
+            Path(target) if target is not None else self.cache_dir,
+            update=update,
+        )
+
+    def claim_cache_dir_ref(self) -> None:
+        """Create the reference and drop it from this job if it names another directory.
+
+        It is then another job's, e.g. of node 'add' for node 'Add' on a file system
+        that ignores case, and a result found through it would not be this job's."""
+        self.create_cache_dir_ref()
+        reference = self.cache_dir_ref
+        if (
+            reference is None
+            or self._has_work_dir
+            or reference.resolve() == self.cache_dir.resolve()
+        ):
+            return
+        if reference.is_symlink():
+            logger.warning(
+                "Cache reference %s is not used for job %r: it names %s",
+                reference,
+                self.name,
+                reference.resolve(),
+            )
+        self.cache_dir_ref = None
+
+    def result_dir(self, result: Result) -> Path:
+        """The directory ``result`` was read from: the job's slot if it holds one, else
+        the one recorded in the result, which a copied cache still names"""
+        own = self.cache_dir
+        recorded = Path(result.cache_dir)
+        if recorded == own or (own / "_result.pklz").exists():
+            return own
+        return recorded
+
+    def link_result(self, result: Result | None) -> None:
+        """Point the job's link at the directory ``result`` was read from"""
+        if not (self.cache_dir_ref is None or self._has_work_dir or result is None):
+            self.create_cache_dir_ref(self.result_dir(result), update=True)
+
     @property
     def inputs(self) -> dict[str, ty.Any]:
         """Resolve any template inputs of the job ahead of its execution:
@@ -818,7 +877,7 @@ class Job(ty.Generic[TaskType]):
             if result is not None:  # a reader in another process finds what was served
                 self.store.record_served(self, result)
             return result
-        return self.result()
+        return self.result(by_link=False)
 
     def accept_found(
         self, found: ty.Any, *, errored: bool = False, complete: bool = False
@@ -1031,6 +1090,7 @@ class Job(ty.Generic[TaskType]):
                     self._record_pool_facts(result)
                     self._prove_claim(result)
                     self.store.commit(lease, result, job=self._pickle_to_commit(result))
+                    self.link_result(result)
                     self._awaiting_run = False
                     self._remove_info_file()
             finally:
@@ -1116,6 +1176,7 @@ class Job(ty.Generic[TaskType]):
                     self._record_pool_facts(result)
                     self._prove_claim(result)
                     self.store.commit(lease, result, job=self._pickle_to_commit(result))
+                    self.link_result(result)
                     self._awaiting_run = False
                     self._remove_info_file()
             finally:
@@ -1222,7 +1283,7 @@ class Job(ty.Generic[TaskType]):
         self._run_start_time = datetime.fromtimestamp(stat.st_ctime)
         return self._run_start_time
 
-    def result(self, return_inputs=False, *, settled=False):
+    def result(self, return_inputs=False, *, settled=False, by_link=True):
         """
         Retrieve the outcomes of this particular job.
 
@@ -1238,6 +1299,10 @@ class Job(ty.Generic[TaskType]):
             result that is not found is a failure, reported as an errored result naming the
             work directory, after the store's visibility retry for ``_committed.json``
             (RFC 0003 section 7.2). Otherwise nothing found is None, a job not yet run.
+        by_link : bool
+            Whether a result not found by the job's checksum is read through
+            ``cache_dir_ref`` where that names another slot. False for a job yet to run,
+            which may reuse only what its checksum finds
 
         Returns
         -------
@@ -1274,6 +1339,19 @@ class Job(ty.Generic[TaskType]):
             result = self.store.lookup(
                 self.checksum, context, task=self.task, stored=stored
             )
+        if (
+            result is None
+            and by_link
+            and self.cache_dir_ref is not None
+            and not self._has_work_dir
+        ):
+            linked = self.cache_dir_ref.resolve()
+            # the lookup has answered for the job's own slot
+            if linked != self.cache_dir.resolve():
+                result = load_result_from_dir(linked)
+                if result is not None:
+                    result.cache_dir = linked
+        self.link_result(result)
         if result and result.errored:
             self._errored = True
         if return_inputs is True or return_inputs == "val":

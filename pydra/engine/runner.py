@@ -12,6 +12,7 @@ from collections import defaultdict
 from datetime import datetime
 import logging
 import time
+from urllib.parse import quote
 from uuid import uuid4
 import attrs
 import cloudpickle as cp
@@ -40,7 +41,7 @@ from pydra.engine.absent import (
     task_definition,
 )
 from pydra.engine.lease import LeaseLost
-from pydra.engine.store import forget_outcome
+from pydra.engine.store import NODES_DIR, forget_outcome, known_lost
 from pydra.engine.loop import MAX_ADVANCES, LoopState, advance, loop_label
 from pydra.engine.partial import (
     ALL,
@@ -294,8 +295,11 @@ class NodeExecution(ty.Generic[TaskType]):
         workflow: "Workflow",
         path: tuple[str, ...] = (),
         elements: ElementPath = (),
+        cache_dir: Path | None = None,
     ):
         self.name = node.name
+        # the slot of the workflow job, where links to the node's jobs are made
+        self.cache_dir = cache_dir
         self.path = path
         self.elements = elements
         self.node = node
@@ -390,6 +394,7 @@ class NodeExecution(ty.Generic[TaskType]):
             resources=self.node._resources,
             state_index=state_index,
             state_key=state_key,
+            cache_dir_ref=self._cache_dir_ref(state_index, state_key),
         )
         job.workflow_path = self.path
         job.workflow_elements = self.elements
@@ -400,6 +405,15 @@ class NodeExecution(ty.Generic[TaskType]):
             job._gated = how == "gated"
             job._unsuffixed_checksum = job._checksum = identity
         return job
+
+    def _cache_dir_ref(
+        self, state_index: int | None, state_key: tuple | None = None
+    ) -> Path | None:
+        """Where the link to the slot of an element's job is made; None if it is not"""
+        if self.cache_dir is None or (state_key is not None and state_index is None):
+            return None
+        node_ref = self.cache_dir / NODES_DIR / quote(self.name, safe="")
+        return node_ref if state_index is None else node_ref / str(state_index)
 
     # ------------------------------------------------------------------------------
     # Classification
@@ -1793,8 +1807,12 @@ class GraphRunner:
 
     def _expand(self, frame: _Frame, task: "Task") -> None:
         frame.workflow = task.construct()
+        linked = frame.job is not None and self.store.links_results
         frame.graph = frame.workflow.execution_graph(
-            submitter=self.submitter, path=frame.path, elements=frame.elements
+            submitter=self.submitter,
+            path=frame.path,
+            elements=frame.elements,
+            cache_dir=frame.job.cache_dir if linked else None,
         )
         frame.state = "expanding"
         spec = task._loop
@@ -1897,7 +1915,7 @@ class GraphRunner:
         store has it (a `Verify` marks the job, which is then expanded; RFC 0003 section 13
         item 6), otherwise what ``job.result()`` reads"""
         if not self.store.finds:
-            return job.result()
+            return job.result(by_link=False)
         return job.accept_found(self.store.find(job), errored=True)
 
     def _release_lease(self, frame: _Frame) -> None:
@@ -1968,6 +1986,7 @@ class GraphRunner:
             frame.state = "finished"  # interrupted: nothing is built or stored
             self._release_lease(frame)
             return
+        self._link_sealed(frame)
         if error is None and frame.errors:
             from pydra.engine.submitter import workflow_error
 
@@ -1996,6 +2015,24 @@ class GraphRunner:
                 self._fail_root(frame, error)
         else:
             self._fail(frame, error, "nodes" if frame.errors else "run")
+
+    def _link_sealed(self, frame: _Frame) -> None:
+        """Make the links of the elements of partial nodes, whose state index was not
+        known when their jobs were released"""
+        if frame.graph is None or known_lost(frame.lease):
+            return
+        for node in frame.graph.nodes:
+            if not node.is_partial or node._tasks is None:
+                continue
+            for job in node._tasks.values():
+                if job is None or job.cache_dir_ref is not None:
+                    continue
+                if job._checksum is None:  # it could not be computed (see `_keyed`)
+                    continue
+                job.cache_dir_ref = node._cache_dir_ref(job.state_index, job.state_key)
+                if job._propagated_absent is None:
+                    job.claim_cache_dir_ref()
+                    job.link_result(job._held or job._cached_result)
 
     def _fail_root(self, frame: _Frame, exc: BaseException) -> None:
         self._failed = True
@@ -2174,6 +2211,8 @@ class GraphRunner:
             for job in jobs:
                 if job in self._handed or not self._keyed(job, frame):
                     continue
+                if not known_lost(frame.lease):  # else its slot is another's
+                    job.claim_cache_dir_ref()
                 if is_workflow(job.task):
                     self._enter(job, frame)
                 else:
@@ -2437,6 +2476,7 @@ class GraphRunner:
         job.hooks.pre_run(job)
         job._cached_result = result
         job._awaiting_run = False
+        job.link_result(result)
 
     def _harvest(self) -> list[Job]:
         """Settle the jobs whose read off the thread found a result to serve; return those
@@ -2507,6 +2547,7 @@ class GraphRunner:
         else:
             result = outcome
             job._held = outcome
+            job.link_result(outcome)
             if outcome is not None and outcome.errored:
                 job._errored = True
         self._settled.append(Settled(job, "shared", result))
@@ -2621,6 +2662,7 @@ class GraphRunner:
                 self._record_failure(frame, job, exc)
             else:
                 forget_outcome(self.store, job)
+                job.link_result(outcome)
         if self._first.get(job.slot) is job:
             del self._first[job.slot]
             self._finished[job.slot] = outcome
