@@ -14,8 +14,10 @@ import pytest
 from pydra.compose import python, shell, workflow
 from pydra.engine.job import Job
 from pydra.engine.links import make_link
+from pydra.engine.runner import NodeExecution
 from pydra.engine.store import NODES_DIR, RUNS_DIR, PickleStore
 from pydra.engine.submitter import Submitter, WorkflowError
+from pydra.workers.debug import DebugWorker
 
 
 def _can_link() -> bool:
@@ -200,6 +202,56 @@ def test_a_link_is_replaced_where_a_rename_onto_one_is_refused(
     make_link(link, new, update=True)
     assert link.resolve() == new.resolve()
     assert sorted(p.name for p in tmp_path.iterdir()) == ["link", "new", "old"]
+
+
+class LosesAdd(DebugWorker):
+    """Leaves no result for the job named ``Add``"""
+
+    _plugin_name = "debug"
+
+    def run(self, job, rerun=False):
+        return None if job.name == "Add" else super().run(job, rerun=rerun)
+
+
+@pytest.fixture(params=["ignored case", "planted"])
+def link_of_another(request, tmp_path: Path, monkeypatch):
+    """The link of node ``Add`` names another job's slot: that of ``add``, as on a disk
+    that ignores case, or one it was given by hand"""
+    if request.param == "ignored case":
+        ref = NodeExecution._cache_dir_ref
+
+        def lower(self, *args):
+            path = ref(self, *args)
+            return path.with_name(path.name.lower())
+
+        monkeypatch.setattr(NodeExecution, "_cache_dir_ref", lower)
+        return
+    with submitter(tmp_path) as sub:
+        other = sub(Add(x=5)).cache_dir
+    start = Job._start_workflow
+
+    def plant(self, lease):
+        result = start(self, lease)
+        make_link(self.cache_dir / NODES_DIR / "Add", other)
+        return result
+
+    monkeypatch.setattr(Job, "_start_workflow", plant)
+
+
+def test_a_lost_result_is_not_taken_from_the_link_of_another(
+    tmp_path: Path, link_of_another
+):
+    @workflow.define(outputs=["p", "q"])
+    def Two(x: int, y: int):
+        p = workflow.add(Add(x=x), name="add")
+        q = workflow.add(Add(x=y), name="Add")
+        return p.out, q.out
+
+    with Submitter(cache_root=tmp_path, worker=LosesAdd(), store="pickle") as sub:
+        with pytest.raises(
+            RuntimeError, match="nodes of the 'Two' workflow are not done"
+        ):
+            sub(Two(x=1, y=100))
 
 
 def test_elements_without_a_checksum_are_recorded_and_the_lease_released(

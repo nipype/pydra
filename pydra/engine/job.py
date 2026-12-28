@@ -646,6 +646,28 @@ class Job(ty.Generic[TaskType]):
             update=update,
         )
 
+    def claim_cache_dir_ref(self) -> None:
+        """Create the reference and drop it from this job if it names another directory.
+
+        It is then another job's, e.g. of node 'add' for node 'Add' on a file system
+        that ignores case, and a result found through it would not be this job's."""
+        self.create_cache_dir_ref()
+        reference = self.cache_dir_ref
+        if (
+            reference is None
+            or self._has_work_dir
+            or reference.resolve() == self.cache_dir.resolve()
+        ):
+            return
+        if reference.is_symlink():
+            logger.warning(
+                "Cache reference %s is not used for job %r: it names %s",
+                reference,
+                self.name,
+                reference.resolve(),
+            )
+        self.cache_dir_ref = None
+
     def result_dir(self, result: Result) -> Path:
         """The directory ``result`` was read from: the job's slot if it holds one, else
         the one recorded in the result, which a copied cache still names"""

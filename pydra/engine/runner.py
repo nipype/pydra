@@ -2031,7 +2031,7 @@ class GraphRunner:
                     continue
                 job.cache_dir_ref = node._cache_dir_ref(job.state_index, job.state_key)
                 if job._propagated_absent is None:
-                    job.create_cache_dir_ref()
+                    job.claim_cache_dir_ref()
                     job.link_result(job._held or job._cached_result)
 
     def _fail_root(self, frame: _Frame, exc: BaseException) -> None:
@@ -2212,7 +2212,7 @@ class GraphRunner:
                 if job in self._handed or not self._keyed(job, frame):
                     continue
                 if not known_lost(frame.lease):  # else its slot is another's
-                    job.create_cache_dir_ref()
+                    job.claim_cache_dir_ref()
                 if is_workflow(job.task):
                     self._enter(job, frame)
                 else:
