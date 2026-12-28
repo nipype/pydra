@@ -25,6 +25,11 @@ def Add(x: int, y: int = 1) -> int:
     return x + y
 
 
+@python.define
+def Items(n: int) -> list[int]:
+    return list(range(n))
+
+
 @workflow.define
 def Chain(x: int) -> int:
     first = workflow.add(Add(x=x), name="first")
@@ -117,6 +122,23 @@ def test_a_system_without_links_is_reported_once(tmp_path: Path, monkeypatch, ca
         with submitter(tmp_path) as sub:
             assert sub(Chain(x=1)).outputs.out == 3
     assert len([r for r in caplog.records if "reference" in r.getMessage()]) == 1
+
+
+def test_elements_split_over_an_upstream_output_are_linked(tmp_path: Path):
+    @workflow.define
+    def Fan(n: int) -> list[int]:
+        items = workflow.add(Items(n=n), name="items")
+        add = workflow.add(Add().split(x=items.out).combine("x"), name="add")
+        return add.out
+
+    with submitter(tmp_path) as sub:
+        result = sub(Fan(n=3))
+    links = result.cache_dir / NODES_DIR / "add"
+    assert sorted(p.name for p in links.iterdir()) == ["0", "1", "2"]
+    outputs = [
+        PickleStore(tmp_path).slots(p.resolve().parent.name) for p in links.iterdir()
+    ]
+    assert all(list(o) for o in outputs)
 
 
 def test_a_workflow_that_lost_its_lease_makes_no_links(tmp_path: Path, monkeypatch):

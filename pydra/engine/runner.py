@@ -1986,6 +1986,7 @@ class GraphRunner:
             frame.state = "finished"  # interrupted: nothing is built or stored
             self._release_lease(frame)
             return
+        self._link_sealed(frame)
         if error is None and frame.errors:
             from pydra.engine.submitter import workflow_error
 
@@ -2014,6 +2015,22 @@ class GraphRunner:
                 self._fail_root(frame, error)
         else:
             self._fail(frame, error, "nodes" if frame.errors else "run")
+
+    def _link_sealed(self, frame: _Frame) -> None:
+        """Make the links of the elements of partial nodes, whose state index was not
+        known when their jobs were released"""
+        if frame.graph is None or getattr(frame.lease, "lost", None):
+            return
+        for node in frame.graph.nodes:
+            if not node.is_partial or node._tasks is None:
+                continue
+            for job in node._tasks.values():
+                if job is None or job.cache_dir_ref is not None:
+                    continue
+                job.cache_dir_ref = node._cache_dir_ref(job.state_index, job.state_key)
+                if job._propagated_absent is None:
+                    job.create_cache_dir_ref()
+                    job.link_result(job._held or job._cached_result)
 
     def _fail_root(self, frame: _Frame, exc: BaseException) -> None:
         self._failed = True
