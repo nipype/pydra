@@ -41,7 +41,7 @@ from pydra.engine.absent import (
     task_definition,
 )
 from pydra.engine.lease import LeaseLost
-from pydra.engine.store import NODES_DIR, forget_outcome
+from pydra.engine.store import NODES_DIR, forget_outcome, known_lost
 from pydra.engine.loop import MAX_ADVANCES, LoopState, advance, loop_label
 from pydra.engine.partial import (
     ALL,
@@ -2019,7 +2019,7 @@ class GraphRunner:
     def _link_sealed(self, frame: _Frame) -> None:
         """Make the links of the elements of partial nodes, whose state index was not
         known when their jobs were released"""
-        if frame.graph is None or getattr(frame.lease, "lost", None):
+        if frame.graph is None or known_lost(frame.lease):
             return
         for node in frame.graph.nodes:
             if not node.is_partial or node._tasks is None:
@@ -2209,7 +2209,7 @@ class GraphRunner:
             for job in jobs:
                 if job in self._handed or not self._keyed(job, frame):
                     continue
-                if not getattr(frame.lease, "lost", None):  # else its slot is another's
+                if not known_lost(frame.lease):  # else its slot is another's
                     job.create_cache_dir_ref()
                 if is_workflow(job.task):
                     self._enter(job, frame)

@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 from uuid import uuid4
 
+from pydra.utils.storagedir import IS_WINDOWS
+
 logger = logging.getLogger("pydra")
 
 _NO_PRIVILEGE = 1314  # ERROR_PRIVILEGE_NOT_HELD
@@ -51,8 +53,8 @@ def report_no_link(kind: str, link: Path, target: Path, exc: Exception) -> None:
     """Log that ``link`` could not be made: once per process if the filesystem or the
     user can make no symlink at all, which every later link would repeat"""
     global _none_reported
-    refused = getattr(exc, "winerror", None) == _NO_PRIVILEGE or (
-        isinstance(exc, OSError) and exc.errno in _NO_SYMLINKS
+    refused = isinstance(exc, OSError) and (
+        exc.errno in _NO_SYMLINKS or (IS_WINDOWS and exc.winerror == _NO_PRIVILEGE)
     )
     if refused and _none_reported:
         return

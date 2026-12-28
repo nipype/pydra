@@ -380,6 +380,11 @@ def lease_still_held(lease: Lease) -> bool:
     return not getattr(lease, "lost", None)
 
 
+def known_lost(lease: Lease | None) -> bool:
+    """Whether ``lease`` is marked as taken over, without asking the storage"""
+    return bool(getattr(lease, "lost", None))
+
+
 def context_key(context: Context) -> str:
     """The name of the slot holding results recorded in ``context``."""
     return hashlib.sha256(
