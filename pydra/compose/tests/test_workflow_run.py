@@ -35,7 +35,7 @@ from pydra.engine.tests.utils import (
     ListMultSum,
     DOT_FLAG,
 )
-from pydra.engine.submitter import Submitter
+from pydra.engine.submitter import NodeExecution, Submitter
 from pydra.compose import python, workflow
 from pydra.engine.workflow import Workflow
 from pydra.utils.general import plot_workflow
@@ -2146,6 +2146,60 @@ def test_workflow_split_cache_node_refs(worker: str, tmp_path: Path):
     assert sorted(path.name for path in node_refs.iterdir()) == ["0", "1"]
     assert all(path.is_symlink() for path in node_refs.iterdir())
     assert all((path / "_result.pklz").exists() for path in node_refs.iterdir())
+
+
+@python.define
+def AddOne(x: int) -> int:
+    return x + 1
+
+
+@pytest.fixture
+def disk_ignoring_case(monkeypatch):
+    """Node references in lower case, as a disk that ignores case sees them"""
+    ref = NodeExecution._cache_dir_ref
+
+    def lower(self, state_index):
+        path = ref(self, state_index)
+        return path.with_name(path.name.lower())
+
+    monkeypatch.setattr(NodeExecution, "_cache_dir_ref", lower)
+
+
+def test_node_result_not_taken_from_reference_of_other_node(
+    worker: str, tmp_path: Path, disk_ignoring_case
+):
+    @workflow.define(outputs=["a", "b", "c"])
+    def Worky(x, y):
+        a = workflow.add(AddOne(x=x), name="add")
+        b = workflow.add(AddOne(x=y), name="Add")
+        c = workflow.add(AddOne(x=a.out), name="ADD")
+        return a.out, b.out, c.out
+
+    with Submitter(worker=worker, cache_root=tmp_path) as sub:
+        outputs = sub(Worky(x=1, y=101)).outputs
+
+    assert (outputs.a, outputs.b, outputs.c) == (2, 102, 3)
+
+
+def test_node_without_result_not_done_by_reference_of_other_node(
+    tmp_path: Path, disk_ignoring_case
+):
+    @workflow.define
+    def Worky(x, y):
+        a = workflow.add(AddOne(x=x), name="add")
+        workflow.add(AddOne(x=y), name="Add")
+        return a.out
+
+    with Submitter(worker="debug", cache_root=tmp_path) as sub:
+        task = Worky(x=1, y=101)
+        graph = task.construct().execution_graph(sub, cache_dir=tmp_path / "wf")
+        for node in graph.nodes:
+            node.start()
+        first, second = (graph.node(n)._tasks[None] for n in ("add", "Add"))
+        first.run()
+
+    assert first.done
+    assert not second.done
 
 
 @pytest.mark.flaky(reruns=3)

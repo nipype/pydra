@@ -731,7 +731,7 @@ class NodeExecution(ty.Generic[TaskType]):
                     state_index=index,
                     cache_dir_ref=self._cache_dir_ref(index),
                 )
-                job.create_cache_dir_ref()
+                job.claim_cache_dir_ref()
                 self._tasks[index] = job
         else:
             job = Job(
@@ -742,7 +742,7 @@ class NodeExecution(ty.Generic[TaskType]):
                 name=self.node.name,
                 cache_dir_ref=self._cache_dir_ref(None),
             )
-            job.create_cache_dir_ref()
+            job.claim_cache_dir_ref()
             self._tasks[None] = job
         self.blocked = copy(self._tasks)
 
